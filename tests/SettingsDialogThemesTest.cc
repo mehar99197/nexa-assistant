@@ -151,3 +151,30 @@ TEST_CASE("Settings → General has the screen-as-text group, its switch disable
     CHECK_FALSE(box->isChecked());
     CHECK(box->text().contains(u"GNOME's accessibility switch"_s));
 }
+
+TEST_CASE("Settings → Voice toggles autoDownloadModels and Settings → Helper explains password prompt on test") {
+    ThemeRig rig;
+    rig.open(u"nexa-dark"_s);
+    auto *autoModels = rig.dialog->findChild<QCheckBox *>(u"autoDownloadModels"_s);
+    REQUIRE(autoModels != nullptr);
+    CHECK(autoModels->text() == u"Download missing speech models automatically"_s);
+    CHECK(autoModels->isChecked());
+    autoModels->setChecked(false);
+    rig.dialog->accept();
+    CHECK_FALSE(rig.dialog->config().voice.autoDownloadModels);
+
+    auto *testBtn = rig.dialog->findChild<QPushButton *>(u"helperTest"_s);
+    REQUIRE(testBtn != nullptr);
+    CHECK(testBtn->toolTip().contains(u"password"_s));
+    CHECK_FALSE(testBtn->toolTip().contains(u"needs no password"_s));
+
+#ifndef Q_OS_WIN
+    auto *offerAccess = rig.dialog->findChild<QCheckBox *>(u"offerHelperAccess"_s);
+    REQUIRE(offerAccess != nullptr);
+    CHECK(offerAccess->text() == u"Offer administrator access when Nexa starts"_s);
+    CHECK(offerAccess->isChecked());
+    offerAccess->setChecked(false);
+    rig.dialog->accept();
+    CHECK_FALSE(rig.dialog->config().helper.offerAccessAtStart);
+#endif
+}

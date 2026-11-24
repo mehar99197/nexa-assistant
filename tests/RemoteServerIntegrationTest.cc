@@ -498,4 +498,23 @@ TEST_CASE("RemoteServer serves upload endpoint with Bearer auth and broadcasts t
     f.server.onUserMessageFrom(u"review attachment"_s, u"phone"_s, u"hello.txt (16 B)"_s);
     const QJsonObject acc = phone.waitFor(u"accepted"_s);
     CHECK(acc.value(u"attachments"_s).toString() == u"hello.txt (16 B)"_s);
+
+    // Duplicate filenames in one upload are preserved distinctly, and data:...;base64, prefix is decoded.
+    QNetworkRequest dupReq(QUrl(f.local(u"/api/upload"_s)));
+    dupReq.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+    dupReq.setRawHeader("Authorization", "Bearer " + token.toUtf8());
+    const QByteArray dupPayload = QJsonDocument(QJsonObject{
+        {u"text"_s, u"two copies"_s},
+        {u"files"_s, QJsonArray{
+            QJsonObject{{u"name"_s, u"dir1/same.txt"_s}, {u"data"_s, QString::fromLatin1(QByteArrayLiteral("first").toBase64())}},
+            QJsonObject{{u"name"_s, u"dir2/same.txt"_s}, {u"data"_s, u"data:text/plain;base64,"_s + QString::fromLatin1(QByteArrayLiteral("second").toBase64())}},
+        }},
+    }).toJson(QJsonDocument::Compact);
+    QNetworkReply *dupReply = f.network.post(dupReq, dupPayload);
+    QSignalSpy dupDone(dupReply, &QNetworkReply::finished);
+    REQUIRE(dupDone.wait(5000));
+    CHECK(dupReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200);
+    dupReply->deleteLater();
+    REQUIRE(f.host.uploadedPaths.size() == 3);
+    CHECK(f.host.uploadedPaths.at(1) != f.host.uploadedPaths.at(2));
 }

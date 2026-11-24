@@ -36,6 +36,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QToolButton>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -536,6 +537,14 @@ TEST_CASE("PhoneWindow syncs PC theme/design tokens and uploads file attachments
     REQUIRE(sample.open(QIODevice::WriteOnly));
     sample.write("phone attached bytes");
     sample.close();
+
+    f.chat->addPendingFiles({samplePath});
+    REQUIRE(f.chat->pendingFiles().size() == 1);
+    const QList<QToolButton *> chips = f.chat->findChildren<QToolButton *>(u"attachmentChip"_s);
+    REQUIRE(chips.size() == 1);
+    QTest::mouseClick(chips.first(), Qt::LeftButton);
+    QTest::qWait(20);
+    CHECK(f.chat->pendingFiles().isEmpty());
 
     f.chat->addPendingFiles({samplePath});
     CHECK(f.chat->pendingFiles().size() == 1);

@@ -159,7 +159,22 @@ std::optional<IntentMatch> CommandIntent::match(const IntentInput &input) const 
     const bool explicitShell = m.captured(1).isEmpty();  // "$ cmd" always means a shell command
     QString command = (explicitShell ? m.captured(2) : m.captured(1)).trimmed();
 
-    static const QRegularExpression asRoot(u"\\s+(?:as|with)\\s+(?:root|sudo|admin)$"_s,
+    QString shell;
+    if (!explicitShell) {
+        static const QRegularExpression psPrefix(u"^(?:in\\s+)?(?:powershell|pwsh)\\s+(.+)$"_s,
+                                                 QRegularExpression::CaseInsensitiveOption);
+        static const QRegularExpression cmdPrefix(u"^(?:in\\s+)?cmd\\s+(.+)$"_s,
+                                                  QRegularExpression::CaseInsensitiveOption);
+        if (QRegularExpressionMatch pm = psPrefix.match(command); pm.hasMatch()) {
+            shell = u"powershell"_s;
+            command = pm.captured(1).trimmed();
+        } else if (QRegularExpressionMatch cm = cmdPrefix.match(command); cm.hasMatch()) {
+            shell = u"cmd"_s;
+            command = cm.captured(1).trimmed();
+        }
+    }
+
+    static const QRegularExpression asRoot(u"\\s+(?:as|with)\\s+(?:root|sudo|admin|administrator)$"_s,
                                            QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression sudoPrefix(u"^sudo\\s+(?:-\\S+\\s+)*"_s);
     bool root = false;
@@ -174,13 +189,15 @@ std::optional<IntentMatch> CommandIntent::match(const IntentInput &input) const 
     if (command.isEmpty()) return std::nullopt;
 
     // "run firefox": a bare application name means launch it (a GUI app would block run_command).
-    if (!root && !command.contains(u' ') && catalog_ && catalog_->score(command.toLower()) >= 0.95) {
+    if (!root && shell.isEmpty() && !command.contains(u' ') && catalog_ && catalog_->score(command.toLower()) >= 0.95) {
         return toolMatch(u"open_app"_s, {{u"name"_s, command.toLower()}});
     }
     // "run me through the steps" is a chat request, not a command: the program must exist.
     const QString program = command.section(u' ', 0, 0, QString::SectionSkipEmpty);
-    if (!explicitShell && commandExists_ && !commandExists_(program)) return std::nullopt;
-    IntentMatch match = toolMatch(root ? u"run_root_command"_s : u"run_command"_s, {{u"command"_s, command}});
+    if (!explicitShell && shell.isEmpty() && commandExists_ && !commandExists_(program)) return std::nullopt;
+    QJsonObject args{{u"command"_s, command}};
+    if (!shell.isEmpty()) args.insert(u"shell"_s, shell);
+    IntentMatch match = toolMatch(root ? u"run_root_command"_s : u"run_command"_s, args);
     match.verbatimPayload = true;
     return match;
 }

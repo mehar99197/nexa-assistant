@@ -189,3 +189,44 @@ TEST_CASE("Cancelling a task with nothing running, or task 0, does nothing") {
     rig.executor.cancelAll();
     CHECK(untasked.cancelled());
 }
+
+TEST_CASE("firstSummaryLine and summarize skip leading markdown headings, code fences and blank lines") {
+    SECTION("Playwright MCP error result") {
+        const QString text = u"### Error\nTypeError: Cannot read properties of undefined (reading 'url')\n    at click"_s;
+        CHECK(firstSummaryLine(text) == u"TypeError: Cannot read properties of undefined (reading 'url')"_s);
+        CHECK(summarize(text) == u"TypeError: Cannot read properties of undefined (reading 'url')"_s);
+    }
+
+    SECTION("Normal Playwright MCP result with fenced code") {
+        const QString text = u"### Ran Playwright code\n```js\nawait page.getByRole('button', { name: 'Submit' }).click();\n"
+                             "```\n### Page\n- Page URL: https://example.com"_s;
+        CHECK(firstSummaryLine(text) == u"await page.getByRole('button', { name: 'Submit' }).click();"_s);
+        CHECK(summarize(text) == u"await page.getByRole('button', { name: 'Submit' }).click();"_s);
+    }
+
+    SECTION("Normal Playwright MCP result without code fence") {
+        const QString text = u"### Ran Playwright code\nawait page.goto('https://example.com');\n"_s;
+        CHECK(firstSummaryLine(text) == u"await page.goto('https://example.com');"_s);
+    }
+
+    SECTION("Leading blank lines and multiple headings") {
+        const QString text = u"\n   \n### Error\n\n## Details\nElement ref e12 not found\nmore details"_s;
+        CHECK(firstSummaryLine(text) == u"Element ref e12 not found"_s);
+    }
+
+    SECTION("Heading-only text falls back to the heading rather than empty") {
+        CHECK(firstSummaryLine(u"### Error\n"_s) == u"### Error"_s);
+    }
+
+    SECTION("Non-heading hash lines and plain output stay intact") {
+        CHECK(firstSummaryLine(u"#include <stdio.h>\nint main() {}"_s) == u"#include <stdio.h>"_s);
+        CHECK(firstSummaryLine(u"Opened Firefox\nPID 123"_s) == u"Opened Firefox"_s);
+    }
+
+    SECTION("summarize truncates long lines with an ellipsis") {
+        const QString longError = u"### Error\n"_s + QString(200, u'x');
+        const QString out = summarize(longError, 20);
+        CHECK(out.size() == 20);
+        CHECK(out.endsWith(u"…"_s));
+    }
+}

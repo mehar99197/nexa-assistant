@@ -50,6 +50,10 @@ qt_add_resources(nexa_assistant "nexa_icons"
 # A packaged build finds Qt's plugins through this qt.conf, built in as :/qt/etc/qt.conf — the binary sits in
 # /usr/bin and the plugins in /usr/lib/nexa-assistant/plugins. A source build must not carry it: the folder it
 # names does not exist beside build/app.
+if(NEXA_PACKAGED)
+    target_compile_definitions(nexa_assistant PRIVATE NEXA_PACKAGED=1)
+endif()
+
 if(NEXA_PACKAGED AND UNIX AND NOT ANDROID AND NOT APPLE)
     set_source_files_properties("${PROJECT_SOURCE_DIR}/packaging/qt.conf" PROPERTIES QT_RESOURCE_ALIAS qt.conf)
     qt_add_resources(nexa_assistant "nexa_qtconf"

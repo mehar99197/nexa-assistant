@@ -72,6 +72,8 @@ public:
 
     // Best-effort synchronous seat release on app quit (bounded 3 s timeout).
     void releaseSeat();
+    // Triggers one seat heartbeat now (also fired every 5 min while active).
+    void sendHeartbeat();
 
     // Nexa AI relay endpoint & monthly usage tracking.
     [[nodiscard]] QString nexaAiBaseUrl() const;
@@ -113,7 +115,6 @@ private:
     void applyCachedEntitlement(const QString &offlineReason, bool userInitiated);
     void applyFeatures(const QJsonObject &features, const QString &plan);
     void setFeaturesForPlan(const QString &plan);
-    void sendHeartbeat();
     void adoptRefreshedToken(const QString &token);
     bool deriveFromToken(QString *plan, Entitlements *features) const;
 

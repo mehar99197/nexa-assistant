@@ -107,7 +107,8 @@ ProviderGalleryDialog::ProviderGalleryDialog(QList<ProviderPreset> presets, cons
         }
     }
     for (int i = 0; i < shown.size(); ++i) {
-        auto *chip = new QPushButton(shown.at(i).isEmpty() ? tr("All") : shown.at(i), this);
+        const QString label = shown.at(i).isEmpty() ? tr("All") : QString(shown.at(i)).replace(u'&', u"&&"_s);
+        auto *chip = new QPushButton(label, this);
         chip->setObjectName(u"galleryChip"_s);
         chip->setCheckable(true);
         chip->setFocusPolicy(Qt::TabFocus);

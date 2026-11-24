@@ -134,7 +134,7 @@ void OpenCodeServer::ensureStarted(std::function<void(Result<void>)> done) {
     if (program_.isEmpty()) {
         state_ = State::Idle;
         QTimer::singleShot(0, this, [this] {
-            finishStart(Error{ErrorCode::NotFound, u"opencode is not installed (looked on PATH and in ~/.local/bin)"_s});
+            finishStart(Error{ErrorCode::NotFound, u"opencode is not installed (%1)"_s.arg(programSearchHint())});
         });
         return;
     }

@@ -25,6 +25,8 @@ public:
     Result<QStringList> tokens(const QString &text) const;
     // One JSON line of piper_phonemize's output → its "phonemes" (pure).
     static Result<QStringList> parse(const QByteArray &jsonLine);
+    // Splits an IPA clause + espeak-ng terminator bitmask into per-codepoint tokens (pure).
+    static void appendClauseTokens(QStringList &out, const QString &ipa, int terminator);
 
 private:
     QString piperDir_;

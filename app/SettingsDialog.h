@@ -66,6 +66,7 @@ private:
     QWidget *buildVoiceTab();
     QWidget *buildHelperTab();
     void showHelperStatus();
+    void showInputStatus();
     void showAuthorizationState();
     void testHelper();
     void forgetAuthorization();
@@ -113,6 +114,7 @@ private:
     void storeVoice();
     void refreshMyVoice();
     void refreshModels();                   // Settings → Voice → Speech models: what is installed, what downloads
+    void refreshVoiceAfterDownload();
     void refreshOwnVoice();         // "Speak in my voice": the sample, and whether ZipVoice and the phonemizer are there
     void hearOwnVoice();            // a sentence in the owner's voice, from the sample
     void refreshVoiceProviders();       // the provider lists, from the providers as they are now
@@ -156,6 +158,7 @@ private:
     QLabel *testResult_{nullptr};
     QComboBox *sttCombo_{nullptr};
     QComboBox *whisperCombo_{nullptr};
+    QPushButton *whisperDownloadButton_{nullptr};
     QLineEdit *languageEdit_{nullptr};
     QLabel *whisperStatus_{nullptr};
     QComboBox *ttsCombo_{nullptr};
@@ -201,6 +204,7 @@ private:
     QLabel *modelsStatus_{nullptr};
     QProgressBar *modelsProgress_{nullptr};
     QPushButton *modelsButton_{nullptr};
+    QCheckBox *autoDownloadModelsCheck_{nullptr};
     QLabel *micStatus_{nullptr};
     QLabel *voiceTestResult_{nullptr};
     QLabel *helperState_{nullptr};
@@ -208,6 +212,7 @@ private:
     QLabel *authState_{nullptr};
     QPushButton *helperTestButton_{nullptr};
     QPushButton *helperForgetButton_{nullptr};
+    QCheckBox *offerHelperAccessCheck_{nullptr};
     QLabel *phoneState_{nullptr};
     QLabel *phoneRemembered_{nullptr};
     QPushButton *phoneRememberButton_{nullptr};

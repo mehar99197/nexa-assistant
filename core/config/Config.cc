@@ -33,6 +33,18 @@ const QStringList &legacyDefaultPrompts() {
         "it is sent when Send is tapped. "
         "Before deleting or overwriting the user's data, make sure that is what they asked for. "
         "Keep replies short; use Markdown for code and commands."_s,
+#ifdef Q_OS_WIN
+        u"You are Nexa, a fast assistant that operates the user's Linux desktop through tools. "
+        "When the user asks for something a tool can do, do it with the tool instead of explaining how. "
+        "Use open_app for graphical applications and run_command for shell commands (never run_command "
+        "for GUI apps — it waits for them to exit). Do what was asked through commands and tools; "
+        "look at the screen only when a request cannot be done without seeing it. "
+        "The user's Android phone, when connected, is reached through the android_* tools: take "
+        "android_screenshot before tapping, and remember that android_sms_send only fills a message in — "
+        "it is sent when Send is tapped. "
+        "Before deleting or overwriting the user's data, make sure that is what they asked for. "
+        "Keep replies short; use Markdown for code and commands."_s,
+#endif
     };
     return prompts;
 }
@@ -42,6 +54,19 @@ const QStringList &legacyDefaultPrompts() {
 // Whether the model may look at the screen is not part of this: AppController adds a sentence
 // for the state of the Share screen switch to every request.
 QString defaultSystemPrompt() {
+#ifdef Q_OS_WIN
+    return u"You are Nexa, a fast assistant that operates the user's Windows PC through tools. "
+           "When the user asks for something a tool can do, do it with the tool instead of explaining how. "
+           "Use open_app for graphical applications, and use run_command, run_powershell or run_cmd for "
+           "PowerShell and Command Prompt commands (use run_root_command for administrator actions via Windows UAC; "
+           "never run GUI apps with command tools — they wait for them to exit). Do what was asked through commands "
+           "and tools; look at the screen only when a request cannot be done without seeing it. "
+           "The user's Android phone, when connected, is reached through the android_* tools: take "
+           "android_screenshot before tapping, and remember that android_sms_send only fills a message in — "
+           "it is sent when Send is tapped. "
+           "Before deleting or overwriting the user's data, make sure that is what they asked for. "
+           "Keep replies short; use Markdown for code and commands."_s;
+#else
     return u"You are Nexa, a fast assistant that operates the user's Linux desktop through tools. "
            "When the user asks for something a tool can do, do it with the tool instead of explaining how. "
            "Use open_app for graphical applications and run_command for shell commands (never run_command "
@@ -52,6 +77,7 @@ QString defaultSystemPrompt() {
            "it is sent when Send is tapped. "
            "Before deleting or overwriting the user's data, make sure that is what they asked for. "
            "Keep replies short; use Markdown for code and commands."_s;
+#endif
 }
 
 QJsonObject ProviderConfig::toJson() const {
@@ -114,6 +140,7 @@ QJsonObject VoiceConfig::toJson() const {
         {u"sttProvider"_s, sttProvider},
         {u"ttsProvider"_s, ttsProvider},
         {u"ownVoice"_s, ownVoice},
+        {u"autoDownloadModels"_s, autoDownloadModels},
     };
 }
 
@@ -153,6 +180,7 @@ VoiceConfig VoiceConfig::fromJson(const QJsonObject &json) {
     config.sttProvider = json.value(u"sttProvider"_s).toString();
     config.ttsProvider = json.value(u"ttsProvider"_s).toString();
     config.ownVoice = json.value(u"ownVoice"_s).toBool(false);
+    config.autoDownloadModels = json.value(u"autoDownloadModels"_s).toBool(defaults.autoDownloadModels);
     return config;
 }
 
@@ -339,6 +367,16 @@ LocalApiConfig LocalApiConfig::fromJson(const QJsonObject &json) {
     return config;
 }
 
+QJsonObject HelperConfig::toJson() const {
+    return QJsonObject{{u"offerAccessAtStart"_s, offerAccessAtStart}};
+}
+
+HelperConfig HelperConfig::fromJson(const QJsonObject &json) {
+    HelperConfig config;
+    config.offerAccessAtStart = json.value(u"offerAccessAtStart"_s).toBool(config.offerAccessAtStart);
+    return config;
+}
+
 QJsonObject ModelChoice::toJson() const {
     QJsonObject json{{u"provider"_s, provider}};
     if (!model.isEmpty()) json.insert(u"model"_s, model);
@@ -389,6 +427,7 @@ QJsonObject Config::toJson() const {
     json.insert(u"skills"_s, skills.toJson());
     json.insert(u"mission"_s, mission.toJson());
     json.insert(u"localApi"_s, localApi.toJson());
+    json.insert(u"helper"_s, helper.toJson());
     return json;
 }
 
@@ -416,11 +455,13 @@ Config Config::fromJson(const QJsonObject &json) {
     config.skills = SkillsConfig::fromJson(json.value(u"skills"_s).toObject());
     config.mission = MissionConfig::fromJson(json.value(u"mission"_s).toObject());
     config.localApi = LocalApiConfig::fromJson(json.value(u"localApi"_s).toObject());
+    config.helper = HelperConfig::fromJson(json.value(u"helper"_s).toObject());
 
     config.extra = json;
     for (const QString &key :
          {u"version"_s, u"providers"_s, u"activeProvider"_s, u"systemPrompt"_s, u"policy"_s, u"voice"_s, u"android"_s,
-          u"remote"_s, u"agent"_s, u"ui"_s, u"mcp"_s, u"browser"_s, u"memory"_s, u"skills"_s, u"mission"_s, u"localApi"_s}) {
+          u"remote"_s, u"agent"_s, u"ui"_s, u"mcp"_s, u"browser"_s, u"memory"_s, u"skills"_s, u"mission"_s, u"localApi"_s,
+          u"helper"_s}) {
         config.extra.remove(key);
     }
     return config;

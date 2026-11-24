@@ -64,7 +64,10 @@ AppKind AppContext::kindOf(const OpenedApp &app) {
     if (hasCategory(app.categories, "TerminalEmulator"_L1)
         || isOneOf(executable, {"gnome-terminal"_L1, "kgx"_L1, "ptyxis"_L1, "konsole"_L1, "xterm"_L1, "alacritty"_L1,
                                 "kitty"_L1, "foot"_L1, "tilix"_L1, "terminator"_L1, "wezterm"_L1, "xfce4-terminal"_L1,
-                                "qterminal"_L1, "mate-terminal"_L1, "lxterminal"_L1, "urxvt"_L1, "st"_L1})) {
+                                "qterminal"_L1, "mate-terminal"_L1, "lxterminal"_L1, "urxvt"_L1, "st"_L1,
+                                "cmd"_L1, "cmd.exe"_L1, "powershell"_L1, "powershell.exe"_L1, "pwsh"_L1, "pwsh.exe"_L1,
+                                "wt"_L1, "wt.exe"_L1, "windowsterminal"_L1, "windowsterminal.exe"_L1,
+                                "conhost"_L1, "conhost.exe"_L1})) {
         return AppKind::Terminal;
     }
     if (hasCategory(app.categories, "Office"_L1) || hasCategory(app.categories, "WordProcessor"_L1)
@@ -144,8 +147,13 @@ QString AppContext::promptSentence(const Situation &situation) const {
             sentence += u" Pages and searches they ask for open with the browser_* tools (browser_navigate, then "
                         "browser_snapshot to read the page), which work in %1."_s.arg(situation.browserTarget);
         } else {
+#ifdef Q_OS_WIN
+            sentence += u" A page or a search they ask for opens there with run_command \"start \\\"\\\" \\\"<url>\\\"\" (for a "
+                        "search, https://duckduckgo.com/?q=<words>)."_s;
+#else
             sentence += u" A page or a search they ask for opens there with run_command \"xdg-open <url>\" (for a "
                         "search, https://duckduckgo.com/?q=<words>)."_s;
+#endif
         }
         break;
     case AppKind::Other:

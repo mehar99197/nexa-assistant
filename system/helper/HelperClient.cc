@@ -3,6 +3,9 @@
 #include "core/Logging.h"
 #include "proto/HelperTypes.h"
 
+#include <QCoreApplication>
+#include <QPointer>
+
 #ifdef Q_OS_UNIX
 #include "HelperProxy.h"
 
@@ -18,6 +21,59 @@ using namespace Qt::StringLiterals;
 
 namespace nexa {
 
+namespace {
+
+QString resolvedVersion(const QString &version) {
+    if (!version.isEmpty()) return version;
+    const QString appVersion = QCoreApplication::applicationVersion();
+    return appVersion.isEmpty() ? QString::fromLatin1(NEXA_VERSION) : appVersion;
+}
+
+} // namespace
+
+QString HelperClient::packageInstallCommand(const QString &version) {
+    return u"sudo apt install ./nexa-assistant_%1_amd64.deb — download from "
+           "https://assistant.nexadownloadmanager.com/download"_s
+        .arg(resolvedVersion(version));
+}
+
+QString HelperClient::packageRestoreHint(const QString &version) {
+    return u"The root helper comes with the package, but was not found. Download the installer from "
+           "https://assistant.nexadownloadmanager.com/download and install it with: "
+           "sudo apt install ./nexa-assistant_%1_amd64.deb"_s
+        .arg(resolvedVersion(version));
+}
+
+Result<QString> HelperClient::interpretRootCheck(const QString &version, int exitCode, const QString &status,
+                                                 const QByteArray &stdoutData) {
+    const QString uid = QString::fromUtf8(stdoutData).trimmed();
+    if (exitCode == 0 && status == helper::kStatusExited && uid == u"0"_s) return version;
+    if (status == helper::kStatusTimeout) {
+        return Error{ErrorCode::Timeout, tr("Helper %1 started, but the root check timed out.").arg(version)};
+    }
+    if (status == helper::kStatusCrashed) {
+        return Error{ErrorCode::Unknown, tr("Helper %1 started, but the root check crashed.").arg(version)};
+    }
+    if (exitCode != 0) {
+        return Error{ErrorCode::Unknown,
+                     tr("Helper %1 started, but the root check exited with code %2.").arg(version).arg(exitCode)};
+    }
+    return Error{ErrorCode::Unknown,
+                 tr("Helper %1 answered, but ran as uid %2 instead of root.")
+                     .arg(version, uid.isEmpty() ? tr("unknown") : uid)};
+}
+
+bool HelperClient::isRefusalError(const Error &error) {
+    return error.code == ErrorCode::PermissionDenied
+        && (error.message == u"polkit refused this action."_s || error.message == u"Permission was refused."_s);
+}
+
+void HelperClient::setAuthorized(bool authorized) {
+    if (authorized_ == authorized) return;
+    authorized_ = authorized;
+    emit authorizationChanged(authorized_);
+}
+
 #ifdef Q_OS_UNIX
 
 namespace {
@@ -25,12 +81,6 @@ namespace {
 // Long enough for the user to read polkit's prompt and type a password.
 constexpr int kPrivilegedTimeoutMs = 180'000;
 constexpr int kProbeTimeoutMs = 25'000;     // enough to start the helper, not enough to hang on
-
-const QString &installHint() {
-    static const QString hint = u"The root helper is not installed. Install it with: sudo "
-                                "./packaging/install-helper.sh"_s;
-    return hint;
-}
 
 } // namespace
 
@@ -45,7 +95,19 @@ bool HelperClient::isInstalled() {
 }
 
 QString HelperClient::installCommand() {
+#ifdef NEXA_PACKAGED
+    return packageInstallCommand();
+#else
     return u"sudo ./packaging/install-helper.sh"_s;
+#endif
+}
+
+QString HelperClient::installHint() {
+#ifdef NEXA_PACKAGED
+    return packageRestoreHint();
+#else
+    return u"The root helper is not installed. Install it with: sudo ./packaging/install-helper.sh"_s;
+#endif
 }
 
 HelperClient::HelperClient(QObject *parent) : QObject(parent) {
@@ -73,13 +135,29 @@ Error HelperClient::errorFrom(const QDBusError &error) const {
         // the missing helper with sudo. This is a dead end the user has to fix, so it is reported.
         return Error{ErrorCode::NotSupported, installHint()};
     case QDBusError::AccessDenied:
+#ifdef NEXA_PACKAGED
+        return Error{ErrorCode::PermissionDenied,
+                     u"D-Bus refused the call to the helper. Restore it from "
+                     "https://assistant.nexadownloadmanager.com/download with: "
+                     "sudo apt install ./nexa-assistant_%1_amd64.deb (%2)"_s
+                         .arg(resolvedVersion({}), error.message())};
+#else
         return Error{ErrorCode::PermissionDenied,
                      u"D-Bus refused the call to the helper. Is packaging/org.nexa.Helper.conf installed? (%1)"_s
                          .arg(error.message())};
+#endif
     case QDBusError::UnknownMethod:
         // An older helper, installed before this method existed.
+#ifdef NEXA_PACKAGED
+        return Error{ErrorCode::NotSupported,
+                     u"The installed root helper is out of sync with Nexa. Restore it from "
+                     "https://assistant.nexadownloadmanager.com/download with: "
+                     "sudo apt install ./nexa-assistant_%1_amd64.deb"_s
+                         .arg(resolvedVersion({}))};
+#else
         return Error{ErrorCode::NotSupported, u"The installed root helper is older than Nexa. Update it with: sudo "
                                               "./packaging/install-helper.sh"_s};
+#endif
     case QDBusError::NoReply:
     case QDBusError::Timeout:
     case QDBusError::TimedOut:
@@ -114,9 +192,9 @@ void HelperClient::noteOutcome(bool failed, const Error &error) {
     if (error.code == ErrorCode::NotSupported || error.code == ErrorCode::Timeout) setReady(false, error.message);
 }
 
-void HelperClient::awaitVoid(const QDBusPendingCall &call, Done done) {
+void HelperClient::awaitVoid(const QDBusPendingCall &call, Done done, bool grantsAuth) {
     auto *watcher = new QDBusPendingCallWatcher(call, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, done](QDBusPendingCallWatcher *finished) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, done, grantsAuth](QDBusPendingCallWatcher *finished) {
         finished->deleteLater();
         const QDBusPendingReply<> reply = *finished;
         const Error error = reply.isError() ? errorFrom(reply.error()) : Error{};
@@ -125,17 +203,19 @@ void HelperClient::awaitVoid(const QDBusPendingCall &call, Done done) {
             done(error);
             return;
         }
+        if (grantsAuth) setAuthorized(true);
         done(Result<void>{});
     });
 }
 
-void HelperClient::awaitString(const QDBusPendingCall &call, TextDone done) {
+void HelperClient::awaitString(const QDBusPendingCall &call, TextDone done, bool grantsAuth) {
     auto *watcher = new QDBusPendingCallWatcher(call, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, done](QDBusPendingCallWatcher *finished) {
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, done, grantsAuth](QDBusPendingCallWatcher *finished) {
         finished->deleteLater();
         const QDBusPendingReply<QString> reply = *finished;
         const Error error = reply.isError() ? errorFrom(reply.error()) : Error{};
         noteOutcome(reply.isError(), error);
+        if (!reply.isError() && grantsAuth) setAuthorized(true);
         done(reply.isError() ? Result<QString>{error} : Result<QString>{reply.value()});
     });
 }
@@ -152,11 +232,17 @@ void HelperClient::awaitFlag(const QDBusPendingCall &call, FlagDone done) {
 }
 
 void HelperClient::isAuthorized(FlagDone done) {
-    awaitFlag(proxy_->IsAuthorized(), std::move(done));
+    awaitFlag(proxy_->IsAuthorized(), [this, done = std::move(done)](Result<bool> authorized) {
+        if (authorized) setAuthorized(authorized.value());
+        done(std::move(authorized));
+    });
 }
 
 void HelperClient::forgetAuthorization(Done done) {
-    awaitVoid(proxy_->ForgetAuthorization(), std::move(done));
+    awaitVoid(proxy_->ForgetAuthorization(), [this, done = std::move(done)](Result<void> result) {
+        if (result) setAuthorized(false);
+        done(std::move(result));
+    });
 }
 
 void HelperClient::probe(TextDone done) {
@@ -169,6 +255,43 @@ void HelperClient::probe(TextDone done) {
             qCInfo(lcApp) << "root helper unavailable:" << version.error().message;
         }
         done(std::move(version));
+    });
+}
+
+void HelperClient::authorize(TextDone done, std::function<void(const QString &version)> probed) {
+    const QPointer<HelperClient> self(this);
+    probe([self, done = std::move(done), probed = std::move(probed)](Result<QString> version) mutable {
+        if (!self) return;
+        if (!version) {
+            const Error &err = version.error();
+            const QString message =
+                (!HelperClient::isInstalled() && err.code != ErrorCode::NotSupported) ? installHint() : err.message;
+            done(Error{err.code, message});
+            return;
+        }
+        const QString ver = version.value();
+        if (probed) probed(ver);
+        auto output = std::make_shared<QByteArray>();
+        auto sharedDone = std::make_shared<TextDone>(std::move(done));
+        self->runCommand(
+            {u"id"_s, u"-u"_s}, {}, {}, 10'000,
+            [output](quint8 stream, const QByteArray &data) {
+                if (stream == helper::kStdout) output->append(data);
+            },
+            [self, ver, output, sharedDone](int exitCode, const QString &status) {
+                if (!self) return;
+                Result<QString> checked = interpretRootCheck(ver, exitCode, status, *output);
+                if (checked) self->setAuthorized(true);
+                if (*sharedDone) std::exchange(*sharedDone, nullptr)(std::move(checked));
+            },
+            [self, sharedDone](Result<quint64> started) {
+                if (!self || started) return;
+                const Error &err = started.error();
+                const Error reported{err.code,
+                                     isRefusalError(err) ? tr("The password was refused or the prompt was cancelled.")
+                                                         : err.message};
+                if (*sharedDone) std::exchange(*sharedDone, nullptr)(reported);
+            });
     });
 }
 
@@ -185,6 +308,7 @@ void HelperClient::runCommand(const QStringList &argv, const QString &cwd, const
             started(error);
             return;
         }
+        setAuthorized(true);
         // The helper sends this reply before any OutputChunk of the job, and D-Bus keeps the order
         // on one connection, so the id is always known by the time output arrives.
         jobs_.emplace(reply.value(), Job{output, finished});
@@ -226,30 +350,30 @@ void HelperClient::onHelperGone() {
 }
 
 void HelperClient::typeText(const QString &text, TextDone done) {
-    awaitString(proxy_->TypeText(text), std::move(done));   // the value is what could not be typed
+    awaitString(proxy_->TypeText(text), std::move(done), true);   // the value is what could not be typed
 }
 
 void HelperClient::pressKeys(const QList<int> &codes, Done done) {
     QList<uint> keycodes;
     keycodes.reserve(codes.size());
     for (const int code : codes) keycodes.append(uint(code));
-    awaitVoid(proxy_->PressKeys(keycodes), std::move(done));
+    awaitVoid(proxy_->PressKeys(keycodes), std::move(done), true);
 }
 
 void HelperClient::mouseMove(int dx, int dy, Done done) {
-    awaitVoid(proxy_->MouseMove(dx, dy), std::move(done));
+    awaitVoid(proxy_->MouseMove(dx, dy), std::move(done), true);
 }
 
 void HelperClient::mouseMoveAbs(int x, int y, int screenWidth, int screenHeight, Done done) {
-    awaitVoid(proxy_->MouseMoveAbs(x, y, screenWidth, screenHeight), std::move(done));
+    awaitVoid(proxy_->MouseMoveAbs(x, y, screenWidth, screenHeight), std::move(done), true);
 }
 
 void HelperClient::mouseButton(int button, bool down, Done done) {
-    awaitVoid(proxy_->MouseButton(uint(button), down), std::move(done));
+    awaitVoid(proxy_->MouseButton(uint(button), down), std::move(done), true);
 }
 
 void HelperClient::mouseScroll(int dx, int dy, Done done) {
-    awaitVoid(proxy_->MouseScroll(dx, dy), std::move(done));
+    awaitVoid(proxy_->MouseScroll(dx, dy), std::move(done), true);
 }
 
 void HelperClient::lockInput(std::function<void(Result<QStringList>)> done) {
@@ -259,6 +383,7 @@ void HelperClient::lockInput(std::function<void(Result<QStringList>)> done) {
         const QDBusPendingReply<QStringList> reply = *finished;
         const Error error = reply.isError() ? errorFrom(reply.error()) : Error{};
         noteOutcome(reply.isError(), error);
+        if (!reply.isError()) setAuthorized(true);
         done(reply.isError() ? Result<QStringList>{error} : Result<QStringList>{reply.value()});
     });
 }
@@ -277,6 +402,7 @@ void HelperClient::unlockInputAndWait() {
 #else
 bool HelperClient::isInstalled() { return false; }
 QString HelperClient::installCommand() { return {}; }
+QString HelperClient::installHint() { return {}; }
 
 HelperClient::HelperClient(QObject *parent) : QObject(parent) {}
 HelperClient::~HelperClient() = default;
@@ -295,6 +421,11 @@ void HelperClient::setReady(bool ready, const QString &reason) {
 void HelperClient::isAuthorized(FlagDone done) { done(false); }
 void HelperClient::forgetAuthorization(Done done) { done(Result<void>{}); }
 void HelperClient::probe(TextDone done) {
+    const QString reason = u"Linux root helper is not used on this platform."_s;
+    setReady(false, reason);
+    done(Error{ErrorCode::NotSupported, reason});
+}
+void HelperClient::authorize(TextDone done, std::function<void(const QString &)>) {
     const QString reason = u"Linux root helper is not used on this platform."_s;
     setReady(false, reason);
     done(Error{ErrorCode::NotSupported, reason});

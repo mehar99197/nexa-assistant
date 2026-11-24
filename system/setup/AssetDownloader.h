@@ -10,6 +10,10 @@
 #include <QThreadPool>
 #include <QTimer>
 
+#include <atomic>
+#include <memory>
+#include <optional>
+
 class QNetworkReply;
 class QProcess;
 
@@ -35,14 +39,20 @@ public:
     bool isRunning() const { return running_; }
     QString currentAssetId() const { return running_ ? current_.id : QString(); }
     QString dataDir() const { return dataDir_; }
+    QString lastErrorAssetId() const { return lastErrorAssetId_; }
+    std::optional<Error> lastError() const { return lastError_; }
+    void clearLastError();
 
 signals:
+    void started();
+    void cancelled();
     void progress(const QString &assetId, qint64 received, qint64 total);
     void assetInstalled(const QString &assetId);
     void finished();                                    // every asset asked for is installed
     void failed(const QString &assetId, const nexa::Error &error);      // and the run stopped
 
 private:
+    void stop(bool notify);
     void next();
     void fetch();
     void onReadyRead();
@@ -65,11 +75,16 @@ private:
     engineassets::Asset current_;
     QNetworkReply *reply_{nullptr};
     QProcess *tarProcess_{nullptr};
+    std::shared_ptr<std::atomic_bool> unpackCancelled_;
     QFile part_;
     QTimer idle_;
     qint64 received_{0};
     qint64 resumedFrom_{0};
     quint64 generation_{0};
+    int retryCount_{0};
+    QString sslErrorDetail_;
+    QString lastErrorAssetId_;
+    std::optional<Error> lastError_;
     bool running_{false};
 };
 

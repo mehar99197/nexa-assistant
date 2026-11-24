@@ -21,6 +21,7 @@
 #include "voice/pipeline/VoicePipeline.h"
 #include "voice/stt/ISpeechRecognizer.h"
 #include "voice/tts/ITextToSpeech.h"
+#include "voice/wake/SherpaRuntime.h"
 
 #include <QElapsedTimer>
 #include <QJsonObject>
@@ -160,7 +161,9 @@ AppController::AppController(AppServices services, Config config, QString enviro
         const QString tool = runningActions_.take(id);
         // open_app, close_app and create_document move the user elsewhere; a command or typing
         // while an app is in front is a sign they are still there.
-        if (services_.context && (tool == u"type_text"_s || tool == u"run_command"_s || tool == u"create_document"_s)) {
+        if (services_.context
+            && (tool == u"type_text"_s || tool == u"run_command"_s || tool == u"run_powershell"_s
+                || tool == u"run_cmd"_s || tool == u"create_document"_s)) {
             services_.context->touch();
         }
         refreshAppContext();
@@ -384,8 +387,16 @@ quint64 AppController::submit(const QString &text, const QString &source, const 
                 request.shownFirst = tr("Into %1: `%2`").arg(services_.context->app().name, command.trimmed());
             }
         }
-    } else if (!canUseModel(true)) {
-        return 0;
+    } else {
+        QString why;
+        bool needsAccount = false;
+        if (!canUseModel(false, &why, &needsAccount)) {
+            // Never dropped in silence: the request stays in the chat with why it was not asked and what to do.
+            emit userMessageAccepted(prompt, source, request.attachments);
+            acknowledge(why, source, true);
+            if (needsAccount) emit accountRequired(why);
+            return 0;
+        }
     }
     const quint64 id = mission_->add(request);
     heads_.insert(channelOf(source), id);
@@ -607,9 +618,9 @@ void AppController::sayNextAnnouncement() {
 }
 
 // What a command did: said aloud when it was spoken, a line in the chat and the status bar either way.
-void AppController::acknowledge(const QString &text, const QString &source) {
+void AppController::acknowledge(const QString &text, const QString &source, bool error) {
     emit replyNotice(text);
-    emit statusChanged(text, false);
+    emit statusChanged(text, error);
     if (services_.voice && (source == u"voice"_s || source == u"phone-voice"_s)) services_.voice->speak(text);
 }
 
@@ -802,27 +813,29 @@ void AppController::askAboutPicture(const QString &tool, const QString &textTool
     heads_.insert(channelOf(request.source), mission_->add(request));
 }
 
-bool AppController::canUseModel(bool report) {
-    if (!provider_) {
-        if (report) emit statusChanged(tr("No AI provider is configured — open Settings."), true);
+bool AppController::canUseModel(bool report, QString *why, bool *needsAccount) {
+    const auto refuse = [this, report, why, needsAccount](const QString &reason, bool account) {
+        if (why) *why = reason;
+        if (needsAccount) *needsAccount = account;
+        if (report) {
+            emit statusChanged(reason, true);
+            if (account) emit accountRequired(reason);
+        }
         return false;
-    }
+    };
+    if (!provider_) return refuse(tr("No AI provider is configured — open Settings → Providers to add one."), false);
     const ProviderConfig *active = config_.active();
     if (active && ProviderRegistry::isNexaManaged(*active) && services_.account &&
         !services_.account->verifiedFeatures().nexaAi) {
-        const QString msg = tr("Nexa AI requires a Pro or Team plan (Settings → Account).");
-        if (report) {
-            emit statusChanged(msg, true);
-            emit accountRequired(msg);
-        }
-        return false;
+        return refuse(tr("Nexa AI requires a Pro or Team plan (Settings → Account)."), true);
     }
     // agy and opencode take an empty model as their own default, so they answer before (and
     // without) the model list, which agy needs about 16 s for.
     if (currentModel().isEmpty() && active && ProviderRegistry::needsModel(*active)) {
-        if (report) emit statusChanged(tr("Choose a model first (model list in the toolbar)."), true);
-        return false;
+        return refuse(tr("Choose a model first (model list in the toolbar)."), false);
     }
+    if (why) why->clear();
+    if (needsAccount) *needsAccount = false;
     return true;
 }
 
@@ -859,6 +872,11 @@ void AppController::newConversation() {
 
 void AppController::setConfirmer(ToolExecutor::Confirmer confirmer) {
     mission_->setFallbackConfirmer(std::move(confirmer));
+}
+
+void AppController::reloadVoice() {
+    if (services_.sherpa) services_.sherpa->load();
+    applyVoiceConfig();
 }
 
 void AppController::applyVoiceConfig() {
@@ -997,7 +1015,7 @@ QList<ProviderFacts> AppController::providerFacts() {
     const ProviderConfig *active = config_.active();
     for (const ProviderConfig &provider : config_.providers) {
         ProviderFacts fact{provider.id, provider.kind, provider.name, provider.defaultModel,
-                           provider.kind != kKindAgy && provider.kind != kKindCodex, {},
+                           provider.kind != kKindCodex, {},
                            active && active->id == provider.id};
         if (fact.isFirstChoice && provider_) fact.imageModels = provider_->imageModels();
         facts.append(fact);
@@ -1139,7 +1157,11 @@ QString AppController::browserParagraph() const {
     const QString target = services_.browserTarget ? services_.browserTarget() : QString();
     if (target.isEmpty()) return {};
     QString text = u"For anything on the web — opening a site, searching, reading or filling in a page — use the "
+#ifdef Q_OS_WIN
+                   "browser_* tools first; they work in %1 and open it themselves, so never open_app or start a "
+#else
                    "browser_* tools first; they work in %1 and open it themselves, so never open_app or xdg-open a "
+#endif
                    "browser for web work. Open a page with browser_navigate and read it with "
                    "browser_snapshot, a text outline in which every element has a ref; act on an element by giving its "
                    "ref as the target of browser_click, browser_type, browser_fill_form or browser_select_option. They "

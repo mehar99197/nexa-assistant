@@ -1,5 +1,18 @@
 # Nexa — guide for Claude Code
 
+> **Linux is frozen (the owner, 2026-11-24).** Linux shipped as **1.0.2** and is done: every later change is for
+> **Windows only**. Nothing Linux compiles or ships may change — the root helper, the D-Bus / polkit / systemd files,
+> the `.deb` scripts, and the Linux side of every shared file. Windows code goes inside `#ifdef Q_OS_WIN` (CMake:
+> `if(WIN32)`) or in Windows-only files (`Win*`, `packaging/installer.nsi`, `scripts/build-win.sh`).
+> `python3 -I scripts/linux_freeze.py check` proves it against `packaging/linux-freeze.manifest` (it hashes what a
+> Linux compiler sees of each shared file, so a change inside `#ifdef Q_OS_WIN` passes and anything else fails; `view
+> <file>` shows that Linux view); the pre-commit hook (`scripts/install-git-hooks.sh`), `scripts/build-win.sh` and the
+> CI run it, and `scripts/upload-release.sh` refuses `--linux`. A Linux change needs the owner's explicit go, then
+> `NEXA_LINUX_UNFREEZE=1 python3 -I scripts/linux_freeze.py update`. Never re-baseline to make the check pass. Every
+> brief to another agent (agy) carries this rule. A Windows-only release also needs the NDM backend to serve each OS's
+> newest file (today it serves one latest row: `upload-release.sh` refuses a version that would leave Linux or Android
+> without their file).
+
 Cross-platform AI assistant in C++20 + Qt 6 Widgets (Linux primary / GNOME on Wayland + Windows x64 + Android bridge). The full design, the owner's
 decisions and the milestone status live in **ARCHITECTURE.md** — read its *Status* section first and
 update it at the end of every milestone.
@@ -90,9 +103,13 @@ libstdc++ and the GL stack stay the host's), adds the pinned sherpa-onnx and Pip
 (`.github/workflows/build.yml`: Ubuntu 24.04, Qt 6.8 from aqtinstall, polkit-qt-1 built from source, the tests on a
 `dbus-run-session`, then the package and the container test; a tag `v*` publishes a GitHub Release) does on every push.
 The models are not in the package: `system/setup/EngineAssets` is the pinned manifest (the same URLs and hashes as the
-scripts — a test reads them), `AssetDownloader` fetches them with resume and verification into the user's folder, and
-Settings → Voice → **Speech models** drives it; `nexa-assistant --version` and `nexa-helper --version` answer with no
-display. A source build keeps `install-helper.sh` and the scripts as before.
+scripts — a test reads them), `AssetDownloader` fetches missing ones in the background on start (unless
+`voice.autoDownloadModels` is off, or in a scripted run: `--ask`/`--screenshot`/`--screenshot-settings`/`--hear`/`--new-instance`)
+with resume and verification into the user's folder, and Settings → Voice → **Speech models** also drives it;
+`nexa-assistant --version` and `nexa-helper --version` answer with no display. A source build keeps `install-helper.sh`
+and the scripts as before.
+For a portable Ubuntu 24.04 (`glibc 2.39`) `.deb` built locally on a newer rolling distro (such as Kali/sid, whose native `scripts/build-deb.sh` links against a newer `libc6`), `scripts/build-deb-docker.sh [--out ~/nexa-release-<ver>] [--jobs 4] [--skip-configure] [--with-tests] [--prep-only]` mirrors the CI `ubuntu-24.04` job inside an `ubuntu:24.04` Docker image (`nexa-deb-builder:24.04`, built from `packaging/docker/deb-builder.Dockerfile`). It mounts the repo and host `~/Qt/6.8.3/gcc_64` read-only (falling back to `aqtinstall` if absent), runs as `--user $(id -u):$(id -g)`, builds `polkit-qt-1` (`0.201.1`) and the out-of-tree CMake build (`NEXA_BUILD_TESTS=OFF`, 4 parallel jobs by default) under `~/.cache/nexa/deb-builder`, runs `scripts/build-deb.sh --skip-configure`, and prints the `.deb`'s `Version` and `Depends` lines; test the result with `scripts/test-deb.sh <deb>`.
+For Windows x64 without GitHub Actions, `scripts/build-win.sh [--build-dir build-win] [--out dist]` cross-compiles inside an `ubuntu:24.04` Docker container (`nexa-win-builder:24.04` with `g++-mingw-w64-x86-64-posix`, Qt 6.8.3 `win64_mingw` + `OpenSSL 3.0.16` + `libqrencode` + `Catch2` cached under `~/.cache/nexa/win64-sdk`, `whisper.cpp`, `sherpa-onnx`, `piper`, optional `osslsigncode`, and `makensis`), verifies zero missing non-OS DLLs and runs `nexa_guard_obf_test.exe` + `nexa-assistant.exe --version` under `wine64`, producing `dist/nexa-assistant-<ver>-win64-setup.exe` and `dist/nexa-assistant-<ver>-win64-portable.zip`. `scripts/upload-release.sh --windows <exe> [--linux <deb>]` verifies embedded PE/`.deb` metadata and uploads to `assistant.nexadownloadmanager.com` (via Hostinger SSH/SCP + MariaDB when SSH is enabled, or HTTPS `PUT /api/admin/releases/:id/artifact/:os`).
 
 The server (M30): the website and API live in the Nexa Download Manager repository (`~/Desktop/Work/nexadownloadmanager`,
 worktree `~/Desktop/Work/nexadownloadmanager-m30` on `website/two-products`; never touch the main checkout without
@@ -116,10 +133,17 @@ bus, so `--ask "share my screen" --ask "use screen_snapshot and name the window 
 `tests/fake-adb/adb` answers `uiautomator dump` with `tests/fake-ui-dump.xml`, so `android_snapshot` has a screen to read.
 
 Root helper (needs sudo — **the user runs it**, as `! sudo ./packaging/install-helper.sh`): installs
-`nexa-helper` so Nexa can run commands as root and type/click on Wayland. The script self-checks with
-`pkaction` and `busctl`, and `uninstall-helper.sh` removes every file it added. Without it, `run_root_command`
-and the input tools report the install command instead of failing quietly. Inspect it with
-`busctl --system introspect org.nexa.Helper /org/nexa/Helper` and `journalctl -u nexa-helper`.
+`nexa-helper` for source builds (refuses politely and exits 0 when the `nexa-assistant` `.deb` is installed, since
+the package already includes the helper) so Nexa can run commands as root and type/click on Wayland. The script
+self-checks with `pkaction` and `busctl`, and `uninstall-helper.sh` removes non-package files while keeping any path
+owned by an installed package (`dpkg -S`). Settings → Helper → **Test the helper** (and `HelperClient::authorize`) probes the version and runs a
+harmless root check (`id -u`) through polkit so the desktop's password prompt appears on the first check in a login.
+On Linux GUI starts (never in scripted runs: `--ask`/`--screenshot`/`--screenshot-settings`/`--hear`/`--new-instance`/`--say`/`--voice-file`),
+when the helper is installed, `helper.offerAccessAtStart` is on (Settings → Helper) and `isAuthorized()` says this login
+has not authorised yet, a non-modal top bar offers one-click **Allow…** / **Not now**, and clicking the status bar's
+helper label before access is granted does the same; polkit is never opened without a click.
+Without it, `run_root_command` and the input tools report the install/restore command instead of failing quietly.
+Inspect it with `busctl --system introspect org.nexa.Helper /org/nexa/Helper` and `journalctl -u nexa-helper`.
 It asks for the password once per login: `journalctl -u nexa-helper | grep "asking polkit"` should show one
 line per login, whatever the number of calls or Nexa processes. More than one means the authorisation is not
 being remembered — check `/run/nexa-helper/grants.json` and `journalctl -u polkit | grep ABRT`.
@@ -134,9 +158,12 @@ signed in, out of quota) and nothing has streamed, and the reply's header then s
 are the owner's own programs, on their own sign-in and quota, no key in Nexa: **opencode** — Nexa starts its own
 `opencode serve` on loopback (password made per start, in the child's environment only; folder
 `~/.cache/nexa/opencode`; about 10 s to be ready) — and **agy** (Google's
-Antigravity CLI, `~/.local/bin/agy`): one warm `agy --input-format stream-json` process per conversation, run with a
-home folder of Nexa's own (`~/.cache/nexa/agy/home`, whose `settings.json` denies agy's own tools — print mode would
-otherwise read files unasked) and an empty workspace (`~/.cache/nexa/agy/work`); `agy models` takes about 16 s. A third
+Antigravity CLI, `~/.local/bin/agy`): one warm `agy acp` (Agent Client Protocol, JSON-RPC 2.0 on stdio) process per
+conversation, which accepts images (`vision = true`), cancels turns with `session/cancel` (the next request then
+opens a new ACP session in the same warm process, ~40 ms: the old one holds the cancelled turn), refuses every
+`session/request_permission` request from agy so agy's own tools stay off, and runs with a home folder of Nexa's own
+(`~/.cache/nexa/agy/home`, whose `settings.json` also denies agy's own tools as defence in depth and for `agy models`)
+and an empty workspace (`~/.cache/nexa/agy/work`); `agy models` takes about 16 s. A third
 program, **Codex** (OpenAI's coding agent, on the owner's ChatGPT account), is added from Settings → Providers → Add →
 Programs, never a default: one warm `codex app-server` per conversation (`~/.cache/nexa/codex`, run in its empty `work`
 folder; found on the PATH, in `~/.local/bin` or `~/.npm-global/bin`), started with its own tools disabled. A fourth,
@@ -170,8 +197,9 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   `ai/` (OpenAiProvider, AnthropicProvider, GeminiProvider — each maps ChatRequest to its own wire format and
   decodes its own events; SseChatStream is the stream all three share; ToolCallAccumulator; the registry, whose
   `createChain` builds the `ProviderChain`, `createSignIn` the sign-in of a program, and `presets()` is the programs,
-  the hand-tuned entries, then the catalogue (187); the programs: `AgyProvider` + `AgySession` + `AgyEvents` (agy's
-  stream-json), `OpenCodeProvider` + `OpenCodeServer` + `OpenCodeWire` (opencode's server API), `CodexProvider` +
+  the hand-tuned entries, then the catalogue (187); the programs: `AgyProvider` + `AgySession` + `AgyAcp` (`agy acp`,
+  with image blocks and `session/request_permission` refusal) + `AgyEvents` (`agy models` and error mapping),
+  `OpenCodeProvider` + `OpenCodeServer` + `OpenCodeWire` (opencode's server API), `CodexProvider` +
   `CodexSession` (it also holds `CodexConnection`, one `codex app-server` and its JSON-RPC) + `CodexEvents` +
   `CodexProtocol` (the wire, pure), `ClaudeCodeProvider` + `ClaudeCodeSession` + `ClaudeCodeEvents` (Claude Code's
   stream-json, pure: events, the user turn with image blocks, `claude auth status --json` read for its plan alone,
@@ -291,11 +319,12 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   (the web remote's view of the app); `main.cc` is the composition root and applies the theme first.
 - `tests/` — Catch2 v3 (custom `TestMain.cc` with a QCoreApplication), one `<Class>Test.cc` per tested
   class; `FakeHttpServer.h` for provider tests; `AgentTest.cc` uses a scripted fake model; the programs have stand-ins,
-  `tests/fake-agy/agy` (print mode and `agy acp`), `tests/fake-opencode/opencode` (`serve`, with the sign-in routes),
+  `tests/fake-agy/agy` (`agy acp` for chat and sign-in, and `agy models`), `tests/fake-opencode/opencode` (`serve`, with the sign-in routes),
   `tests/fake-codex/codex` (`app-server`) and `tests/fake-claude/claude` (`-p` stream-json and `auth`) — no test starts
   the real ones.
 - `voice/` — microphone to speech and back: `capture/` (AudioCapture, AudioConverter → 16 kHz mono Int16,
-  EnergyVad, MicrophoneCheck = clipped or drowned sound and the steps of "Lower it", RecordedAudioInput for
+  EnergyVad, MicrophoneCheck = clipped, drowned or continuously silent — e.g. Bluetooth earbuds in A2DP mode for ~5 s,
+  reported once per device/session — sound and the steps of "Lower it", RecordedAudioInput for
   `--hear`), `listen/` (what hears speech and the name: `ListeningFront` = the Facade that runs a noise filter, a
   voice detector and the spotter inline or on a worker thread and reports sample positions; `AudioRing` = the raw
   audio requests are cut from; `IVoiceDetector` → EnergyVoiceDetector / SileroVoiceDetector; `IAudioFilter` →
@@ -363,7 +392,7 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   (`mode` = the wire key, `nodes` = the satellites lit), which `welcome` carries too; `lock` (hardcore mode holds the
   PC's keyboard and mouse) with the phone's `unlock`, and `approval` / `settled` with the phone's `answer` (a task's
   question, Approve / Deny on the page and in Nexa Phone). Phone requests carry the
-  Phone requests carry the source `phone` or `phone-voice`. `RemoteClient` is the phone's end of the same protocol (pair, hello, backoff, trust on first
+  source `phone` or `phone-voice`. `RemoteClient` is the phone's end of the same protocol (pair, hello, backoff, trust on first
   use pinned to the certificate's fingerprint); `RemoteProtocol` decodes both directions; Phone and Web sync active `ThemeStyle` (`Theme` wire message; CSP-safe CSSOM variables in `web/app.js`) and support file uploads (`POST /api/upload`). **Local API (M15 Part B)**: `remote/LocalApiServer` binds `127.0.0.1` only (off by default, Settings → Local API toggle + bearer token) exposing `GET /v1/models` and `POST /v1/chat/completions` over `ProviderChain` + `TurnLedger` with zero PC-tool execution, kept decoupled from `nexa_account` via `ConfigTransform`.
 - **Windows & cross-platform** (`system/`, `packaging/`, `.github/workflows/build.yml`): `WinInputLock` (`WH_KEYBOARD_LL` / `WH_MOUSE_LL` passing `SendInput` `LLKHF_INJECTED`/`LLMHF_INJECTED`; `Ctrl+Alt+Del` and UAC prompts remain OS-handled), `WinInputBackend` (`SendInput`), `RootCommandRunner` (`ShellExecuteExW` `"runas"` UAC elevation), `AppLauncher` / `DesktopEntryIndex` (Start Menu `.lnk`), `ProcessStats` / `SystemInfo` / `WpctlAudioController` (CoreAudio COM) / `MprisController` (`VK_MEDIA_*`) / `ScreenAwake` (`SetThreadExecutionState`) / `ScreenCapture` (`QScreen::grabWindow`). Packaging: `packaging/installer.nsi` + `packaging/nexa-assistant.rc`; `.github/workflows/build.yml` runs `cppcheck`, Ubuntu `.deb` (`scripts/build-deb.sh` `-Zgzip`), and MSYS2/MinGW64 Windows (Qt plugins + OpenSSL + pinned Windows sherpa-onnx/piper + NSIS `.exe` + `portable.txt` zip + optional `WINDOWS_CERT_P12` Authenticode).
 - **Away from home** (M21): `remote/RemoteRoutes` (pure: the ways a phone reaches this PC, ordered, on the wire),
@@ -485,7 +514,9 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   `tests/IntentRouterTest.cc` asserts the argument shapes.
 - **Only the owner's voice, hands-free**: once a voice is enrolled (Settings → Voice → My voice) and "Listen to" is the
   owner, `VoicePipeline` asks `ISpeakerGate` before any request it did not get from a key press — the spotter's
-  capture, the second net's sentence (before whisper hears it), the request after the name, a follow-up, a barge-in.
+  capture, the second net's sentence (before whisper hears it), the request after the name, a follow-up, a barge-in —
+  and surfaces a visible, non-spoken notice (rate-limited to one per ~30 s, logging nothing beyond the existing debug
+  line) when an utterance is dropped.
   Interrupting Nexa is by its name by default (`voice.bargeIn`: name | speech | off): Nexa must not hear itself. "Stop
   talking" stops the voice only, "stop" the task in view, "stop everything" is the panic. The voice profile is a
   person's biometric data: 0600, never logged, never sent anywhere, and no recording is kept — except the one

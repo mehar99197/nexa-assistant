@@ -170,6 +170,12 @@ void UpdateChecker::check(const QString &currentVersion) {
     connect(reply, &QNetworkReply::finished, this, [this, reply, currentVersion] {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray errBody = reply->read(4096);
+            if (status == 404 && QJsonDocument::fromJson(errBody).object().value(u"error"_s).toString() == u"no_release"_s) {
+                emit checkFailed(tr("No %1 update published yet.").arg(platformKey()));
+                return;
+            }
             emit checkFailed(reply->errorString());
             return;
         }
@@ -183,6 +189,7 @@ void UpdateChecker::check(const QString &currentVersion) {
         const QJsonObject peek = QJsonDocument::fromJson(body).object();
         const QString peekVer = peek.value(u"version"_s).toString().trimmed();
         if (!peekVer.isEmpty() && !isNewer(peekVer, currentVersion)) {
+            latestUpdate_.reset();
             emit upToDate();
             return;
         }
@@ -194,9 +201,11 @@ void UpdateChecker::check(const QString &currentVersion) {
             return;
         }
         if (!isNewer(info->version, currentVersion)) {
+            latestUpdate_.reset();
             emit upToDate();
             return;
         }
+        latestUpdate_ = *info;
         emit updateAvailable(info->version, info->url, info->notes, info->sha256);
     });
 }
@@ -227,7 +236,10 @@ void UpdateChecker::downloadUpdate(const QString &url, const QString &expectedSh
 
     auto hasher = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
     auto overflow = std::make_shared<bool>(false);
+    auto writeFailed = std::make_shared<bool>(false);
     auto receivedBytes = std::make_shared<qint64>(0);
+    activePartFile_ = outFile;
+    activePartPath_ = partPath;
 
     QNetworkRequest req(parsed);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
@@ -237,7 +249,8 @@ void UpdateChecker::downloadUpdate(const QString &url, const QString &expectedSh
     QNetworkReply *reply = downloadReply_;
 
     connect(reply, &QNetworkReply::downloadProgress, this, &UpdateChecker::downloadProgress);
-    connect(reply, &QNetworkReply::readyRead, this, [reply, outFile, hasher, overflow, receivedBytes] {
+    connect(reply, &QNetworkReply::readyRead, this,
+            [reply, outFile, hasher, overflow, writeFailed, receivedBytes] {
         const QByteArray chunk = reply->readAll();
         *receivedBytes += chunk.size();
         if (*receivedBytes > kMaxInstallerBytes) {
@@ -246,27 +259,40 @@ void UpdateChecker::downloadUpdate(const QString &url, const QString &expectedSh
             return;
         }
         if (outFile->write(chunk) != chunk.size()) {
+            *writeFailed = true;
             reply->abort();
             return;
         }
         hasher->addData(chunk);
     });
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, outFile, hasher, overflow, partPath, targetPath, expected] {
-                if (downloadReply_ == reply) downloadReply_ = nullptr;
+            [this, reply, outFile, hasher, overflow, writeFailed, receivedBytes, partPath, targetPath, expected] {
+                if (downloadReply_ == reply) {
+                    downloadReply_ = nullptr;
+                    activePartFile_.reset();
+                    activePartPath_.clear();
+                }
                 const QByteArray remaining = reply->readAll();
-                if (!remaining.isEmpty() && !*overflow) {
-                    outFile->write(remaining);
-                    hasher->addData(remaining);
+                if (!remaining.isEmpty() && !*overflow && !*writeFailed) {
+                    *receivedBytes += remaining.size();
+                    if (*receivedBytes > kMaxInstallerBytes) {
+                        *overflow = true;
+                    } else if (outFile->write(remaining) != remaining.size()) {
+                        *writeFailed = true;
+                    } else {
+                        hasher->addData(remaining);
+                    }
                 }
                 outFile->close();
-                const bool ok = reply->error() == QNetworkReply::NoError && !*overflow;
+                const bool ok = reply->error() == QNetworkReply::NoError && !*overflow && !*writeFailed;
                 const QString errStr = reply->errorString();
                 reply->deleteLater();
 
                 if (!ok) {
                     QFile::remove(partPath);
-                    emit downloadFailed(*overflow ? tr("Update download exceeded maximum size.") : errStr);
+                    emit downloadFailed(*overflow ? tr("Update download exceeded maximum size.")
+                                                  : (*writeFailed ? tr("Cannot write update file to %1.").arg(partPath)
+                                                                  : errStr));
                     return;
                 }
                 const QString actual = QString::fromLatin1(hasher->result().toHex());
@@ -291,6 +317,14 @@ void UpdateChecker::cancelDownload() {
     downloadReply_->abort();
     downloadReply_->deleteLater();
     downloadReply_ = nullptr;
+    if (activePartFile_) {
+        activePartFile_->close();
+        activePartFile_.reset();
+    }
+    if (!activePartPath_.isEmpty()) {
+        QFile::remove(activePartPath_);
+        activePartPath_.clear();
+    }
 }
 
 bool UpdateChecker::launchInstaller(const QString &filePath) {

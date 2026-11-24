@@ -16,9 +16,42 @@ using namespace Qt::StringLiterals;
 
 namespace nexa {
 
+namespace {
+
+// ATX markdown headings ("### Error", "### Ran Playwright code", "## Page"): 1–6 '#' followed by whitespace or EOL.
+// Leaves non-headings like "#include <stdio.h>" alone.
+bool isMarkdownHeading(const QString &trimmed) {
+    qsizetype hashes = 0;
+    while (hashes < trimmed.size() && trimmed.at(hashes) == u'#') ++hashes;
+    if (hashes == 0 || hashes > 6) return false;
+    return hashes == trimmed.size() || trimmed.at(hashes).isSpace();
+}
+
+// Markdown fenced code delimiter ("```js", "```", "~~~").
+bool isCodeFence(const QString &trimmed) {
+    return trimmed.startsWith(u"```"_s) || trimmed.startsWith(u"~~~"_s);
+}
+
+} // namespace
+
+QString firstSummaryLine(const QString &text) {
+    QString firstNonEmpty;
+    qsizetype pos = 0;
+    while (pos <= text.size()) {
+        qsizetype end = text.indexOf(u'\n', pos);
+        if (end < 0) end = text.size();
+        const QString line = text.mid(pos, end - pos).trimmed();
+        pos = end + 1;
+        if (line.isEmpty()) continue;
+        if (firstNonEmpty.isEmpty()) firstNonEmpty = line;
+        if (isMarkdownHeading(line) || isCodeFence(line)) continue;
+        return line;
+    }
+    return firstNonEmpty.isEmpty() ? text.simplified() : firstNonEmpty;
+}
+
 QString summarize(const QString &text, qsizetype maxLength) {
-    QString line = text.section(u'\n', 0, 0).trimmed();
-    if (line.isEmpty()) line = text.simplified();
+    QString line = firstSummaryLine(text);
     if (line.size() > maxLength) line = line.left(maxLength - 1) + u"…"_s;
     return line;
 }

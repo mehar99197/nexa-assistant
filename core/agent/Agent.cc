@@ -30,7 +30,7 @@ void Agent::run(IAiProvider *provider, Conversation *conversation, const QString
     pendingCalls_.clear();
     currentCall_.reset();
     pendingImages_.clear();
-    pendingBlind_.clear();
+    pendingBlind_.reset();
     ++generation_;
     running_ = true;
     requestStep();
@@ -92,7 +92,7 @@ void Agent::sendStep() {
     textTools_ = !provider_->capabilities().nativeTools;
     ChatRequest request = conversation_->buildRequest(model_, tools);
     if (textTools_) request = TextToolParser::asTextRequest(request);
-    // A model known to refuse images, or a provider that takes none (agy), gets the words alone and a
+    // A model known to refuse images, or a provider that takes none (Codex), gets the words alone and a
     // note where each image was; the user hears about a provider once.
     stepHadImages_ = hasImages(request);
     // What the provider knows about this model wins (a chain can take the picture to one that sees);
@@ -132,7 +132,7 @@ void Agent::sendStep() {
         // them, and the user told — otherwise every request after the screenshot would fail. The
         // model is remembered as blind only once the retry gets through: a retry that fails too
         // has taught nothing about images.
-        if (stepHadImages_ && pendingBlind_.isEmpty() && refusesImages(error)) {
+        if (stepHadImages_ && !pendingBlind_ && refusesImages(error)) {
             pendingBlind_ = model_;
             qCInfo(lcAi) << model_ << "cannot see images:" << error.message;
             emit notice(u"%1 cannot see images, so the screenshot was left out of the request. A vision-capable "
@@ -142,7 +142,7 @@ void Agent::sendStep() {
             sendStep();
             return;
         }
-        pendingBlind_.clear();
+        pendingBlind_.reset();
         if (!stream->text().isEmpty()) conversation_->addAssistant(stream->text());
         stop(error, FinishReason::Other);
     });
@@ -193,9 +193,9 @@ void Agent::stripImages(ChatRequest &request) {
 
 void Agent::onStepFinished(ChatStream *stream, FinishReason reason) {
     if (stream != stream_.get()) return;
-    if (!pendingBlind_.isEmpty()) {
-        blindModels_.insert(pendingBlind_);     // the retry without images got through: it was the images
-        pendingBlind_.clear();
+    if (pendingBlind_) {
+        blindModels_.insert(*pendingBlind_);    // the retry without images got through: it was the images
+        pendingBlind_.reset();
     }
     QString text = stream->text();
     QList<ToolCall> calls = stream->toolCalls();
@@ -283,7 +283,9 @@ void Agent::runNextTool() {
         const QString text = result ? result.value().text : u"Error: "_s + result.error().message;
         conversation_->addToolResult(call.id, call.name, text);
         if (result && result.value().image) pendingImages_.append(*result.value().image);
-        emit toolFinished(call.name, result.isOk(), summarize(text), timer.elapsed());
+        const QString summary = result ? summarize(result.value().text)
+                                       : summarize(u"Error: "_s + firstSummaryLine(result.error().message));
+        emit toolFinished(call.name, result.isOk(), summary, timer.elapsed());
         runNextTool();
     });
 }

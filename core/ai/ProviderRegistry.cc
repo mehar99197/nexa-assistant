@@ -52,13 +52,24 @@ ProviderRegistry::ProviderRegistry(HttpClient *http) : http_(http) {
 ProviderRegistry::~ProviderRegistry() = default;
 
 std::shared_ptr<OpenCodeServer> ProviderRegistry::openCodeServer(const ProviderConfig &config) const {
-    const QString url = config.baseUrl.trimmed();
-    const QString key = url + u'|' + config.apiKey;
+    const QString target = config.baseUrl.trimmed();
+    const bool isHttpUrl =
+        target.startsWith(u"http://"_s, Qt::CaseInsensitive) || target.startsWith(u"https://"_s, Qt::CaseInsensitive);
+    const QString key = (isHttpUrl ? u"url:"_s : u"local:"_s) + target + u'|' + config.apiKey;
     std::shared_ptr<OpenCodeServer> &server = openCodeServers_[key];
+    if (isHttpUrl) {
+        if (!server) server = std::make_shared<OpenCodeServer>(http_, QString(), QUrl(target), config.apiKey);
+        return server;
+    }
+    // A local path or empty target: Nexa starts opencode itself. If opencode was missing earlier
+    // and is installed (or its path fixed) now, replace the stale missing-program server.
     if (!server) {
-        // A URL is a server the user runs; otherwise Nexa starts opencode itself.
-        const QString program = url.isEmpty() ? findProgram(u"opencode"_s) : QString();
-        server = std::make_shared<OpenCodeServer>(http_, program, url.isEmpty() ? QUrl() : QUrl(url), config.apiKey);
+        const QString program = findProgram(u"opencode"_s, target);
+        server = std::make_shared<OpenCodeServer>(http_, program, QUrl(), config.apiKey);
+    } else if (!server->hasProgram()) {
+        if (const QString program = findProgram(u"opencode"_s, target); !program.isEmpty()) {
+            server = std::make_shared<OpenCodeServer>(http_, program, QUrl(), config.apiKey);
+        }
     }
     return server;
 }

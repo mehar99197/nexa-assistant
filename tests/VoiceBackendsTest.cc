@@ -120,7 +120,11 @@ TEST_CASE("Without sherpa-onnx the front hears by loudness and says how to get t
     CHECK(build.front->detectorName() == u"loudness"_s);
     CHECK_FALSE(build.front->hasSpotter());
     REQUIRE_FALSE(build.problems.isEmpty());
+#ifdef Q_OS_WIN
+    CHECK(build.problems.join(u' ').contains(u"Settings → Voice"_s));
+#else
     CHECK(build.problems.join(u' ').contains(u"scripts/download-sherpa.sh"_s));
+#endif
 }
 
 TEST_CASE("Codex has no speech models either") {

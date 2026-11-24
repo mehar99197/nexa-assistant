@@ -377,8 +377,13 @@ QHttpServerResponse RemoteServer::uploadRoute(const QHttpServerRequest &request)
         }
         for (int i = 0; i < rawFiles.size(); ++i) {
             const QJsonObject entry = rawFiles.at(i).toObject();
-            const QByteArray b64 = entry.contains(u"data"_s) ? entry.value(u"data"_s).toString().toLatin1()
-                                                             : entry.value(u"dataBase64"_s).toString().toLatin1();
+            QByteArray b64 = entry.contains(u"data"_s) ? entry.value(u"data"_s).toString().toLatin1()
+                                                       : entry.value(u"dataBase64"_s).toString().toLatin1();
+            if (b64.startsWith("data:")) {
+                if (const qsizetype comma = b64.indexOf(";base64,"); comma >= 0) {
+                    b64 = b64.mid(comma + 8);
+                }
+            }
             const QByteArray raw = QByteArray::fromBase64(b64);
             if (raw.isEmpty() && !b64.isEmpty()) continue;
             if (raw.size() > kMaxUploadFileBytes) {
@@ -392,7 +397,18 @@ QHttpServerResponse RemoteServer::uploadRoute(const QHttpServerRequest &request)
             if (safeName.isEmpty() || safeName == u"."_s || safeName == u".."_s) {
                 safeName = u"file-%1.bin"_s.arg(i + 1);
             }
-            const QString destPath = uploadDir + u'/' + safeName;
+            QString destPath = uploadDir + u'/' + safeName;
+            if (QFileInfo::exists(destPath)) {
+                const QFileInfo fi(safeName);
+                const QString base = fi.completeBaseName();
+                const QString ext = fi.suffix();
+                for (int n = 2; QFileInfo::exists(destPath); ++n) {
+                    const QString numbered = ext.isEmpty()
+                        ? u"%1 (%2)"_s.arg(base).arg(n)
+                        : u"%1 (%2).%3"_s.arg(base).arg(n).arg(ext);
+                    destPath = uploadDir + u'/' + numbered;
+                }
+            }
             QFile out(destPath);
             if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
                 return noStore(QHttpServerResponse(QJsonObject{{u"error"_s, tr("Could not store uploaded file.")}},

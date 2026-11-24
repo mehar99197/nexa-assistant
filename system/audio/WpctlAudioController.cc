@@ -39,7 +39,7 @@ struct ComScope {
 Result<VolumeState> winWithEndpoint(bool microphone, const std::function<HRESULT(IAudioEndpointVolume *)> &fn) {
     ComScope com;
     if (FAILED(com.hr) && com.hr != RPC_E_CHANGED_MODE) {
-        return Error{ErrorCode::Io, u"COM initialization failed (0x%1)"_s.arg(quint32(com.hr), 8, 16, u'0')};
+        return Error{ErrorCode::Io, u"COM initialization failed (0x%1)"_s.arg(quint32(com.hr), 8, 16, QLatin1Char('0'))};
     }
     IMMDeviceEnumerator *enumerator = nullptr;
     HRESULT hr = ::CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator,
@@ -64,7 +64,7 @@ Result<VolumeState> winWithEndpoint(bool microphone, const std::function<HRESULT
         hr = fn(endpoint);
         if (FAILED(hr)) {
             endpoint->Release();
-            return Error{ErrorCode::Io, u"Audio control failed (0x%1)"_s.arg(quint32(hr), 8, 16, u'0')};
+            return Error{ErrorCode::Io, u"Audio control failed (0x%1)"_s.arg(quint32(hr), 8, 16, QLatin1Char('0'))};
         }
     }
     float scalar = 0.0f;

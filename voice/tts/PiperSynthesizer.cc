@@ -1,10 +1,12 @@
 #include "voice/tts/PiperSynthesizer.h"
 
 #include "core/Logging.h"
+#include "core/ProcessUtils.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcessEnvironment>
 
 #include <cmath>
 
@@ -24,6 +26,14 @@ PiperSynthesizer::PiperSynthesizer(QString binary, QString model, double rate, Q
         qCDebug(lcVoice) << "piper:" << process_.readAllStandardError().trimmed();
     });
     connect(&process_, &QProcess::finished, this, [this](int exitCode) {
+#ifdef Q_OS_WIN
+        if (static_cast<quint32>(exitCode) == 0xC0000135u) {
+            failAll(Error{ErrorCode::NotFound,
+                          u"Piper could not start because a Windows runtime DLL is missing (install Microsoft Visual "
+                          "C++ 2015–2022 Redistributable x64)."_s});
+            return;
+        }
+#endif
         failAll(Error{ErrorCode::Io, u"Piper stopped unexpectedly (exit code %1)."_s.arg(exitCode)});
     });
     connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
@@ -69,9 +79,25 @@ void PiperSynthesizer::cancel() {
 bool PiperSynthesizer::ensureRunning() {
     if (process_.state() != QProcess::NotRunning) return true;
     if (!outputDir_.isValid() || !QFileInfo(binary_).isExecutable() || !QFileInfo::exists(model_)) return false;
+    const QString binDir = QFileInfo(binary_).absolutePath();
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+#ifdef Q_OS_WIN
+    const QString pathEnv = env.value(u"PATH"_s);
+    const QString nativeBinDir = QDir::toNativeSeparators(binDir);
+    env.insert(u"PATH"_s, pathEnv.isEmpty() ? nativeBinDir : nativeBinDir + QDir::listSeparator() + pathEnv);
+    QStringList arguments{u"--model"_s, QDir::toNativeSeparators(model_),
+                          u"--output_dir"_s, QDir::toNativeSeparators(outputDir_.path()), u"--quiet"_s};
+#else
     QStringList arguments{u"--model"_s, model_, u"--output_dir"_s, outputDir_.path(), u"--quiet"_s};
+#endif
+    if (const QString espeakData = binDir + u"/espeak-ng-data"_s; QFileInfo(espeakData).isDir()) {
+        arguments << u"--espeak_data"_s << QDir::toNativeSeparators(espeakData);
+    }
     // Rate ±1 → phonemes 1.6× shorter / longer.
     if (rate_ != 0.0) arguments << u"--length_scale"_s << QString::number(std::pow(1.6, -rate_), 'f', 2);
+    process_.setProcessEnvironment(env);
+    process_.setWorkingDirectory(binDir);
+    process::configureChild(process_);
     stdout_.clear();
     discard_ = 0;
     process_.start(binary_, arguments);
@@ -86,7 +112,11 @@ void PiperSynthesizer::readOutput() {
         const QString path = QDir::cleanPath(QDir::fromNativeSeparators(QString::fromUtf8(stdout_.left(newline)).trimmed()));
         stdout_.remove(0, newline + 1);
         // Only ever touch files in our own directory, whatever Piper prints.
+#ifdef Q_OS_WIN
+        if (!path.startsWith(prefix, Qt::CaseInsensitive) || path.contains(u"/../"_s)) continue;
+#else
         if (!path.startsWith(prefix) || path.contains(u"/../"_s)) continue;
+#endif
 
         QFile file(path);
         const QByteArray wav = file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();

@@ -28,7 +28,7 @@ namespace {
 
 class FakeMicrophone : public IAudioInput {
 public:
-    QString name() const override { return u"fake"_s; }
+    QString name() const override { return deviceName; }
     Result<void> start() override {
         if (broken) return Error{ErrorCode::Io, u"no microphone"_s};
         active = true;
@@ -42,6 +42,7 @@ public:
         for (qsizetype offset = 0; offset < pcm.size(); offset += 640) emit audio(pcm.mid(offset, 640));
     }
 
+    QString deviceName{u"fake"_s};
     bool active{false};
     bool broken{false};
     int starts{0};
@@ -894,4 +895,81 @@ TEST_CASE("A request says whether the owner's own voice was heard: only the gate
     REQUIRE(QTest::qWaitFor([&open] { return open.recognizer->pending(); }, 2000));
     open.recognizer->answer(u"Unlock."_s);
     CHECK_FALSE(openOwner);
+}
+
+TEST_CASE("A silent microphone is reported once per device while listening, and not spoken") {
+    const QByteArray dead(5'000 * 32, '\0');
+
+    // Wake word on: 5 s of digital silence reports the device name once, never speaks it.
+    WakeRig wake;
+    wake.microphone.deviceName = u"AirPods Pro"_s;
+    // Re-open the microphone so beginSession sees the updated device name.
+    wake.pipeline.setSettings({.wakeWord = false});
+    wake.pipeline.setSettings({.wakeWord = true});
+    QSignalSpy trouble(&wake.pipeline, &VoicePipeline::microphoneOverloaded);
+    wake.microphone.play(dead);
+    REQUIRE(trouble.count() == 1);
+    CHECK(trouble.at(0).at(0).toString()
+          == u"The microphone “AirPods Pro” gives no sound. Bluetooth earbuds in music mode have no microphone — "
+             "choose another input in GNOME Settings → Sound, or switch the earbuds to their Headset profile."_s);
+    CHECK(wake.pipeline.microphoneIsSilent());
+    CHECK(wake.voice->spoken.isEmpty());
+    wake.microphone.play(dead);
+    CHECK(trouble.count() == 1);
+
+    // Push-to-talk on a silent device: reports once and does not overwrite with "I didn't hear anything."
+    Rig talk;
+    talk.microphone.deviceName = u"Buds A2DP"_s;
+    QSignalSpy talkTrouble(&talk.pipeline, &VoicePipeline::microphoneOverloaded);
+    QSignalSpy talkNotices(&talk.pipeline, &VoicePipeline::notice);
+    talk.pipeline.startListening(true);
+    talk.microphone.play(dead);
+    REQUIRE(talkTrouble.count() == 1);
+    CHECK(talkTrouble.at(0).at(0).toString().contains(u"“Buds A2DP”"_s));
+    talk.pipeline.stopListening();
+    CHECK(talkNotices.isEmpty());
+}
+
+TEST_CASE("An utterance dropped by the owner-voice gate surfaces a visible, non-spoken, rate-limited notice") {
+    const QString expected =
+        u"I heard a request, but it did not sound like your enrolled voice. Enrol again in Settings → Voice → My voice, "
+        "or set “Listen to” to anyone."_s;
+
+    WakeRig rig;
+    ScriptedGate gate;
+    gate.owners = {false, false, false};
+    rig.pipeline.setSpeakerGate(&gate);
+    rig.pipeline.setSettings({.wakeWord = true, .strangerNoticeCooldownMs = 80});
+    QSignalSpy notices(&rig.pipeline, &VoicePipeline::notice);
+    QSignalSpy strangers(&rig.pipeline, &VoicePipeline::strangerIgnored);
+
+    // First rejected utterance: visible notice emitted, nothing spoken, request still blocked.
+    rig.microphone.play(testaudio::quiet(800) + testaudio::speech(900) + testaudio::quiet(1200));
+    REQUIRE(QTest::qWaitFor([&strangers] { return strangers.size() == 1; }, 2000));
+    REQUIRE(notices.size() == 1);
+    CHECK(notices.at(0).at(0).toString() == expected);
+    CHECK(rig.voice->spoken.isEmpty());
+    CHECK(rig.local->requests == 0);
+    CHECK(rig.requests.isEmpty());
+
+    // Second rejected utterance within the cooldown: strangerIgnored still fires, notice is rate-limited.
+    rig.microphone.play(testaudio::speech(900) + testaudio::quiet(1200));
+    REQUIRE(QTest::qWaitFor([&strangers] { return strangers.size() == 2; }, 2000));
+    CHECK(notices.size() == 1);
+    CHECK(rig.local->requests == 0);
+
+    // Once the cooldown elapses, the next rejected utterance surfaces the notice again.
+    QTest::qWait(100);
+    rig.microphone.play(testaudio::speech(900) + testaudio::quiet(1200));
+    REQUIRE(QTest::qWaitFor([&strangers] { return strangers.size() == 3; }, 2000));
+    CHECK(notices.size() == 2);
+    CHECK(notices.at(1).at(0).toString() == expected);
+    CHECK(rig.voice->spoken.isEmpty());
+
+    // Accepted owner speech produces no stranger notice.
+    gate.owners = {true};
+    QTest::qWait(100);
+    rig.microphone.play(testaudio::speech(900) + testaudio::quiet(1200));
+    REQUIRE(QTest::qWaitFor([&rig] { return rig.local->pending(); }, 2000));
+    CHECK(notices.size() == 2);
 }

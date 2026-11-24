@@ -362,7 +362,11 @@ void ChatPage::clearPendingFiles() {
 void ChatPage::refreshFileStrip() {
     while (fileChips_->count() > 1) {
         QLayoutItem *item = fileChips_->takeAt(0);
-        delete item->widget();
+        if (QWidget *w = item->widget()) {
+            w->hide();
+            w->setParent(nullptr);
+            w->deleteLater();
+        }
         delete item;
     }
     for (int i = 0; i < pendingFiles_.size(); ++i) {
@@ -372,7 +376,7 @@ void ChatPage::refreshFileStrip() {
         if (name.isEmpty()) name = path;
         auto *chip = new QToolButton(fileStrip_);
         chip->setObjectName(u"attachmentChip"_s);
-        chip->setText(u"📎 %1 ×"_s.arg(name));
+        chip->setText(u"📎 %1 ×"_s.arg(QString(name).replace(u'&', u"&&"_s)));
         chip->setToolTip(tr("Remove %1").arg(name));
         connect(chip, &QToolButton::clicked, this, [this, i] {
             if (i >= 0 && i < pendingFiles_.size()) {

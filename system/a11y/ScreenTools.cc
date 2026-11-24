@@ -6,6 +6,7 @@
 #include "proto/KeyMap.h"
 #include "system/a11y/IScreenReader.h"
 #include "system/a11y/ScreenOutline.h"
+#include "system/helper/HelperClient.h"
 #include "system/input/IInputBackend.h"
 
 #include <QElapsedTimer>
@@ -213,10 +214,16 @@ void addClick(ToolRegistry &registry, const std::shared_ptr<Shared> &shared) {
             // Nothing to do on it: give it the keyboard and press the key that activates it.
             IInputBackend *backend = shared->input ? shared->input() : nullptr;
             if (!backend) {
+#ifdef Q_OS_WIN
+                done(Error{ErrorCode::NotSupported,
+                           u"%1 (%2) has no action of its own, and Nexa cannot press keys on this PC: Windows "
+                           "SendInput is unavailable."_s.arg(name, id)});
+#else
                 done(Error{ErrorCode::NotSupported,
                            u"%1 (%2) has no action of its own, and Nexa cannot press keys on this desktop: the root helper "
-                           "is not installed (sudo ./packaging/install-helper.sh) and the desktop offers no remote-control portal."_s
-                               .arg(name, id)});
+                           "is not installed (%3) and the desktop offers no remote-control portal."_s
+                               .arg(name, id, HelperClient::installCommand())});
+#endif
                 return;
             }
             const bool toggle = isToggle(shared->current.roles.value(id));
@@ -286,9 +293,14 @@ void addType(ToolRegistry &registry, const std::shared_ptr<Shared> &shared) {
         }
         IInputBackend *backend = shared->input ? shared->input() : nullptr;
         if (!backend) {
+#ifdef Q_OS_WIN
             done(Error{ErrorCode::NotSupported,
-                       u"Nexa cannot type on this desktop: the root helper is not installed (sudo ./packaging/install-helper.sh) "
-                       "and the desktop offers no remote-control portal."_s});
+                       u"Nexa cannot type on this PC: Windows SendInput is unavailable."_s});
+#else
+            done(Error{ErrorCode::NotSupported,
+                       u"Nexa cannot type on this desktop: the root helper is not installed (%1) "
+                       "and the desktop offers no remote-control portal."_s.arg(HelperClient::installCommand())});
+#endif
             return;
         }
         shared->reader->grabFocus(node, [backend, words, name, id, done](Result<void> focused) {

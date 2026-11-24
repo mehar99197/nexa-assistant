@@ -1,6 +1,7 @@
 #include "system/browser/PlaywrightInstaller.h"
 
 #include "core/Logging.h"
+#include "core/ai/ProgramLookup.h"
 #include "system/commands/LocalCommandRunner.h"
 
 #include <QDir>
@@ -60,7 +61,7 @@ bool PlaywrightInstaller::hasChromium() const {
 }
 
 QString PlaywrightInstaller::nodeProgram() {
-    if (const QString found = QStandardPaths::findExecutable(u"node"_s); !found.isEmpty()) return found;
+    if (const QString found = findProgram(u"node"_s); !found.isEmpty()) return found;
 #ifdef Q_OS_WIN
     QStringList dirs;
     for (const QString &base : {qEnvironmentVariable("ProgramFiles"), qEnvironmentVariable("ProgramFiles(x86)"),

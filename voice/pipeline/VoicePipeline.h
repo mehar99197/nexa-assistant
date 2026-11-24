@@ -48,6 +48,7 @@ public:
         int endPauseMs{1400};       // this much quiet ends a request (Settings → Voice → Pause before I'm done)
         bool followUps{true};       // after a spoken reply, listen for a follow-up without the name
         int followUpMs{8000};       // …for this long
+        int strangerNoticeCooldownMs{30'000};   // rate-limit visible notices when the owner-voice gate drops speech
     };
 
     explicit VoicePipeline(IAudioInput *input, QObject *parent = nullptr);
@@ -74,8 +75,9 @@ public:
     bool wakeWordActive() const;
     QString recognizerName() const;
     QString speechName() const;
-    // What is wrong with the microphone's sound (clipped, drowned in noise); empty when it is fine.
+    // What is wrong with the microphone's sound (clipped, drowned in noise, silent); empty when it is fine.
     QString microphoneTrouble() const { return micCheck_.describe(); }
+    bool microphoneIsSilent() const { return micCheck_.silent(); }
     // Keeps the microphone open for `ms` and measures what it hears (Settings' "Lower it").
     void measureLevels(int ms, std::function<void(MicrophoneCheck::Stats)> done);
     // Keeps the microphone open for `ms` and hands back what it heard, as it came (enrolling the owner's voice).
@@ -173,6 +175,7 @@ private:
     double lastRequestLevelDb_{-100.0}; // how loud the owner's last request was
     MicrophoneCheck micCheck_;
     qint64 micSamples_{0};              // heard since Nexa started: the check's clock
+    QElapsedTimer strangerNoticeClock_; // rate-limits the visible owner-voice rejection notice
     bool measuring_{false};
     QByteArray measured_;
     QTimer followUpOpener_;             // the window opens a moment after the speech

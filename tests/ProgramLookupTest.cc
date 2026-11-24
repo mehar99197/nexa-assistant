@@ -56,6 +56,7 @@ TEST_CASE("The folders searched are the per-user installers' own, nvm's newest n
 
     const QStringList dirs = programSearchDirs(h);
     CHECK(dirs.contains(h + u"/.local/bin"_s));
+    CHECK(dirs.contains(h + u"/.opencode/bin"_s));
     CHECK(dirs.contains(h + u"/.npm-global/bin"_s));
 #ifdef Q_OS_WIN
     CHECK(dirs.contains(h + u"/.npm-packages"_s));
@@ -86,7 +87,10 @@ TEST_CASE("A program is found in the first folder that has it, and a configured 
 
     CHECK(findProgram(u"codex"_s, programPath(h + u"/.nvm/versions/node/v22.11.0/bin/codex"_s))
           == programPath(h + u"/.nvm/versions/node/v22.11.0/bin/codex"_s));
+    const QString quoted = u'"' + programPath(h + u"/.nvm/versions/node/v22.11.0/bin/codex"_s) + u'"';
+    CHECK(findProgram(u"codex"_s, quoted) == programPath(h + u"/.nvm/versions/node/v22.11.0/bin/codex"_s));
     CHECK(findProgram(u"codex"_s, h + u"/missing/codex"_s).isEmpty());    // a wrong path is not second-guessed
+    CHECK_FALSE(programSearchHint().isEmpty());
 }
 
 TEST_CASE("A program started by Nexa finds what lives beside it (node beside an nvm codex)") {

@@ -50,7 +50,7 @@ SpeechdTtsBackend::SpeechdTtsBackend(const QString &voice, double rate, QObject 
                 speaking_ = false;
                 announced_ = false;
                 stopping_ = false;
-                emit failed(Error{ErrorCode::Io, u"Speech Dispatcher: %1"_s.arg(message)});
+                emit failed(Error{ErrorCode::Io, u"%1: %2"_s.arg(name(), message)});
             });
 }
 

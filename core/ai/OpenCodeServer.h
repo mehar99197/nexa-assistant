@@ -38,6 +38,7 @@ public:
     void ensureStarted(std::function<void(Result<void>)> done);
     QNetworkRequest request(const QString &path) const;
     bool isReady() const { return state_ == State::Ready; }
+    bool hasProgram() const { return !program_.isEmpty(); }
     void setStartTimeoutMs(int ms) { startTimeoutMs_ = ms; }
     qint64 processId() const;
     HttpClient *http() const { return http_; }

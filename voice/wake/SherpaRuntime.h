@@ -83,8 +83,9 @@ private:
     QString dir_;
     QString libraryDir_;
     QLibrary library_;
-    bool attempted_{false};
     bool loaded_{false};
+    bool speakerSymbols_{false};
+    bool ttsSymbols_{false};
     bool speakers_{false};
     bool tts_{false};
     QString problem_;

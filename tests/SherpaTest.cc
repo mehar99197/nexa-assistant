@@ -18,11 +18,17 @@
 using namespace nexa;
 using namespace Qt::StringLiterals;
 
-TEST_CASE("Without the library, the runtime says how to install it") {
+TEST_CASE("Without the library, the runtime says how to install it and retries after files appear") {
     SherpaRuntime runtime(u"/nonexistent/nexa-sherpa"_s);
     CHECK_FALSE(runtime.load());
     CHECK_FALSE(runtime.available());
+#ifdef Q_OS_WIN
+    CHECK(runtime.problem().contains(u"Settings → Voice"_s));
+#else
     CHECK(runtime.problem().contains(u"scripts/download-sherpa.sh"_s));
+#endif
+    CHECK_FALSE(runtime.load());
+    CHECK_FALSE(runtime.problem().isEmpty());
 }
 
 TEST_CASE("The spotter places the phrase before the moment it noticed it") {

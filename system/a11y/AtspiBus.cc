@@ -109,7 +109,7 @@ void AtspiBus::ensureConnected() const {
     const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
     if (FAILED(hrCo) && hrCo != RPC_E_CHANGED_MODE) {
         reason_ = u"Windows COM could not be initialised for UI Automation (0x%1)."_s
-                      .arg(static_cast<quint32>(hrCo), 8, 16, u'0');
+                      .arg(static_cast<quint32>(hrCo), 8, 16, QLatin1Char('0'));
         return;
     }
     IUnknown *uia = nullptr;
@@ -121,7 +121,7 @@ void AtspiBus::ensureConnected() const {
         qCInfo(lcApp).noquote() << "a11y: Windows UI Automation ready";
     } else {
         reason_ = u"Windows UI Automation is not available (0x%1)."_s
-                      .arg(static_cast<quint32>(hr), 8, 16, u'0');
+                      .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0'));
         qCInfo(lcApp).noquote() << "a11y:" << reason_;
     }
     if (needUninit) ::CoUninitialize();

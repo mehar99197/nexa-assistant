@@ -4,6 +4,7 @@
 #include "QtStringMakers.h"
 
 #include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
@@ -12,6 +13,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTest>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -92,6 +94,8 @@ TEST_CASE("UpdateChecker: check and download verify SHA-256 end-to-end", "[accou
     REQUIRE(availSpy.wait(3000));
     CHECK(availSpy.last().at(0).toString() == u"1.2.0"_s);
     CHECK(availSpy.last().at(3).toString() == goodSha);
+    REQUIRE(checker.latestUpdate().has_value());
+    CHECK(checker.latestUpdate()->version == u"1.2.0"_s);
 
     QSignalSpy readySpy(&checker, &UpdateChecker::downloadReady);
     QSignalSpy failedSpy(&checker, &UpdateChecker::downloadFailed);
@@ -106,4 +110,10 @@ TEST_CASE("UpdateChecker: check and download verify SHA-256 end-to-end", "[accou
     checker.downloadUpdate(dlUrl, QString(64, u'0'), u"1.2.0"_s);
     REQUIRE(failedSpy.wait(3000));
     CHECK(failedSpy.last().at(0).toString().contains(u"SHA-256 verification"_s));
+
+    // cancelDownload() leaves no .part file behind
+    checker.downloadUpdate(dlUrl, goodSha, u"1.2.1"_s);
+    checker.cancelDownload();
+    QTest::qWait(50);
+    CHECK(QDir(QFileInfo(downloadedPath).absolutePath()).entryList({u"*.part"_s}, QDir::Files).isEmpty());
 }

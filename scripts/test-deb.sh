@@ -22,6 +22,18 @@ docker run --rm -v "$DIR:/pkg:ro" "$IMAGE" bash -euxc "
     grep -q '^Exec=/usr/libexec/nexa-assistant/nexa-helper' /usr/share/dbus-1/system-services/org.nexa.Helper.service
     test -f /usr/lib/nexa-assistant/sherpa/lib/libsherpa-onnx-c-api.so
     test -x /usr/lib/nexa-assistant/piper/piper
+    # The engine folder compiled in, as the C string itself (NUL-terminated): the embedded qt.conf's comment also
+    # mentions /usr/lib/nexa-assistant/plugins, so a plain substring match passed even on a binary looking elsewhere.
+    grep -a -q -P '/usr/lib/nexa-assistant\\x00' /usr/bin/nexa-assistant
+    if grep -a -qF '/usr/lib/x86_64-linux-gnu/nexa-assistant' /usr/bin/nexa-assistant; then
+        echo 'the binary looks for the speech engines in the multiarch lib folder' >&2; exit 1
+    fi
+    # The helper's unit where systemd reads it, and nothing of the package's in the multiarch systemd folder
+    # (the folder itself exists: systemd keeps libsystemd-shared there).
+    test -f /usr/lib/systemd/system/nexa-helper.service
+    if dpkg -L nexa-assistant | grep '^/usr/lib/x86_64-linux-gnu/systemd'; then
+        echo 'the package installs files under /usr/lib/x86_64-linux-gnu/systemd, which systemd never reads' >&2; exit 1
+    fi
     mkdir -p /tmp/xdg && chmod 0700 /tmp/xdg
     export XDG_RUNTIME_DIR=/tmp/xdg QT_QPA_PLATFORM=offscreen HOME=/root LANG=C.UTF-8
     timeout 120 nexa-assistant --new-instance --ask 'run uname -sr' --screenshot /tmp/shot.png

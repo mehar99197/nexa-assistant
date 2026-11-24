@@ -223,64 +223,67 @@ TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QString
 
     // O(n) single-pass scan over `<tool_call>…</tool_call>`, `<function_calls>…</function_calls>`
     // and `<antml:function_calls>…</antml:function_calls>`.
-    constexpr QStringView kToolOpen = u"<tool_call>";
-    constexpr QStringView kToolClose = u"</tool_call>";
-    constexpr QStringView kFcOpen = u"<function_calls>";
-    constexpr QStringView kFcClose = u"</function_calls>";
-    constexpr QStringView kAntmlFcOpen = u"<antml:function_calls>";
-    constexpr QStringView kAntmlFcClose = u"</antml:function_calls>";
+    constexpr std::array<QStringView, 3> kOpenTags{
+        u"<tool_call>",
+        u"<function_calls>",
+        u"<antml:function_calls>",
+    };
+    constexpr std::array<QStringView, 3> kCloseTags{
+        u"</tool_call>",
+        u"</function_calls>",
+        u"</antml:function_calls>",
+    };
 
     const QStringView view(reply);
     QString rest;
     rest.reserve(reply.size());
     qsizetype cursor = 0;
 
+    std::array<qsizetype, 3> cachedOpen{
+        view.indexOf(kOpenTags[0], 0),
+        view.indexOf(kOpenTags[1], 0),
+        view.indexOf(kOpenTags[2], 0),
+    };
+    std::array<bool, 3> exhaustedClose{false, false, false};
+
     while (cursor < view.size()) {
-        enum class Kind { ToolCall, FunctionCalls, AntmlFunctionCalls };
+        int nextKind = -1;
         qsizetype nextIdx = view.size() + 1;
-        Kind nextKind = Kind::ToolCall;
-
-        const qsizetype tIdx = view.indexOf(kToolOpen, cursor);
-        if (tIdx >= 0 && tIdx < nextIdx) {
-            nextIdx = tIdx;
-            nextKind = Kind::ToolCall;
+        for (int k = 0; k < 3; ++k) {
+            if (cachedOpen[k] >= 0 && cachedOpen[k] < cursor) {
+                cachedOpen[k] = view.indexOf(kOpenTags[k], cursor);
+            }
+            if (cachedOpen[k] >= 0 && cachedOpen[k] < nextIdx) {
+                nextIdx = cachedOpen[k];
+                nextKind = k;
+            }
         }
-        const qsizetype fIdx = view.indexOf(kFcOpen, cursor);
-        if (fIdx >= 0 && fIdx < nextIdx) {
-            nextIdx = fIdx;
-            nextKind = Kind::FunctionCalls;
-        }
-        const qsizetype aIdx = view.indexOf(kAntmlFcOpen, cursor);
-        if (aIdx >= 0 && aIdx < nextIdx) {
-            nextIdx = aIdx;
-            nextKind = Kind::AntmlFunctionCalls;
-        }
+        if (nextKind < 0) break;
 
-        if (nextIdx > view.size()) break;
-
-        QStringView closeTag = kToolClose;
-        qsizetype openLen = kToolOpen.size();
-        if (nextKind == Kind::FunctionCalls) {
-            closeTag = kFcClose;
-            openLen = kFcOpen.size();
-        } else if (nextKind == Kind::AntmlFunctionCalls) {
-            closeTag = kAntmlFcClose;
-            openLen = kAntmlFcOpen.size();
+        const qsizetype openLen = kOpenTags[nextKind].size();
+        if (exhaustedClose[nextKind]) {
+            rest.append(view.sliced(cursor, (nextIdx + openLen) - cursor));
+            cursor = nextIdx + openLen;
+            continue;
         }
-
-        const qsizetype closeIdx = view.indexOf(closeTag, nextIdx + openLen);
-        if (closeIdx < 0) break;
+        const qsizetype closeIdx = view.indexOf(kCloseTags[nextKind], nextIdx + openLen);
+        if (closeIdx < 0) {
+            exhaustedClose[nextKind] = true;
+            rest.append(view.sliced(cursor, (nextIdx + openLen) - cursor));
+            cursor = nextIdx + openLen;
+            continue;
+        }
 
         const QStringView body = view.sliced(nextIdx + openLen, closeIdx - (nextIdx + openLen));
         QList<ToolCall> calls;
-        if (nextKind == Kind::ToolCall) {
+        if (nextKind == 0) {
             const std::optional<QJsonValue> json = parseJson(body);
             calls = json ? callsFrom(*json, knownSet) : QList<ToolCall>{};
         } else {
             calls = parseFunctionCallsBlock(body, knownSet);
         }
 
-        const qsizetype blockEnd = closeIdx + closeTag.size();
+        const qsizetype blockEnd = closeIdx + kCloseTags[nextKind].size();
         if (calls.isEmpty()) {
             rest.append(view.sliced(cursor, blockEnd - cursor));
         } else {

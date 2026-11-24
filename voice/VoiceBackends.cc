@@ -141,9 +141,15 @@ Result<std::unique_ptr<ISpeechRecognizer>> VoiceBackends::createLocalRecognizer(
 #ifdef NEXA_HAVE_WHISPER
     const QString path = whisperModelPath(voice.whisperModel);
     if (!QFileInfo::exists(path)) {
+#ifdef Q_OS_WIN
+        return Error{ErrorCode::NotFound,
+                     u"the whisper model (%1) is not installed — download it in Settings → Voice"_s.arg(
+                         voice.whisperModel)};
+#else
         return Error{ErrorCode::NotFound,
                      u"the whisper model is not installed (run scripts/download-whisper-model.sh %1)"_s.arg(
                          voice.whisperModel)};
+#endif
     }
     return std::unique_ptr<ISpeechRecognizer>(std::make_unique<WhisperRecognizer>(path, voice.language));
 #else
@@ -208,7 +214,11 @@ Result<std::unique_ptr<ISpeechSynthesizer>> VoiceBackends::createOwnVoice(const 
     const Result<VoiceSample> sample = VoiceSample::load();
     if (!sample) return Error{ErrorCode::NotFound, u"No voice sample is recorded yet (Settings → Voice → Record my voice)."_s};
     if (!sherpa || !sherpa->load() || !sherpa->canCloneVoice()) {
+#ifdef Q_OS_WIN
+        return Error{ErrorCode::NotFound, u"ZipVoice is not installed — download the speech models in Settings → Voice."_s};
+#else
         return Error{ErrorCode::NotFound, u"ZipVoice is not installed — run scripts/download-sherpa.sh."_s};
+#endif
     }
     Phonemizer phonemizer(piperDir());
     if (!phonemizer.available()) return Error{ErrorCode::NotFound, phonemizer.problem()};
@@ -280,7 +290,11 @@ std::vector<std::unique_ptr<ISpeechSynthesizer>> VoiceBackends::createSynthesize
         if (QFileInfo(piperBinary()).isExecutable() && !name.isEmpty()) {
             chain.push_back(std::make_unique<PiperSynthesizer>(piperBinary(), piperVoicePath(name), voice.ttsRate));
         } else {
+#ifdef Q_OS_WIN
+            problems.append(u"Piper voice is not installed — download the speech models in Settings → Voice"_s);
+#else
             problems.append(u"Piper is not installed (run scripts/download-piper.sh)"_s);
+#endif
         }
     }
 

@@ -119,6 +119,7 @@ TEST_CASE("Voice settings for the wake name, listening and the cloud voice round
     CHECK(defaults.endPause == u"normal"_s);
     CHECK(defaults.followUps);
     CHECK(defaults.noiseReduction);
+    CHECK(defaults.autoDownloadModels);
     CHECK(defaults.sttProvider.isEmpty());
     CHECK(defaults.ttsProvider.isEmpty());
 
@@ -131,18 +132,21 @@ TEST_CASE("Voice settings for the wake name, listening and the cloud voice round
     config.voice.endPause = u"long"_s;
     config.voice.followUps = false;
     config.voice.noiseReduction = false;
+    config.voice.autoDownloadModels = false;
     config.voice.sttProvider = u"groq"_s;
     config.voice.ttsProvider = u"groq"_s;
     REQUIRE(store.save(config).isOk());
     const Result<Config> loaded = store.load();
     REQUIRE(loaded.isOk());
     CHECK(loaded.value().voice == config.voice);
+    CHECK_FALSE(loaded.value().voice.autoDownloadModels);
 
     const VoiceConfig odd = VoiceConfig::fromJson(QJsonObject{
         {u"wakeSensitivity"_s, u"loud"_s}, {u"endPause"_s, u"forever"_s}, {u"wakeName"_s, u""_s}});
     CHECK(odd.wakeSensitivity == u"normal"_s);
     CHECK(odd.endPause == u"normal"_s);
     CHECK(odd.wakeName == u"Nexa"_s);
+    CHECK(odd.autoDownloadModels);
 }
 
 TEST_CASE("ConfigStore round-trips fallback and modelsUrl") {
@@ -333,4 +337,23 @@ TEST_CASE("The mission section round-trips, keeps slots in range and drops what 
     CHECK(odd.roleModels.keys() == QStringList{u"phone"_s});
     CHECK(MissionConfig::fromJson(QJsonObject{{u"maxConcurrent"_s, 0}}).maxConcurrent == 1);
     CHECK(MissionConfig{}.maxConcurrent == 3);
+}
+
+TEST_CASE("Helper settings round-trip offerAccessAtStart and default to true") {
+    CHECK(HelperConfig{}.offerAccessAtStart);
+    CHECK(HelperConfig::fromJson(QJsonObject{}).offerAccessAtStart);
+    CHECK(Config::fromJson(QJsonObject{}).helper.offerAccessAtStart);
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const ConfigStore store(dir.filePath(u"nexa/config.json"_s));
+    Config config = sampleConfig();
+    config.helper.offerAccessAtStart = false;
+    REQUIRE(store.save(config).isOk());
+
+    const Result<Config> loaded = store.load();
+    REQUIRE(loaded.isOk());
+    CHECK(loaded.value().helper == config.helper);
+    CHECK_FALSE(loaded.value().helper.offerAccessAtStart);
+    CHECK_FALSE(loaded.value().extra.contains(u"helper"_s));
 }

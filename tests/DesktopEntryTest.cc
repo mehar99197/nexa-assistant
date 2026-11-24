@@ -1,4 +1,5 @@
 #include "system/apps/DesktopEntry.h"
+#include "system/apps/AppLauncher.h"
 #include "system/apps/DesktopEntryIndex.h"
 
 #include "QtStringMakers.h"
@@ -6,8 +7,13 @@
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QTest>
 
 #include <catch2/catch_test_macros.hpp>
+
+#ifndef Q_OS_WIN
+#include <csignal>
+#endif
 
 using namespace nexa;
 using namespace Qt::StringLiterals;
@@ -160,3 +166,20 @@ TEST_CASE("DesktopEntryIndex::search prefers the desktop's own app on ties") {
     CHECK(best->entry.id == u"org.gnome.Console.desktop"_s);
     CHECK(index.score(u"terminal"_s) == 0.85);
 }
+
+#ifndef Q_OS_WIN
+TEST_CASE("A launched app is still running after the launch") {
+    // The kernel names a script's process after the script (comm), which findProcesses matches.
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString script = dir.filePath(u"nexalaunchprb"_s);
+    writeFile(script, "#!/bin/sh\nsleep 5\n");
+    REQUIRE(QFile::setPermissions(script, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    const Result<QString> launched = AppLauncher::launch(entry(u"probe.desktop"_s, u"Probe"_s, script));
+    REQUIRE(launched.isOk());
+    QTest::qWait(700);
+    const QList<qint64> running = AppLauncher::findProcesses(u"nexalaunchprb"_s);
+    CHECK(running.size() == 1);
+    for (const qint64 pid : running) ::kill(pid_t(pid), SIGKILL);
+}
+#endif

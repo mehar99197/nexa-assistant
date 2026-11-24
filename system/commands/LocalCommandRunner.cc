@@ -1,15 +1,16 @@
 #include "system/commands/LocalCommandRunner.h"
 
 #include "core/Logging.h"
+#include "core/ProcessUtils.h"
+#include "core/ai/ProgramLookup.h"
 
 #include <QDir>
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStringDecoder>
 #include <QTimer>
-
-#include "core/ProcessUtils.h"
 
 using namespace Qt::StringLiterals;
 
@@ -25,12 +26,40 @@ void terminateTree(qint64 pid, bool force) {
 
 QString shellProgram() {
 #ifdef Q_OS_WIN
-    static const QString shell = qEnvironmentVariable("COMSPEC", u"cmd.exe"_s);
+    return LocalCommandRunner::cmdProgram();
 #else
     static const QString shell = QFileInfo::exists(u"/bin/bash"_s) ? u"/bin/bash"_s : u"/bin/sh"_s;
-#endif
     return shell;
+#endif
 }
+
+QString decodeProcessOutput(const QByteArray &raw, bool preferUtf8) {
+#ifdef Q_OS_WIN
+    if (preferUtf8) return QString::fromUtf8(raw);
+    QStringDecoder decoder(QStringDecoder::Utf8);
+    const QString utf8 = decoder.decode(raw);
+    if (!decoder.hasError()) return utf8;
+    return QString::fromLocal8Bit(raw);
+#else
+    Q_UNUSED(preferUtf8);
+    return QString::fromLocal8Bit(raw);
+#endif
+}
+
+#ifdef Q_OS_WIN
+// Rebuilds a cmd.exe /D /S /C command line with an explicitly resolved batch path, preserving
+// the original tail arguments unmangled.
+QString replaceCommandHead(const QString &trimmed, const QString &resolvedNative) {
+    qsizetype i = 0;
+    if (trimmed.startsWith(u'"')) {
+        const qsizetype close = trimmed.indexOf(u'"', 1);
+        i = close >= 0 ? close + 1 : trimmed.size();
+    } else {
+        while (i < trimmed.size() && !trimmed.at(i).isSpace()) ++i;
+    }
+    return u'"' + resolvedNative + u'"' + trimmed.mid(i);
+}
+#endif
 
 } // namespace
 
@@ -63,6 +92,7 @@ struct LocalCommandRunner::Job {
     QElapsedTimer timer;
     bool timedOut{false};
     bool cancelled{false};
+    bool utf8Output{false};
 };
 
 LocalCommandRunner::LocalCommandRunner(QObject *parent) : QObject(parent) {}
@@ -74,6 +104,75 @@ LocalCommandRunner::~LocalCommandRunner() {
         terminateTree(process->processId(), true);
         process->waitForFinished(1'000);
     }
+}
+
+LocalCommandRunner::Shell LocalCommandRunner::parseShell(const QString &name) {
+    const QString lower = name.trimmed().toLower();
+    if (lower == u"powershell" || lower == u"pwsh" || lower == u"ps") return Shell::PowerShell;
+    if (lower == u"cmd" || lower == u"cmd.exe" || lower == u"command_prompt"
+        || lower == u"command-prompt" || lower == u"batch") {
+        return Shell::Cmd;
+    }
+    return Shell::Auto;
+}
+
+QString LocalCommandRunner::cmdProgram() {
+#ifdef Q_OS_WIN
+    const QString comspec = qEnvironmentVariable("COMSPEC");
+    if (!comspec.isEmpty() && QFileInfo::exists(comspec)) return comspec;
+    const QString sysRoot = QDir::fromNativeSeparators(qEnvironmentVariable("SystemRoot", u"C:/Windows"_s));
+    const QString sysCmd = QDir::toNativeSeparators(sysRoot + u"/System32/cmd.exe"_s);
+    if (QFileInfo::exists(sysCmd)) return sysCmd;
+    return u"cmd.exe"_s;
+#else
+    return {};
+#endif
+}
+
+QString LocalCommandRunner::powerShellProgram() {
+#ifdef Q_OS_WIN
+    const QString sysRoot = QDir::fromNativeSeparators(qEnvironmentVariable("SystemRoot", u"C:/Windows"_s));
+    const QString winPs = QDir::toNativeSeparators(sysRoot + u"/System32/WindowsPowerShell/v1.0/powershell.exe"_s);
+    if (QFileInfo::exists(winPs)) return winPs;
+    if (const QString found = findProgram(u"powershell"_s); !found.isEmpty()) return found;
+    if (const QString found = findProgram(u"pwsh"_s); !found.isEmpty()) return found;
+    return u"powershell.exe"_s;
+#else
+    return findProgram(u"pwsh"_s);
+#endif
+}
+
+bool LocalCommandRunner::isPowerShellCommand(const QString &command) {
+    const QString trimmed = command.trimmed();
+    if (trimmed.isEmpty()) return false;
+    const QString first = trimmed.section(u' ', 0, 0, QString::SectionSkipEmpty).toLower();
+    if (first == u"powershell" || first == u"powershell.exe" || first == u"pwsh" || first == u"pwsh.exe"
+        || first == u"cmd" || first == u"cmd.exe") {
+        return false;
+    }
+    static const QRegularExpression psCmdlet(
+        u"(?:^|[|;]\\s*)(?:Get|Set|New|Remove|Invoke|Start|Stop|Restart|Test|Select|Where|ForEach|Format|Out|"
+        "Write|Resolve|Measure|Sort|Group|Export|Import|ConvertTo|ConvertFrom|Enable|Disable|Add|Clear|Copy|"
+        "Move|Rename|Join|Split|Push|Pop|Install|Uninstall|Update|Find|Show|Wait|Read|Compare)"
+        "-[A-Za-z][A-Za-z0-9]*\\b"_s,
+        QRegularExpression::CaseInsensitiveOption);
+    if (psCmdlet.match(trimmed).hasMatch()) return true;
+    static const QRegularExpression psSyntax(
+        u"\\$env:|\\$PSVersionTable\\b|\\$PSScriptRoot\\b|\\$HOME\\b|\\$\\(|"
+        "\\[(?:System\\.|Environment|Math|IO\\.|Net\\.|Convert|Text\\.)|"
+        "\\|\\s*[%?](?:\\s|\\{)"_s,
+        QRegularExpression::CaseInsensitiveOption);
+    return psSyntax.match(trimmed).hasMatch();
+}
+
+QString LocalCommandRunner::encodePowerShellCommand(const QString &script) {
+    const QString full =
+        u"try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8 } catch {}; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8;\n"_s
+        + script;
+    const QByteArray utf16(reinterpret_cast<const char *>(full.utf16()), int(full.size() * 2));
+    return QString::fromLatin1(utf16.toBase64());
 }
 
 QStringList LocalCommandRunner::commandLine(const QString &command) {
@@ -115,26 +214,91 @@ bool LocalCommandRunner::needsShell(const QString &command) {
 }
 
 QProcessEnvironment LocalCommandRunner::environment() {
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment env = mergedSystemEnvironment();
     env.remove(u"QT_LOGGING_RULES"_s);
     const QString platform = env.value(u"QT_QPA_PLATFORM"_s);
     if (platform == u"offscreen" || platform == u"minimal") env.remove(u"QT_QPA_PLATFORM"_s);
     env.insert(u"PAGER"_s, u"cat"_s);
     env.insert(u"GIT_PAGER"_s, u"cat"_s);
+    env.insert(u"NO_COLOR"_s, u"1"_s);
+#ifndef Q_OS_WIN
     env.insert(u"MANPAGER"_s, u"cat"_s);
     env.insert(u"SYSTEMD_PAGER"_s, QString());
-    env.insert(u"NO_COLOR"_s, u"1"_s);
     env.insert(u"DEBIAN_FRONTEND"_s, u"noninteractive"_s);
+#endif
     return env;
 }
 
-void LocalCommandRunner::run(const QString &command, const QString &workingDirectory, int timeoutMs, Done done) {
-    const QStringList argv = commandLine(command);
-    if (argv.isEmpty()) {
-        done(Error{ErrorCode::InvalidArgument, u"The command is empty"_s});
+namespace {
+
+// Configures `process` for `trimmed` + `shell`; returns an error on invalid input or missing shell.
+Result<bool> configureShellCommand(QProcess &process, const QString &trimmed, LocalCommandRunner::Shell shell) {
+    if (trimmed.isEmpty()) return Error{ErrorCode::InvalidArgument, u"The command is empty"_s};
+#ifdef Q_OS_WIN
+    LocalCommandRunner::Shell effective = shell;
+    if (effective == LocalCommandRunner::Shell::Auto && LocalCommandRunner::isPowerShellCommand(trimmed)) {
+        effective = LocalCommandRunner::Shell::PowerShell;
+    }
+    if (effective == LocalCommandRunner::Shell::PowerShell) {
+        process.setProgram(LocalCommandRunner::powerShellProgram());
+        process.setArguments({u"-NoLogo"_s, u"-NoProfile"_s, u"-NonInteractive"_s, u"-ExecutionPolicy"_s, u"Bypass"_s,
+                              u"-EncodedCommand"_s, LocalCommandRunner::encodePowerShellCommand(trimmed)});
+        return true;
+    }
+    if (effective == LocalCommandRunner::Shell::Cmd || LocalCommandRunner::needsShell(trimmed)) {
+        process.setProgram(LocalCommandRunner::cmdProgram());
+        process.setNativeArguments(u"/D /S /C \""_s + trimmed + u'"');
+        return false;
+    }
+    const QStringList argv = QProcess::splitCommand(trimmed);
+    if (argv.isEmpty()) return Error{ErrorCode::InvalidArgument, u"The command is empty"_s};
+    const QString resolved = findProgram(argv.first());
+    if (!resolved.isEmpty()
+        && (resolved.endsWith(u".cmd"_s, Qt::CaseInsensitive)
+            || resolved.endsWith(u".bat"_s, Qt::CaseInsensitive))) {
+        process.setProgram(LocalCommandRunner::cmdProgram());
+        process.setNativeArguments(
+            u"/D /S /C \""_s + replaceCommandHead(trimmed, QDir::toNativeSeparators(resolved)) + u'"');
+        return false;
+    }
+    process.setProgram(resolved.isEmpty() ? argv.first() : resolved);
+    process.setArguments(argv.mid(1));
+    return false;
+#else
+    if (shell == LocalCommandRunner::Shell::PowerShell) {
+        const QString pwsh = LocalCommandRunner::powerShellProgram();
+        if (pwsh.isEmpty()) {
+            return Error{ErrorCode::NotSupported, u"PowerShell (pwsh) is not installed on this system"_s};
+        }
+        process.setProgram(pwsh);
+        process.setArguments({u"-NoLogo"_s, u"-NoProfile"_s, u"-NonInteractive"_s, u"-EncodedCommand"_s,
+                              LocalCommandRunner::encodePowerShellCommand(trimmed)});
+        return true;
+    }
+    const QStringList argv = LocalCommandRunner::commandLine(trimmed);
+    if (argv.isEmpty()) return Error{ErrorCode::InvalidArgument, u"The command is empty"_s};
+    process.setProgram(argv.first());
+    process.setArguments(argv.mid(1));
+    return false;
+#endif
+}
+
+} // namespace
+
+void LocalCommandRunner::run(const QString &command, const QString &workingDirectory, int timeoutMs, Done done,
+                             Shell shell) {
+    const QString trimmed = command.trimmed();
+    auto *process = new QProcess(this);
+    const Result<bool> utf8 = configureShellCommand(*process, trimmed, shell);
+    if (!utf8) {
+        delete process;
+        done(utf8.error());
         return;
     }
-    runProgram(argv.first(), argv.mid(1), workingDirectory, timeoutMs, environment(), std::move(done));
+    auto job = std::make_shared<Job>();
+    job->done = std::move(done);
+    job->utf8Output = utf8.value();
+    startJob(process, job, workingDirectory, timeoutMs, environment(), utf8.value());
 }
 
 void LocalCommandRunner::runProgram(const QString &program, const QStringList &arguments,
@@ -144,10 +308,18 @@ void LocalCommandRunner::runProgram(const QString &program, const QStringList &a
         done(Error{ErrorCode::InvalidArgument, u"The command is empty"_s});
         return;
     }
-
     auto *process = new QProcess(this);
+    process->setProgram(program);
+    process->setArguments(arguments);
     auto job = std::make_shared<Job>();
     job->done = std::move(done);
+    startJob(process, job, workingDirectory, timeoutMs, env, false);
+}
+
+void LocalCommandRunner::startJob(QProcess *process, const std::shared_ptr<Job> &job,
+                                  const QString &workingDirectory, int timeoutMs,
+                                  const QProcessEnvironment &env, bool utf8Output) {
+    job->utf8Output = utf8Output;
     job->timer.start();
     jobs_.insert(process, job);
 
@@ -167,7 +339,8 @@ void LocalCommandRunner::runProgram(const QString &program, const QStringList &a
             return;
         }
         finish(process, CommandOutput{exitCode, status == QProcess::CrashExit, job->timedOut,
-                                      QString::fromLocal8Bit(job->output.text()), job->timer.elapsed()});
+                                      decodeProcessOutput(job->output.text(), job->utf8Output),
+                                      job->timer.elapsed()});
     });
     connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart) return;  // the other errors are followed by finished()
@@ -184,24 +357,22 @@ void LocalCommandRunner::runProgram(const QString &program, const QStringList &a
     });
     timeout->start(timeoutMs);
 
-    process->start(program, arguments);
+    process->start();
 }
 
-Result<qint64> LocalCommandRunner::startDetached(const QString &command, const QString &workingDirectory) {
-    const QStringList argv = commandLine(command);
-    if (argv.isEmpty()) return Error{ErrorCode::InvalidArgument, u"The command is empty"_s};
+Result<qint64> LocalCommandRunner::startDetached(const QString &command, const QString &workingDirectory, Shell shell) {
     QProcess process;
-    process.setProgram(argv.first());
-    process.setArguments(argv.mid(1));
+    const Result<bool> configured = configureShellCommand(process, command.trimmed(), shell);
+    if (!configured) return configured.error();
     process.setWorkingDirectory(workingDirectory.isEmpty() ? QDir::homePath() : workingDirectory);
     process.setProcessEnvironment(environment());
     process.setStandardInputFile(QProcess::nullDevice());
     process.setStandardOutputFile(QProcess::nullDevice());
     process.setStandardErrorFile(QProcess::nullDevice());
-    process::configureChild(process);
+    process::configureDetached(process);
     qint64 pid = 0;
     if (!process.startDetached(&pid)) {
-        return Error{ErrorCode::NotFound, u"Cannot start \"%1\": %2"_s.arg(argv.first(), process.errorString())};
+        return Error{ErrorCode::NotFound, u"Cannot start \"%1\": %2"_s.arg(process.program(), process.errorString())};
     }
     return pid;
 }

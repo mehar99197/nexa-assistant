@@ -4,11 +4,16 @@
 #include "core/ai/AgySignIn.h"
 #include "core/ai/CodexEvents.h"
 #include "core/ai/CodexSignIn.h"
+#include "core/ai/OpenCodeServer.h"
 #include "core/ai/OpenCodeSignIn.h"
 #include "core/ai/ProviderCatalog.h"
 #include "core/net/HttpClient.h"
 
 #include "QtStringMakers.h"
+
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -381,6 +386,34 @@ TEST_CASE("The opencode sign-in and the opencode provider share one server") {
     ProviderRegistry registry(&http);
     const ProviderConfig config{.id = u"opencode"_s, .kind = kKindOpenCode, .name = u"opencode"_s};
     CHECK(registry.openCodeServer(config) == registry.openCodeServer(config));
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+#ifdef Q_OS_WIN
+    const QString progPath = dir.filePath(u"opencode.cmd"_s);
+#else
+    const QString progPath = dir.filePath(u"opencode"_s);
+#endif
+    const ProviderConfig localMissing{.id = u"opencode-local"_s, .kind = kKindOpenCode, .name = u"opencode"_s,
+                                      .baseUrl = progPath};
+    const std::shared_ptr<OpenCodeServer> missingFirst = registry.openCodeServer(localMissing);
+    CHECK_FALSE(missingFirst->hasProgram());
+    CHECK(registry.openCodeServer(localMissing) == missingFirst);
+
+    QFile file(progPath);
+    REQUIRE(file.open(QIODevice::WriteOnly));
+    file.write("ok\n");
+    file.close();
+    file.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    const std::shared_ptr<OpenCodeServer> resolved = registry.openCodeServer(localMissing);
+    CHECK(resolved->hasProgram());
+    CHECK(resolved != missingFirst);
+
+    const ProviderConfig attachCfg{.id = u"opencode-url"_s, .kind = kKindOpenCode, .name = u"opencode"_s,
+                                   .baseUrl = u"http://127.0.0.1:4096"_s};
+    const std::shared_ptr<OpenCodeServer> remote = registry.openCodeServer(attachCfg);
+    CHECK_FALSE(remote->hasProgram());
+    CHECK(registry.openCodeServer(attachCfg) == remote);
 }
 
 TEST_CASE("Only the refusals that a sign-in can mend are 'not signed in'") {

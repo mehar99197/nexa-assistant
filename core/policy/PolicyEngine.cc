@@ -34,6 +34,13 @@ constexpr std::array kDestructivePatterns{
     DestructivePattern{u"\\bgit\\s+(?:reset\\s+--hard|clean\\s+-\\S*f|push\\s+(?:-\\S+\\s+)*--force)", u"discards git work"},
     DestructivePattern{u"\\bfind\\b.*\\s-delete\\b", u"bulk delete (find -delete)"},
     DestructivePattern{u"\\btruncate\\s+(?:-\\S+\\s+)*-s\\s*0\\b", u"truncates files"},
+    DestructivePattern{u"\\bRemove-Item\\b.*\\s-(?:Recurse|Force|r|fo)\\b", u"recursive or forced delete (Remove-Item)"},
+    DestructivePattern{u"\\b(?:rmdir|rd)\\s+(?:/\\S*\\s+)*/s\\b", u"recursive directory delete (rmdir /s)"},
+    DestructivePattern{u"\\b(?:del|erase)\\s+(?:/\\S*\\s+)*/[sqf]\\b", u"bulk or forced delete (del /s /f)"},
+    DestructivePattern{u"\\b(?:format\\s+[a-z]:|diskpart|bcdedit|cipher\\s+/w)\\b", u"disk, boot or wipe tool"},
+    DestructivePattern{u"\\breg\\s+delete\\b", u"deletes Windows Registry keys"},
+    DestructivePattern{u"\\b(?:Stop-Computer|Restart-Computer|Clear-Disk|Format-Volume|Remove-Partition)\\b",
+                       u"shuts down or wipes disk"},
 };
 
 // The command a tool call will run, for tools that take one.

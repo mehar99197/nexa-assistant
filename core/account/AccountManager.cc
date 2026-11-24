@@ -732,25 +732,64 @@ void AccountManager::sendHeartbeat() {
         const QByteArray body = reply->readAll();
         const QNetworkReply::NetworkError err = reply->error();
         reply->deleteLater();
-        if (err != QNetworkReply::NoError || status != 200) return;
+        if (err != QNetworkReply::NoError || status != 200 || body.size() > 64 * 1024) return;
 
-        const QJsonObject obj = QJsonDocument::fromJson(body).object();
-        if (!obj.value(u"valid"_s).toBool(true)) {
-            const QString reason = obj.value(u"reason"_s).toString();
+        QJsonParseError parseError{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return;
+        const QJsonObject obj = doc.object();
+        if (obj.value(u"valid"_s).toBool()) {
+            activeSeats_ = obj.value(u"activeSeats"_s).toInt(activeSeats_);
+            adoptRefreshedToken(obj.value(u"token"_s).toString());
+            return;
+        }
+
+        const QString reason = obj.value(u"reason"_s).toString();
+        if (reason.isEmpty()) return;
+
+        const int seats = obj.value(u"seats"_s).toInt(features_.seats);
+        const bool revoked = reason == u"seat_revoked"_s;
+        if (revoked || reason == u"seat_limit"_s) {
             heartbeat_->stop();
             licenseToken_.clear();
+            clearCache();
+            setFeaturesForPlan(u"free"_s);
+            setPlan(u"free"_s,
+                    revoked ? tr("Seat not available on this license — it was freed from your account.")
+                            : tr("All %n seat(s) on this license are in use on other devices.", nullptr, seats));
+            if (revoked) emit seatRevoked();
+            else emit seatLimitReached(seats);
+            return;
+        }
+
+        if (!accountToken_.isEmpty()) {
+            heartbeat_->stop();
+            licenseToken_.clear();
+            trial_ = false;
+            expires_ = {};
             clearCache();
             setFeaturesForPlan(u"free"_s);
             if (reason == u"signed_out"_s) {
                 forgetAccount();
                 setPlan(u"free"_s, tr("Signed out — sign in again in Settings."));
             } else {
-                setPlan(u"free"_s, tr("Free plan"));
-                emit seatRevoked();
+                setPlan(u"free"_s,
+                        accountEmail_.isEmpty()
+                            ? tr("Free plan — no active plan on your account (%1)").arg(reason)
+                            : tr("Signed in as %1 — Free plan (%2)").arg(accountEmail_, reason));
             }
             return;
         }
-        adoptRefreshedToken(obj.value(u"token"_s).toString());
+
+        credentialstore::removeLicenseKey();
+        clearCache();
+        licenseKey_.clear();
+        licenseToken_.clear();
+        trial_ = false;
+        expires_ = {};
+        heartbeat_->stop();
+        setFeaturesForPlan(u"free"_s);
+        setPlan(u"free"_s, tr("License rejected: %1").arg(reason));
     });
 }
 

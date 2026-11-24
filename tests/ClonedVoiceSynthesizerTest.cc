@@ -51,7 +51,11 @@ TEST_CASE("Without ZipVoice the voice from a sample fails with the install step,
         [&voice](std::function<void(Result<PcmAudio>)> done) { voice.synthesize(u"Hello."_s, std::move(done)); }, 5'000);
     REQUIRE(clip.has_value());
     REQUIRE_FALSE(*clip);
+#ifdef Q_OS_WIN
+    CHECK(clip->error().message.contains(u"Settings → Voice"_s));
+#else
     CHECK(clip->error().message.contains(u"scripts/download-sherpa.sh"_s));
+#endif
 
     std::optional<Result<PcmAudio>> cancelled;
     voice.synthesize(u"Hello again."_s, [&cancelled](Result<PcmAudio> result) { cancelled = std::move(result); });

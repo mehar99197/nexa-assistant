@@ -62,6 +62,28 @@ QList<Asset> engines() {
     return assets;
 }
 
+std::optional<Asset> whisperModel(const QString &name) {
+    const QString trimmed = name.trimmed();
+    static const QList<Asset> kPinned{
+        Asset{u"whisper-tiny.en"_s, u"listening"_s,
+              u"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"_s, 77'704'715,
+              u"921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"_s, u"models"_s,
+              {u"ggml-tiny.en.bin"_s}, {}},
+        Asset{u"whisper-base.en"_s, u"listening"_s,
+              u"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin"_s, 147'964'211,
+              u"a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"_s, u"models"_s,
+              {u"ggml-base.en.bin"_s}, {}},
+        Asset{u"whisper-small.en"_s, u"listening"_s,
+              u"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin"_s, 487'614'201,
+              u"c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"_s, u"models"_s,
+              {u"ggml-small.en.bin"_s}, {}},
+    };
+    for (const Asset &asset : kPinned) {
+        if (asset.id == u"whisper-"_s + trimmed) return asset;
+    }
+    return std::nullopt;
+}
+
 QList<Asset> missing(const QString &dataDir) {
     QList<Asset> out;
     for (const Asset &asset : all()) {

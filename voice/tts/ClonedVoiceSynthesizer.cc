@@ -38,7 +38,11 @@ public:
     Result<void> load() {
         if (tts_) return {};
         if (!sherpa_ || !sherpa_->canCloneVoice()) {
+#ifdef Q_OS_WIN
+            return Error{ErrorCode::NotFound, u"ZipVoice is not installed — download the speech models in Settings → Voice."_s};
+#else
             return Error{ErrorCode::NotFound, u"ZipVoice is not installed — run scripts/download-sherpa.sh."_s};
+#endif
         }
         if (!phonemizer_.available()) return Error{ErrorCode::NotFound, phonemizer_.problem()};
         const Result<QStringList> words = phonemizer_.tokens(sample_.text);
@@ -69,7 +73,11 @@ public:
         config.max_num_sentences = 1;
         config.silence_scale = 0.2f;
         tts_ = sherpa_->createOfflineTts(&config);
+#ifdef Q_OS_WIN
+        if (!tts_) return Error{ErrorCode::Io, u"ZipVoice could not be loaded (its files may be damaged — remove sherpa\\zipvoice and download the speech models again in Settings → Voice)."_s};
+#else
         if (!tts_) return Error{ErrorCode::Io, u"ZipVoice could not be loaded (its files may be damaged — run scripts/download-sherpa.sh again)."_s};
+#endif
         qCDebug(lcVoice) << "ZipVoice loaded; the sample is" << sample_.audio.durationMs() << "ms,"
                          << referenceTokens_.size() << "tokens";
         return {};

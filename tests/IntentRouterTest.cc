@@ -193,6 +193,18 @@ TEST_CASE("IntentRouter runs real commands verbatim and ignores chat that starts
     CHECK(ls->toolName == u"run_command"_s);
     CHECK(ls->arguments.value(u"command"_s).toString() == u"ls -la ~/Downloads"_s);
 
+    const auto ps = f.router.route(u"run powershell Get-Date"_s);
+    REQUIRE(ps.has_value());
+    CHECK(ps->toolName == u"run_command"_s);
+    CHECK(ps->arguments.value(u"command"_s).toString() == u"Get-Date"_s);
+    CHECK(ps->arguments.value(u"shell"_s).toString() == u"powershell"_s);
+
+    const auto cmd = f.router.route(u"run cmd dir /b"_s);
+    REQUIRE(cmd.has_value());
+    CHECK(cmd->toolName == u"run_command"_s);
+    CHECK(cmd->arguments.value(u"command"_s).toString() == u"dir /b"_s);
+    CHECK(cmd->arguments.value(u"shell"_s).toString() == u"cmd"_s);
+
     const auto shell = f.router.route(u"$ echo Hi && ls"_s);  // && is shell syntax, not a compound request
     REQUIRE(shell.has_value());
     CHECK(shell->arguments.value(u"command"_s).toString() == u"echo Hi && ls"_s);
@@ -243,6 +255,11 @@ TEST_CASE("Typing, key presses and root commands reach their tools once installe
     REQUIRE(root.has_value());
     CHECK(root->toolName == u"run_root_command"_s);
     CHECK(root->arguments.value(u"command"_s).toString() == u"apt update"_s);
+
+    const auto admin = f.router.route(u"run apt update as administrator"_s);
+    REQUIRE(admin.has_value());
+    CHECK(admin->toolName == u"run_root_command"_s);
+    CHECK(admin->arguments.value(u"command"_s).toString() == u"apt update"_s);
 }
 
 TEST_CASE("The word type only starts typing when it means typing") {

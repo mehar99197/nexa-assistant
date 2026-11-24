@@ -19,7 +19,19 @@ namespace nexa {
 
 namespace {
 
+#ifdef Q_OS_WIN
+const QString kInstall = u"download the speech models in Settings → Voice"_s;
+#else
 const QString kInstall = u"run scripts/download-sherpa.sh"_s;
+#endif
+
+bool hasZipVoiceFiles(const QString &dir) {
+    for (const QString &file :
+         {u"encoder.int8.onnx"_s, u"decoder.int8.onnx"_s, u"vocos_24khz.onnx"_s, u"tokens.txt"_s, u"lexicon.txt"_s}) {
+        if (!QFileInfo::exists(dir + u'/' + file)) return false;
+    }
+    return true;
+}
 
 } // namespace
 
@@ -51,8 +63,11 @@ QString SherpaRuntime::zipVoiceDir() const {
 }
 
 bool SherpaRuntime::load() {
-    if (attempted_) return loaded_;
-    attempted_ = true;
+    if (loaded_) {
+        speakers_ = speakerSymbols_ && QFileInfo::exists(speakerModel());
+        tts_ = ttsSymbols_ && hasZipVoiceFiles(zipVoiceDir());
+        return true;
+    }
 
     const QString path = [] (const QString &base) -> QString {
 #ifdef Q_OS_WIN
@@ -79,18 +94,24 @@ bool SherpaRuntime::load() {
             return false;
         }
     }
-    library_.setFileName(path);
+    if (!library_.isLoaded()) {
+        library_.setFileName(path);
 #ifdef Q_OS_WIN
-    const QString nativeLibDir = QDir::toNativeSeparators(QFileInfo(path).absolutePath());
-    ::SetDllDirectoryW(reinterpret_cast<LPCWSTR>(nativeLibDir.utf16()));
-    const bool loadedLib = library_.load();
-    ::SetDllDirectoryW(nullptr);
-    if (!loadedLib) {
+        const QString nativeLibDir = QDir::toNativeSeparators(QFileInfo(path).absolutePath());
+        ::SetDllDirectoryW(reinterpret_cast<LPCWSTR>(nativeLibDir.utf16()));
+        const bool loadedLib = library_.load();
+        ::SetDllDirectoryW(nullptr);
+        if (!loadedLib) {
+            problem_ = u"Cannot load sherpa-onnx (%1; ensure Microsoft Visual C++ 2015–2022 Redistributable x64 is installed) — %2."_s
+                           .arg(library_.errorString(), kInstall);
+            return false;
+        }
 #else
-    if (!library_.load()) {
+        if (!library_.load()) {
+            problem_ = u"Cannot load sherpa-onnx (%1) — %2."_s.arg(library_.errorString(), kInstall);
+            return false;
+        }
 #endif
-        problem_ = u"Cannot load sherpa-onnx (%1) — %2."_s.arg(library_.errorString(), kInstall);
-        return false;
     }
 
     QString missing;
@@ -141,7 +162,8 @@ bool SherpaRuntime::load() {
     optional(speakerCompute, "SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding");
     optional(speakerDestroyEmbedding, "SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding");
     optional(inputFinished, "SherpaOnnxOnlineStreamInputFinished");
-    speakers_ = speakerMissing.isEmpty() && QFileInfo::exists(speakerModel());
+    speakerSymbols_ = speakerMissing.isEmpty();
+    speakers_ = speakerSymbols_ && QFileInfo::exists(speakerModel());
     // Optional: a voice from a sample (ZipVoice). Missing, Piper and the cloud voices still speak.
     QString ttsMissing;
     const auto optionalTts = [this, &ttsMissing](auto &function, const char *name) {
@@ -153,10 +175,8 @@ bool SherpaRuntime::load() {
     optionalTts(offlineTtsSampleRate, "SherpaOnnxOfflineTtsSampleRate");
     optionalTts(offlineTtsGenerateWithConfig, "SherpaOnnxOfflineTtsGenerateWithConfig");
     optionalTts(destroyGeneratedAudio, "SherpaOnnxDestroyOfflineTtsGeneratedAudio");
-    tts_ = ttsMissing.isEmpty();
-    for (const QString &file : {u"encoder.int8.onnx"_s, u"decoder.int8.onnx"_s, u"vocos_24khz.onnx"_s, u"tokens.txt"_s, u"lexicon.txt"_s}) {
-        if (!QFileInfo::exists(zipVoiceDir() + u'/' + file)) tts_ = false;
-    }
+    ttsSymbols_ = ttsMissing.isEmpty();
+    tts_ = ttsSymbols_ && hasZipVoiceFiles(zipVoiceDir());
     loaded_ = true;
     problem_.clear();
     return true;

@@ -50,11 +50,18 @@ echo "== Nexa Assistant $VERSION"
 if [[ $CONFIGURE -eq 1 || ! -f "$BUILD/build.ninja" ]]; then
     cmake -S "$ROOT" -B "$BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
-        -DNEXA_PACKAGED=ON -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=OFF -DNEXA_BUILD_PHONE=OFF \
+        -DNEXA_PACKAGED=ON -DNEXA_ENGINE_DIR=/usr/lib/nexa-assistant \
+        -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=OFF -DNEXA_BUILD_PHONE=OFF \
         -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
 fi
 grep -q 'NEXA_PACKAGED:BOOL=ON' "$BUILD/CMakeCache.txt" || { echo "$BUILD is not a packaged build (NEXA_PACKAGED=ON)" >&2; exit 1; }
 grep -q 'CMAKE_INSTALL_PREFIX:PATH=/usr$' "$BUILD/CMakeCache.txt" || { echo "$BUILD must be configured with CMAKE_INSTALL_PREFIX=/usr" >&2; exit 1; }
+# The engines are staged in /usr/lib/nexa-assistant below; a binary compiled to look anywhere else never finds them.
+grep -q '^NEXA_ENGINE_DIR:STRING=/usr/lib/nexa-assistant$' "$BUILD/CMakeCache.txt" || {
+    echo "$BUILD must be configured with -DNEXA_ENGINE_DIR=/usr/lib/nexa-assistant (the engines are staged there)" >&2
+    echo "  it has: $(grep '^NEXA_ENGINE_DIR:' "$BUILD/CMakeCache.txt" || echo 'no NEXA_ENGINE_DIR')" >&2
+    exit 1
+}
 cmake --build "$BUILD"
 
 # ── Stage ────────────────────────────────────────────────────────────────────────────────────────────────────

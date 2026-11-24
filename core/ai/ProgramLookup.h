@@ -22,4 +22,8 @@ QString programSearchHint();
 // is a `#!/usr/bin/env node` script, and under nvm its node lives beside it, not on the desktop's PATH.
 QProcessEnvironment environmentFor(const QString &program);
 
+// System environment with Windows Registry PATH and per-user tool directories merged into PATH (keeping any
+// process-level PATH entries first).
+QProcessEnvironment mergedSystemEnvironment();
+
 } // namespace nexa

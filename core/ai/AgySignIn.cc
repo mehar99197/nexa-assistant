@@ -2,6 +2,7 @@
 
 #include "core/Logging.h"
 #include "core/ai/AgySession.h"
+#include "core/ai/ProgramLookup.h"
 
 #include <QRegularExpression>
 #include "core/config/Portable.h"
@@ -127,7 +128,7 @@ bool AgySignIn::refuseWhileBusy() {
 bool AgySignIn::begin(Operation operation) {
     if (refuseWhileBusy()) return false;
     if (program_.isEmpty()) {
-        defer(Error{ErrorCode::NotFound, u"agy is not installed (looked on PATH and in ~/.local/bin)"_s});
+        defer(Error{ErrorCode::NotFound, u"agy is not installed (%1)"_s.arg(programSearchHint())});
         return false;
     }
     operation_ = operation;
@@ -142,7 +143,7 @@ bool AgySignIn::begin(Operation operation) {
 
     auto *process = new QProcess(this);
     process->setProcessChannelMode(QProcess::SeparateChannels);
-    process->setProcessEnvironment(AgySession::prepare(workingDir_));
+    process->setProcessEnvironment(AgySession::prepare(workingDir_, program_));
     process->setProgram(program_);
     process->setArguments({u"acp"_s});
     process->setWorkingDirectory(AgySession::workspace(workingDir_));

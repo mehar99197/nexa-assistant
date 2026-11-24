@@ -42,13 +42,29 @@ public:
     // privileged action is actually asked for.
     static bool isInstalled();
     static QString installCommand();
+    static QString installHint();
+    static QString packageInstallCommand(const QString &version = {});
+    static QString packageRestoreHint(const QString &version = {});
 
     // Starts the helper if needed and reports its version, or why it could not be reached.
     void probe(TextDone done);
 
+    // Starts the helper if needed and runs a harmless root check (`id -u`) through polkit so the
+    // desktop's password prompt appears once for this login. `probed`, if given, is called with the
+    // helper's version once it answers and before authentication finishes. Returns the version on success.
+    void authorize(TextDone done, std::function<void(const QString &version)> probed = {});
+
+    // Pure helpers behind authorize() (tested without talking to the real helper).
+    static Result<QString> interpretRootCheck(const QString &version, int exitCode, const QString &status,
+                                              const QByteArray &stdoutData);
+    static bool isRefusalError(const Error &error);
+
     // Whether this login has already given the helper its password, so the GUI can say whether the
     // next action will ask for one. Asking does not prompt for anything.
     void isAuthorized(FlagDone done);
+    // Whether this login is currently known to have authorised the helper (from isAuthorized(),
+    // authorize(), a successful privileged call, or forgetAuthorization()).
+    bool isKnownAuthorized() const { return authorized_; }
     // Gives up this login's authorisation: the next action asks for the password again. Logging out
     // does the same.
     void forgetAuthorization(Done done);
@@ -81,6 +97,7 @@ public:
 
 signals:
     void readyChanged(bool ready);
+    void authorizationChanged(bool authorized);
     // The helper ended the lock by itself (Nexa missed its heartbeat, its login left the screen).
     void inputUnlocked(const QString &reason);
     // The helper left the bus (an idle exit, a stop, a crash).
@@ -94,8 +111,8 @@ private:
 
 #ifdef Q_OS_UNIX
     // The reply shapes the contract uses: nothing, a string, a flag, and RunCommand's job id.
-    void awaitVoid(const QDBusPendingCall &call, Done done);
-    void awaitString(const QDBusPendingCall &call, TextDone done);
+    void awaitVoid(const QDBusPendingCall &call, Done done, bool grantsAuth = false);
+    void awaitString(const QDBusPendingCall &call, TextDone done, bool grantsAuth = false);
     void awaitFlag(const QDBusPendingCall &call, FlagDone done);
 #endif
     void noteOutcome(bool failed, const Error &error);
@@ -108,6 +125,7 @@ private:
     Error errorFrom(const QDBusError &error) const;
 #endif
     void setReady(bool ready, const QString &reason);
+    void setAuthorized(bool authorized);
 
 #ifdef Q_OS_UNIX
     std::unique_ptr<HelperProxy> proxy_;
@@ -116,6 +134,7 @@ private:
     std::map<quint64, Job> jobs_;
     QString unavailable_;
     bool ready_{false};
+    bool authorized_{false};
 };
 
 } // namespace nexa

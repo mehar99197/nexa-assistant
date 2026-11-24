@@ -193,13 +193,15 @@ add_test(NAME nexa_guard_obf_test COMMAND nexa_guard_obf_test)
 # Where the test data lives (the fake MCP server script).
 target_compile_definitions(nexa_tests PRIVATE NEXA_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
-include(Catch)
-catch_discover_tests(nexa_tests
-    # A Catch2 run whose every case was skipped (no models, no bus, no LibreOffice on a runner) exits 4: that is a skip,
-    # not a failure, to ctest too. As a test property, because Ubuntu 24.04's Catch2 (3.4) predates the
-    # SKIP_RETURN_CODE argument of catch_discover_tests and ignores it.
-    PROPERTIES SKIP_RETURN_CODE 4
-)
+if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    include(Catch)
+    catch_discover_tests(nexa_tests
+        # A Catch2 run whose every case was skipped (no models, no bus, no LibreOffice on a runner) exits 4: that is a skip,
+        # not a failure, to ctest too. As a test property, because Ubuntu 24.04's Catch2 (3.4) predates the
+        # SKIP_RETURN_CODE argument of catch_discover_tests and ignores it.
+        PROPERTIES SKIP_RETURN_CODE 4
+    )
+endif()
 
 # The phone app's screens against the real server: only with the phone app built for the desktop (NEXA_BUILD_PHONE).
 if(NEXA_BUILD_PHONE)

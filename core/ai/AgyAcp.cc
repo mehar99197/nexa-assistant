@@ -29,6 +29,10 @@ QByteArray AgyAcp::request(int id, const QString &method, const QJsonObject &par
     return asLine({{u"jsonrpc"_s, u"2.0"_s}, {u"id"_s, id}, {u"method"_s, method}, {u"params"_s, params}});
 }
 
+QByteArray AgyAcp::notification(const QString &method, const QJsonObject &params) {
+    return asLine({{u"jsonrpc"_s, u"2.0"_s}, {u"method"_s, method}, {u"params"_s, params}});
+}
+
 QByteArray AgyAcp::initializeRequest(int id) {
     return request(id, u"initialize"_s,
                    {{u"protocolVersion"_s, 1},
@@ -41,6 +45,29 @@ QByteArray AgyAcp::newSessionRequest(int id, const QString &workspace) {
     return request(id, u"session/new"_s, {{u"cwd"_s, workspace}, {u"mcpServers"_s, QJsonArray{}}});
 }
 
+QByteArray AgyAcp::setModelRequest(int id, const QString &sessionId, const QString &modelId) {
+    return request(id, u"session/set_model"_s, {{u"sessionId"_s, sessionId}, {u"modelId"_s, modelId}});
+}
+
+QByteArray AgyAcp::promptRequest(int id, const QString &sessionId, const QString &text,
+                                 const QList<ImageAttachment> &images) {
+    QJsonArray prompt;
+    if (!text.isEmpty() || images.isEmpty()) {
+        prompt.append(QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, text}});
+    }
+    for (const ImageAttachment &image : images) {
+        const QString mimeType = image.mimeType.isEmpty() ? u"image/jpeg"_s : image.mimeType;
+        prompt.append(QJsonObject{{u"type"_s, u"image"_s},
+                                  {u"mimeType"_s, mimeType},
+                                  {u"data"_s, QString::fromLatin1(image.data.toBase64())}});
+    }
+    return request(id, u"session/prompt"_s, {{u"sessionId"_s, sessionId}, {u"prompt"_s, prompt}});
+}
+
+QByteArray AgyAcp::cancelNotification(const QString &sessionId) {
+    return notification(u"session/cancel"_s, {{u"sessionId"_s, sessionId}});
+}
+
 QByteArray AgyAcp::closeSessionRequest(int id, const QString &sessionId) {
     return request(id, u"session/close"_s, {{u"sessionId"_s, sessionId}});
 }
@@ -51,6 +78,23 @@ QByteArray AgyAcp::authenticateRequest(int id, const QString &methodId) {
 
 QByteArray AgyAcp::logoutRequest(int id) {
     return request(id, u"logout"_s);
+}
+
+QByteArray AgyAcp::permissionReply(const QJsonValue &rawId, const QJsonValue &params) {
+    QJsonObject outcome{{u"outcome"_s, u"cancelled"_s}};
+    const QJsonArray options = params.toObject().value(u"options"_s).toArray();
+    for (const QJsonValue &entry : options) {
+        const QJsonObject option = entry.toObject();
+        const QString kind = option.value(u"kind"_s).toString();
+        const QString optionId = option.value(u"optionId"_s).toString();
+        if (kind.startsWith(u"reject"_s) && !optionId.isEmpty()) {
+            outcome = QJsonObject{{u"outcome"_s, u"selected"_s}, {u"optionId"_s, optionId}};
+            break;
+        }
+    }
+    return asLine({{u"jsonrpc"_s, u"2.0"_s},
+                   {u"id"_s, rawId},
+                   {u"result"_s, QJsonObject{{u"outcome"_s, outcome}}}});
 }
 
 QByteArray AgyAcp::errorReply(const QJsonValue &id, int code, const QString &message) {
@@ -94,6 +138,33 @@ AcpMessage AgyAcp::decode(const QByteArray &line) {
     return message;
 }
 
+AcpUpdate AgyAcp::decodeUpdate(const AcpMessage &message) {
+    AcpUpdate decoded;
+    if (!message.isNotification() || message.method != u"session/update"_s) return decoded;
+    const QJsonObject params = message.params.toObject();
+    decoded.sessionId = params.value(u"sessionId"_s).toString();
+    const QJsonObject update = params.value(u"update"_s).toObject();
+    const QString kind = update.value(u"sessionUpdate"_s).toString();
+    if (kind == u"agent_message_chunk"_s) {
+        const QJsonObject content = update.value(u"content"_s).toObject();
+        if (content.value(u"type"_s).toString() == u"text"_s) {
+            decoded.kind = AcpUpdate::Kind::Text;
+            decoded.text = content.value(u"text"_s).toString();
+        }
+    } else if (kind == u"agent_thought_chunk"_s) {
+        decoded.kind = AcpUpdate::Kind::Thought;
+    } else if (kind == u"tool_call"_s || kind == u"tool_call_update"_s) {
+        decoded.kind = AcpUpdate::Kind::ToolCall;
+        decoded.toolCallId = update.value(u"toolCallId"_s).toString();
+        decoded.toolName = update.value(u"name"_s).toString();
+        if (decoded.toolName.isEmpty()) decoded.toolName = update.value(u"title"_s).toString();
+        if (decoded.toolName.isEmpty()) decoded.toolName = update.value(u"kind"_s).toString();
+        decoded.status = update.value(u"status"_s).toString();
+        decoded.failed = decoded.status == u"failed"_s;
+    }
+    return decoded;
+}
+
 std::optional<AcpInitialize> AgyAcp::parseInitialize(const QJsonValue &result) {
     if (!result.isObject()) return std::nullopt;
     const QJsonObject object = result.toObject();
@@ -103,9 +174,10 @@ std::optional<AcpInitialize> AgyAcp::parseInitialize(const QJsonValue &result) {
     }
     AcpInitialize info;
     info.version = object.value(u"agentInfo"_s).toObject().value(u"version"_s).toString();
-    const QJsonValue logout = object.value(u"agentCapabilities"_s).toObject().value(u"auth"_s).toObject()
-                                  .value(u"logout"_s);
+    const QJsonObject capabilities = object.value(u"agentCapabilities"_s).toObject();
+    const QJsonValue logout = capabilities.value(u"auth"_s).toObject().value(u"logout"_s);
     info.canLogout = !logout.isUndefined() && !logout.isNull() && !(logout.isBool() && !logout.toBool());
+    info.acceptsImages = capabilities.value(u"promptCapabilities"_s).toObject().value(u"image"_s).toBool(false);
     for (const QJsonValue &entry : object.value(u"authMethods"_s).toArray()) {
         const QJsonObject method = entry.toObject();
         const QString id = method.value(u"id"_s).toString();
@@ -121,11 +193,30 @@ std::optional<AcpSession> AgyAcp::parseSession(const QJsonValue &result) {
     AcpSession session;
     session.sessionId = object.value(u"sessionId"_s).toString();
     if (session.sessionId.isEmpty()) return std::nullopt;
+    for (const QJsonValue &entry : object.value(u"models"_s).toObject().value(u"availableModels"_s).toArray()) {
+        const QString modelId = entry.toObject().value(u"modelId"_s).toString().trimmed();
+        if (!modelId.isEmpty()) session.availableModels.append(modelId);
+    }
     const QJsonObject tier = object.value(u"_meta"_s).toObject().value(u"antigravity"_s).toObject()
                                  .value(u"tier"_s).toObject();
     session.plan = tier.value(u"name"_s).toString();
     session.planId = tier.value(u"id"_s).toString();
     return session;
+}
+
+QString AgyAcp::stopReason(const QJsonValue &result) {
+    return result.toObject().value(u"stopReason"_s).toString();
+}
+
+QString AgyAcp::permissionToolName(const QJsonValue &params) {
+    const QJsonObject toolCall = params.toObject().value(u"toolCall"_s).toObject();
+    if (const QString name = toolCall.value(u"name"_s).toString(); !name.isEmpty()) return name;
+    if (const QString title = toolCall.value(u"title"_s).toString(); !title.isEmpty()) return title;
+    return toolCall.value(u"kind"_s).toString();
+}
+
+QString AgyAcp::permissionToolCallId(const QJsonValue &params) {
+    return params.toObject().value(u"toolCall"_s).toObject().value(u"toolCallId"_s).toString();
 }
 
 bool AgyAcp::isAuthRequired(const AcpMessage &message) {

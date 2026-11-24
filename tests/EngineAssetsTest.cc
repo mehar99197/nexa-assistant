@@ -72,6 +72,17 @@ TEST_CASE("Every asset has a url, a hash, a size, an install folder and at least
     CHECK(sizeText(totalBytes(all())).endsWith(u" MB"_s));
     CHECK(sizeText(1'234'567'890) == u"1.2 GB"_s);
     CHECK(sizeText(4'885) == u"5 KB"_s);
+
+    for (const QString &name : {u"tiny.en"_s, u"base.en"_s, u"small.en"_s}) {
+        const std::optional<Asset> model = whisperModel(name);
+        REQUIRE(model.has_value());
+        CHECK(model->url.startsWith(u"https://"_s));
+        CHECK(model->sha256.size() == 64);
+        CHECK(model->bytes > 50'000'000);
+        CHECK(model->installDir == u"models"_s);
+        CHECK(model->files == QStringList{u"ggml-"_s + name + u".bin"_s});
+    }
+    CHECK_FALSE(whisperModel(u"unknown-model"_s).has_value());
 }
 
 TEST_CASE("missing() sees what is installed, file by file") {

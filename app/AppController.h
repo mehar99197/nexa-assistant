@@ -87,6 +87,8 @@ public:
     // A program's sign-in or sign-out in Settings succeeded: the providers are built again and their models listed
     // (the config itself is untouched). Does nothing while a reply is running.
     void reloadProviders();
+    // Speech assets or engines finished installing on disk: reloads SherpaRuntime and voice pipelines immediately.
+    void reloadVoice();
     void setTheme(const QString &theme);            // the toolbar toggle: saved, nothing rebuilt
     QString providerName() const;
     void setApiKey(const QString &key);             // for the active provider
@@ -217,7 +219,8 @@ private:
     bool ownerVoiceReady() const;       // the wake word on and an enrolled voice the gate checks
     bool phoneReady() const;            // the web remote on and a phone paired
     void carryOut(const IntentMatch &match, const QString &source);
-    void acknowledge(const QString &text, const QString &source);
+    // `error`: the status bar shows it as a problem (the chat's line is the same either way).
+    void acknowledge(const QString &text, const QString &source, bool error = false);
     bool shouldAnnounce(const Task &task) const;
     void announce(const QString &sentence);
     void sayNextAnnouncement();
@@ -236,7 +239,9 @@ private:
     void refreshAppContext();           // tells the window when the app in front changed
     // `textTool` stands in for a model that cannot see images (android_snapshot for android_screenshot).
     void askAboutPicture(const QString &tool, const QString &textTool, const QString &question, const QString &fallback);
-    bool canUseModel(bool report);
+    // False when no model can be asked now: no provider, Nexa AI without its plan, no model chosen. `report`: the
+    // status bar says why (and a missing plan asks for the account); `why` and `needsAccount`, when given, receive it.
+    bool canUseModel(bool report, QString *why = nullptr, bool *needsAccount = nullptr);
     void applyVoiceConfig();
     void rebuildProvider();
     void persist();

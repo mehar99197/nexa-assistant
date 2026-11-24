@@ -57,6 +57,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QScreen>
 #include <QSignalBlocker>
@@ -285,6 +286,34 @@ void MainWindow::buildCentral() {
     hardcoreBanner_->setWordWrap(true);
     hardcoreBanner_->hide();
 
+#ifndef Q_OS_WIN
+    helperAccessBar_ = new QFrame(this);
+    helperAccessBar_->setObjectName(u"helperAccessBar"_s);
+    auto *accessRow = new QHBoxLayout(helperAccessBar_);
+    accessRow->setContentsMargins(20, 8, 20, 8);
+    accessRow->setSpacing(12);
+    helperAccessText_ = new QLabel(
+        tr("Give Nexa administrator access for this login: root commands and typing for you."), helperAccessBar_);
+    helperAccessText_->setObjectName(u"helperAccessText"_s);
+    helperAccessText_->setWordWrap(true);
+    helperAllowButton_ = new QPushButton(tr("Allow…"), helperAccessBar_);
+    helperAllowButton_->setObjectName(u"helperAllowButton"_s);
+    helperAllowButton_->setCursor(Qt::PointingHandCursor);
+    connect(helperAllowButton_, &QPushButton::clicked, this, &MainWindow::requestHelperAccess);
+    helperNotNowButton_ = new QPushButton(tr("Not now"), helperAccessBar_);
+    helperNotNowButton_->setObjectName(u"helperNotNowButton"_s);
+    helperNotNowButton_->setCursor(Qt::PointingHandCursor);
+    connect(helperNotNowButton_, &QPushButton::clicked, this, [this] {
+        helperOfferDismissed_ = true;
+        helperOfferVisible_ = false;
+        updateHelperAccessBar();
+    });
+    accessRow->addWidget(helperAccessText_, 1);
+    accessRow->addWidget(helperAllowButton_);
+    accessRow->addWidget(helperNotNowButton_);
+    helperAccessBar_->hide();
+#endif
+
     QWidget *bar = inputBar_ = new QWidget(this);
     bar->setObjectName(u"inputBar"_s);
     auto *inputColumn = new QVBoxLayout(bar);
@@ -411,8 +440,8 @@ void MainWindow::rebuildCentral() {
     // A piece the new arrangement leaves out (Console has no header) must not go down with the
     // old central widget: every piece is taken back first, and placed again below.
     for (QWidget *piece : std::initializer_list<QWidget *>{header_, chatView_, inputBar_, rail_, coreCard_, centreStack_,
-                                                           stream_, hardcoreBanner_}) {
-        if (piece->parentWidget() != this) piece->setParent(this);
+                                                           stream_, hardcoreBanner_, helperAccessBar_}) {
+        if (piece && piece->parentWidget() != this) piece->setParent(this);
     }
     const bool mission = layout == WindowLayout::MissionControl;
     for (QWidget *piece : std::initializer_list<QWidget *>{rail_, coreCard_, centreStack_, stream_}) piece->setVisible(false);
@@ -478,6 +507,7 @@ void MainWindow::rebuildCentral() {
     };
 
     column->addWidget(hardcoreBanner_);     // every design: what hardcore mode holds is never out of sight
+    if (helperAccessBar_) column->addWidget(helperAccessBar_);
 
     switch (layout) {
     case WindowLayout::Studio:
@@ -551,6 +581,7 @@ void MainWindow::rebuildCentral() {
     // The pieces have moved into the new central widget; the old one, empty now, goes with it.
     setCentralWidget(central);
     showHardcore();
+    updateHelperAccessBar();
 
     // The Actions panel: on a side, along the bottom, or out of sight until asked (Ctrl+L).
     const Qt::DockWidgetArea area = (layout == WindowLayout::Console || layout == WindowLayout::Bottom)
@@ -655,14 +686,31 @@ void MainWindow::buildStatusBar() {
     statusBar()->addPermanentWidget(screenLabel_);
     showScreenSharing(controller_->isScreenShared());
 
-    modelsLabel_ = new QLabel(this);
+    modelsLabel_ = new QToolButton(this);
     modelsLabel_->setObjectName(u"modelsHint"_s);
+    modelsLabel_->setAutoRaise(true);
+    modelsLabel_->setCursor(Qt::PointingHandCursor);
+    connect(modelsLabel_, &QToolButton::clicked, this, [this] { openSettings(tr("Voice")); });
     statusBar()->addPermanentWidget(modelsLabel_);
     showSpeechModels();
     if (status_.assets) {
+        connect(status_.assets, &AssetDownloader::started, this, &MainWindow::showSpeechModels);
+        connect(status_.assets, &AssetDownloader::cancelled, this, &MainWindow::showSpeechModels);
+        connect(status_.assets, &AssetDownloader::progress, this, [this](const QString &id, qint64 received, qint64 total) {
+            if (!modelsLabel_) return;
+            modelsLabel_->show();
+            const int pct = total > 0 ? int(std::clamp<qint64>((received * 100) / total, 0, 100)) : 0;
+            modelsLabel_->setText(tr("Speech models: %1 %2%").arg(id).arg(pct));
+        });
         connect(status_.assets, &AssetDownloader::assetInstalled, this, &MainWindow::showSpeechModels);
-        connect(status_.assets, &AssetDownloader::finished, this, &MainWindow::showSpeechModels);
-        connect(status_.assets, &AssetDownloader::failed, this, &MainWindow::showSpeechModels);
+        connect(status_.assets, &AssetDownloader::finished, this, [this] {
+            showSpeechModels();
+            showStatus(tr("Speech models ready."), false);
+        });
+        connect(status_.assets, &AssetDownloader::failed, this, [this](const QString &id, const Error &error) {
+            showSpeechModels();
+            showStatus(tr("Speech model download failed (%1): %2").arg(id, error.message), true);
+        });
     }
 
     if (status_.browser) {
@@ -673,11 +721,26 @@ void MainWindow::buildStatusBar() {
         connect(status_.browser, &BrowserService::stateChanged, this, &MainWindow::showBrowser);
     }
 
-    helperLabel_ = new QLabel(this);
+    helperLabel_ = new QToolButton(this);
+    helperLabel_->setObjectName(u"helperStatus"_s);
+    helperLabel_->setAutoRaise(true);
+#ifndef Q_OS_WIN
+    connect(helperLabel_, &QToolButton::clicked, this, &MainWindow::requestHelperAccess);
+#endif
     statusBar()->addPermanentWidget(helperLabel_);
     showHelper();
-    // Installing the helper changes this while Nexa runs.
-    if (status_.helper) connect(status_.helper, &HelperClient::readyChanged, this, &MainWindow::showHelper);
+    // Installing or authorising the helper changes this while Nexa runs.
+    if (status_.helper) {
+        connect(status_.helper, &HelperClient::readyChanged, this, &MainWindow::showHelper);
+        connect(status_.helper, &HelperClient::authorizationChanged, this, [this](bool authorized) {
+            if (authorized) {
+                helperOfferVisible_ = false;
+                helperOfferRefused_ = false;
+                updateHelperAccessBar();
+            }
+            showHelper();
+        });
+    }
 
     if (controller_->voice()) {
         sttLabel_ = new QLabel(this);
@@ -711,6 +774,12 @@ void MainWindow::buildStatusBar() {
         connect(status_.account, &AccountManager::entitlementChanged, this, &MainWindow::showPlan);
         connect(status_.account, &AccountManager::featuresChanged, this, &MainWindow::showPlan);
         connect(status_.account, &AccountManager::statusChanged, this, &MainWindow::showPlan);
+        connect(status_.account, &AccountManager::seatRevoked, this, [this] {
+            if (status_.account) showAccountRequired(status_.account->status());
+        });
+        connect(status_.account, &AccountManager::seatLimitReached, this, [this](int) {
+            if (status_.account) showAccountRequired(status_.account->status());
+        });
     }
     if (status_.updater) {
         connect(status_.updater, &UpdateChecker::updateAvailable, this,
@@ -792,19 +861,19 @@ void MainWindow::fitToolbar() {
 
 void MainWindow::fitStatusBar() {
     // Least needed first; the message keeps at least a third of the bar.
-    const QList<QLabel *> optional{remoteLabel_, phoneLabel_, browserLabel_, screenLabel_, helperLabel_};
-    for (QLabel *label : optional) {
+    const QList<QWidget *> optional{remoteLabel_, phoneLabel_, browserLabel_, screenLabel_, helperLabel_};
+    for (QWidget *label : optional) {
         if (label) label->show();
     }
     const auto used = [this] {
         int total = 0;
-        for (QLabel *label : {appLabel_, screenLabel_, browserLabel_, helperLabel_, sttLabel_, ttsLabel_, phoneLabel_,
-                              remoteLabel_}) {
+        for (QWidget *label : std::initializer_list<QWidget *>{appLabel_, screenLabel_, browserLabel_, helperLabel_,
+                                                               sttLabel_, ttsLabel_, phoneLabel_, remoteLabel_}) {
             if (label && label->isVisibleTo(statusBar())) total += label->sizeHint().width() + 10;
         }
         return total;
     };
-    for (QLabel *label : optional) {
+    for (QWidget *label : optional) {
         if (used() <= width() * 2 / 3) break;
         if (label) label->hide();
     }
@@ -1016,16 +1085,22 @@ QString MainWindow::hintFor(CoreMode mode) const {
     const bool canListen = voice && voice->canListen();
     switch (mode) {
     case CoreMode::Idle:
+        if (voice && voice->microphoneIsSilent()) {
+            return voice->microphoneTrouble().section(u". "_s, 0, 0) + u'.';
+        }
         if (!appHint_.isEmpty()) return appHint_ + (controller_->isScreenShared() ? tr(" Your screen is shared.") : QString());
         return (canListen ? tr("Type a request, or hold Talk and speak.") : tr("Type a request."))
                + (controller_->isScreenShared() ? tr(" Your screen is shared.") : QString());
     case CoreMode::WakeWord:
-        // An overloaded microphone hears nothing as speech: say that instead of inviting the name.
+        // An overloaded or silent microphone hears nothing as speech: say that instead of inviting the name.
         if (const QString trouble = voice ? voice->microphoneTrouble() : QString(); !trouble.isEmpty()) {
             return trouble.section(u". "_s, 0, 0) + u'.';
         }
         return tr("Say “Hey %1” and your request, type one, or hold Talk.").arg(controller_->config().voice.wakeName);
     case CoreMode::Listening:
+        if (const QString trouble = voice ? voice->microphoneTrouble() : QString(); !trouble.isEmpty()) {
+            return trouble.section(u". "_s, 0, 0) + u'.';
+        }
         if (controller_->config().voice.conversation) {
             return tr("Listening to you — no name needed. Say “that's all” to end the conversation.");
         }
@@ -1295,8 +1370,14 @@ void MainWindow::showStatus(const QString &message, bool isError) {
 
 void MainWindow::showMicrophoneTrouble(const QString &notice) {
     showStatus(notice, true);
-    lowerMicButton_->show();
-    stateHint_->setText(hintFor(controller_->coreMode()));
+    const VoicePipeline *voice = controller_->voice();
+    const bool silent = voice && voice->microphoneIsSilent();
+    lowerMicButton_->setVisible(!silent);
+    hadMicTrouble_ = true;
+    const CoreMode mode = controller_->coreMode();
+    stateHint_->setText(hintFor(mode));
+    if (coreCard_) coreCard_->setState(titleFor(mode), hintFor(mode));
+    showMicLine(micLevel_);
 }
 
 void MainWindow::showPolicy() {
@@ -1336,13 +1417,116 @@ void MainWindow::showSpeechModels() {
 }
 
 void MainWindow::showHelper() {
+#ifdef Q_OS_WIN
+    helperLabel_->setText(tr("Admin: Windows UAC"));
+    helperLabel_->setToolTip(tr("Administrator commands use Windows UAC; typing and clicking use Windows SendInput."));
+    helperLabel_->setCursor(Qt::ArrowCursor);
+    helperLabel_->setProperty("clickable", false);
+    helperLabel_->setProperty("allowed", false);
+    repolish(helperLabel_);
+#else
     const bool installed = HelperClient::isInstalled();
-    helperLabel_->setText(installed ? tr("Helper: installed") : tr("Helper: not installed"));
+    const bool authorized = installed && status_.helper && status_.helper->isKnownAuthorized();
+    const bool clickable = installed && status_.helper != nullptr && !authorized && !helperAuthorizing_;
+    if (!installed) {
+        helperLabel_->setText(tr("Helper: not installed"));
+    } else if (authorized) {
+        helperLabel_->setText(tr("Helper: allowed for this login"));
+    } else if (helperAuthorizing_) {
+        helperLabel_->setText(tr("Helper: allowing…"));
+    } else {
+        helperLabel_->setText(tr("Helper: allow access…"));
+    }
+    helperLabel_->setCursor(clickable ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    helperLabel_->setProperty("clickable", clickable);
+    helperLabel_->setProperty("allowed", authorized);
+    repolish(helperLabel_);
+
     QStringList notes;
+    if (authorized) {
+        notes.append(tr("Administrator access is allowed for this login — nothing will ask again until you log out or "
+                        "press Forget in Settings → Helper."));
+    } else if (installed) {
+        notes.append(tr("Click to give Nexa administrator access for this login (opens the system password prompt once)."));
+    }
     if (status_.inputSummary) notes.append(status_.inputSummary());
     if (status_.inputNotes) notes.append(status_.inputNotes());
     if (!installed) notes.append(tr("Root commands and typing need it: %1").arg(HelperClient::installCommand()));
     helperLabel_->setToolTip(notes.join(u'\n'));
+#endif
+}
+
+void MainWindow::offerHelperAccessIfNeeded() {
+#ifndef Q_OS_WIN
+    if (!status_.helper || !HelperClient::isInstalled()) return;
+    const QPointer<MainWindow> self(this);
+    status_.helper->isAuthorized([self](Result<bool> authorized) {
+        if (!self || !authorized) return;
+        if (authorized.value()) {
+            self->helperOfferVisible_ = false;
+            self->helperOfferRefused_ = false;
+            self->updateHelperAccessBar();
+            self->showHelper();
+            return;
+        }
+        if (!self->helperOfferDismissed_ && self->controller_->config().helper.offerAccessAtStart) {
+            self->helperOfferVisible_ = true;
+            self->helperOfferRefused_ = false;
+            self->updateHelperAccessBar();
+        }
+        self->showHelper();
+    });
+#endif
+}
+
+void MainWindow::requestHelperAccess() {
+#ifndef Q_OS_WIN
+    if (!status_.helper || !HelperClient::isInstalled() || status_.helper->isKnownAuthorized() || helperAuthorizing_) {
+        return;
+    }
+    helperAuthorizing_ = true;
+    updateHelperAccessBar();
+    showHelper();
+    const QPointer<MainWindow> self(this);
+    status_.helper->authorize([self](Result<QString> version) {
+        if (!self) return;
+        self->helperAuthorizing_ = false;
+        if (version) {
+            self->helperOfferVisible_ = false;
+            self->helperOfferRefused_ = false;
+            self->updateHelperAccessBar();
+            self->showHelper();
+            self->showStatus(tr("Administrator access allowed for this login."), false);
+            return;
+        }
+        self->helperOfferDismissed_ = false;
+        self->helperOfferVisible_ = true;
+        self->helperOfferRefused_ = true;
+        self->updateHelperAccessBar();
+        self->showHelper();
+        if (version.error().code != ErrorCode::PermissionDenied) {
+            self->showStatus(version.error().message, true);
+        }
+    });
+#endif
+}
+
+void MainWindow::updateHelperAccessBar() {
+#ifndef Q_OS_WIN
+    if (!helperAccessBar_) return;
+    if (helperAuthorizing_) {
+        helperAccessText_->setText(tr("Waiting for the system password prompt…"));
+    } else if (helperOfferRefused_) {
+        helperAccessText_->setText(tr("Not allowed — try again"));
+    } else {
+        helperAccessText_->setText(
+            tr("Give Nexa administrator access for this login: root commands and typing for you."));
+    }
+    helperAccessBar_->setProperty("refused", helperOfferRefused_ && !helperAuthorizing_);
+    repolish(helperAccessBar_);
+    helperAllowButton_->setEnabled(!helperAuthorizing_);
+    helperAccessBar_->setVisible(helperOfferVisible_);
+#endif
 }
 
 void MainWindow::showPhone(const QString &description) {
@@ -1553,7 +1737,8 @@ void MainWindow::refreshAttachmentStrip() {
         chip->setObjectName(u"attachmentChip"_s);
         chip->setToolButtonStyle(Qt::ToolButtonTextOnly);
         chip->setCursor(Qt::PointingHandCursor);
-        const QString name = chip->fontMetrics().elidedText(file.name, Qt::ElideMiddle, 180);
+        QString name = chip->fontMetrics().elidedText(file.name, Qt::ElideMiddle, 180);
+        name.replace(u'&', u"&&"_s);
         chip->setText(u"%1 · %2  ✕"_s.arg(name, attachments::sizeInWords(file.size)));
         chip->setToolTip(tr("%1\nClick to take it off the request").arg(file.path));
         connect(chip, &QToolButton::clicked, this, [this, path = file.path] {
@@ -1713,10 +1898,19 @@ void MainWindow::showVoiceCard() {
 
 void MainWindow::showMicLine(double level) {
     const VoicePipeline *voice = controller_->voice();
-    if (!voice || !coreCard_) return;
+    if (!voice) return;
     micLevel_ = level;
     const QString trouble = voice->microphoneTrouble();
-    if (!trouble.isEmpty()) {
+    const bool hasTrouble = !trouble.isEmpty();
+    if (hadMicTrouble_ && !hasTrouble) {
+        hadMicTrouble_ = false;
+        if (lowerMicButton_) lowerMicButton_->hide();
+        const CoreMode mode = controller_->coreMode();
+        stateHint_->setText(hintFor(mode));
+        if (coreCard_) coreCard_->setState(titleFor(mode), hintFor(mode));
+    }
+    if (!coreCard_) return;
+    if (hasTrouble) {
         coreCard_->setMicLine(tr("MIC · %1").arg(trouble.section(u'.', 0, 0)), true);
     } else if (level > 0) {
         const double db = 20.0 * std::log10(std::max(level, 0.001));

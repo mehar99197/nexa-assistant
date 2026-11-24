@@ -107,6 +107,9 @@ target_link_libraries(nexa_core
     PRIVATE
         nexa_options
 )
+if(WIN32)
+    target_link_libraries(nexa_core PRIVATE advapi32)
+endif()
 
 set(NEXA_ACCOUNT_SOURCES
     account/AccountManager.h account/AccountManager.cc

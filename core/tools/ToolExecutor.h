@@ -85,7 +85,10 @@ private:
     QHash<quint64, std::shared_ptr<Action>> actions_;     // started and not yet reported
 };
 
-// First line of a tool result, shortened for one-line UI summaries.
+// First meaningful line of a tool result (skipping blank lines, markdown headings and code fences).
+QString firstSummaryLine(const QString &text);
+
+// First meaningful line of a tool result, shortened for one-line UI summaries.
 QString summarize(const QString &text, qsizetype maxLength = 160);
 
 } // namespace nexa

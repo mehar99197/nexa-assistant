@@ -2,6 +2,7 @@
 
 #include "core/Logging.h"
 #include "core/ai/CodexEvents.h"
+#include "core/ai/ProgramLookup.h"
 
 #include <QJsonObject>
 #include <QPointer>
@@ -45,7 +46,7 @@ bool CodexSignIn::begin(Op op) {
         return false;
     }
     if (program_.isEmpty()) {
-        failSoon(Error{ErrorCode::NotFound, u"Codex is not installed (looked on PATH, in ~/.local/bin and in ~/.npm-global/bin)"_s});
+        failSoon(Error{ErrorCode::NotFound, u"Codex is not installed (%1)"_s.arg(programSearchHint())});
         return false;
     }
     busy_ = true;

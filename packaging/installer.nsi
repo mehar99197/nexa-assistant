@@ -2,7 +2,7 @@
 !include "x64.nsh"
 
 !ifndef NEXA_VERSION
-  !define NEXA_VERSION "1.0.0"
+  !define NEXA_VERSION "1.0.2"
 !endif
 !ifndef DIST_DIR
   !define DIST_DIR "dist"
@@ -51,7 +51,7 @@ Section "Install"
   Sleep 500
   SetOutPath "$INSTDIR"
   SetRegView 64
-  File /r "${DIST_DIR}\*"
+  File /r "${DIST_DIR}/*"
   WriteRegStr HKLM "Software\Nexa\NexaAssistant" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NexaAssistant" "DisplayName" "Nexa Assistant"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NexaAssistant" "Publisher" "Nexa"

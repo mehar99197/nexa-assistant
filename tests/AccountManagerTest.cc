@@ -287,3 +287,207 @@ TEST_CASE("AccountManager: OAuth device flow sign-in polls and acquires assistan
     CHECK_FALSE(account.isSignedIn());
     CHECK_FALSE(account.isPaid());
 }
+
+TEST_CASE("AccountManager: heartbeat enforces seat_revoked, seat_limit, cancelled, and signed_out cleanly",
+          "[account]") {
+    credentialstore::clearForTesting();
+    const auto cleanup = qScopeGuard([] {
+        credentialstore::clearForTesting();
+        qunsetenv("NEXA_LICENSE_API_URL");
+        qunsetenv("NEXA_ALLOW_INSECURE_LICENSE_API");
+    });
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString settingsPath = dir.filePath(u"account.ini"_s);
+    const QString fp = AccountManager::deviceFingerprint(settingsPath);
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const QString proJwt = test::signAssistantJwt(
+        u"pro"_s, fp, now, now + 86400,
+        QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiMonthlyRequests"_s, 1000},
+                    {u"ownVoice"_s, true}, {u"awayFromHome"_s, true}, {u"seats"_s, 2}},
+        u"assistant"_s, test::devSeed());
+
+    QString hbMode = u"valid"_s;
+    MockApiServer api([&](const QByteArray &, const QString &path, const QJsonObject &, const QByteArray &) {
+        if (path == u"/api/license/validate"_s) {
+            return MockApiServer::Reply{200, QJsonDocument(QJsonObject{
+                {u"valid"_s, true},
+                {u"plan"_s, u"pro"_s},
+                {u"trial"_s, false},
+                {u"seats"_s, 2},
+                {u"activeSeats"_s, 1},
+                {u"token"_s, proJwt},
+                {u"features"_s, QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiMonthlyRequests"_s, 1000},
+                                           {u"ownVoice"_s, true}, {u"awayFromHome"_s, true}, {u"seats"_s, 2}}},
+            }).toJson(QJsonDocument::Compact)};
+        }
+        if (path == u"/api/license/heartbeat"_s) {
+            if (hbMode == u"empty_reason"_s) {
+                return MockApiServer::Reply{200, QByteArrayLiteral("{\"valid\":false}")};
+            }
+            if (hbMode == u"seat_revoked"_s) {
+                return MockApiServer::Reply{200, QByteArrayLiteral("{\"valid\":false,\"reason\":\"seat_revoked\",\"seats\":2}")};
+            }
+            if (hbMode == u"seat_limit"_s) {
+                return MockApiServer::Reply{200, QByteArrayLiteral("{\"valid\":false,\"reason\":\"seat_limit\",\"seats\":2}")};
+            }
+            if (hbMode == u"cancelled"_s) {
+                return MockApiServer::Reply{200, QByteArrayLiteral("{\"valid\":false,\"reason\":\"cancelled\"}")};
+            }
+            return MockApiServer::Reply{200, QJsonDocument(QJsonObject{
+                {u"valid"_s, true},
+                {u"activeSeats"_s, 2},
+                {u"token"_s, proJwt},
+            }).toJson(QJsonDocument::Compact)};
+        }
+        if (path == u"/api/assistant/v1/usage"_s) {
+            return MockApiServer::Reply{200, QByteArrayLiteral("{\"used\":0,\"limit\":1000,\"remaining\":1000}")};
+        }
+        if (path == u"/api/license/release"_s) {
+            return MockApiServer::Reply{200, QByteArrayLiteral("{\"released\":true}")};
+        }
+        return MockApiServer::Reply{404, {}};
+    });
+
+    qputenv("NEXA_LICENSE_API_URL", api.licenseValidateUrl().toUtf8());
+    qputenv("NEXA_ALLOW_INSECURE_LICENSE_API", "1");
+
+    AccountManager account(settingsPath);
+    QSignalSpy actSpy(&account, &AccountManager::activationFinished);
+    QSignalSpy revokedSpy(&account, &AccountManager::seatRevoked);
+    QSignalSpy limitSpy(&account, &AccountManager::seatLimitReached);
+
+    account.activate(u"NDM-AAAA-BBBB-CCCC"_s);
+    REQUIRE(actSpy.wait(3000));
+    CHECK(actSpy.last().at(0).toBool());
+    REQUIRE(account.isPaid());
+
+    // Malformed / empty-reason heartbeat response must not drop the live plan.
+    hbMode = u"empty_reason"_s;
+    account.sendHeartbeat();
+    QTest::qWait(150);
+    CHECK(account.isPaid());
+    CHECK(revokedSpy.isEmpty());
+    CHECK(limitSpy.isEmpty());
+
+    // seat_limit emits seatLimitReached(2), preserves the stored license key, drops to free.
+    hbMode = u"seat_limit"_s;
+    account.sendHeartbeat();
+    REQUIRE(limitSpy.wait(3000));
+    CHECK(limitSpy.last().at(0).toInt() == 2);
+    CHECK(revokedSpy.isEmpty());
+    CHECK_FALSE(account.isPaid());
+    CHECK(account.hasLicenseKey());
+    CHECK_FALSE(credentialstore::readLicenseKey().isEmpty());
+
+    // Re-activate, then test seat_revoked -> emits seatRevoked(), preserves key.
+    actSpy.clear();
+    account.activate(u"NDM-AAAA-BBBB-CCCC"_s);
+    REQUIRE(actSpy.wait(3000));
+    CHECK(actSpy.last().at(0).toBool());
+    REQUIRE(account.isPaid());
+
+    hbMode = u"seat_revoked"_s;
+    account.sendHeartbeat();
+    REQUIRE(revokedSpy.wait(3000));
+    CHECK_FALSE(account.isPaid());
+    CHECK(account.hasLicenseKey());
+
+    // Re-activate, then test terminal rejection ("cancelled") -> clears stored key and status notes reason.
+    actSpy.clear();
+    account.activate(u"NDM-AAAA-BBBB-CCCC"_s);
+    REQUIRE(actSpy.wait(3000));
+    CHECK(actSpy.last().at(0).toBool());
+    REQUIRE(account.isPaid());
+
+    hbMode = u"cancelled"_s;
+    account.sendHeartbeat();
+    REQUIRE(QTest::qWaitFor([&] { return !account.isPaid(); }, 3000));
+    CHECK_FALSE(account.hasLicenseKey());
+    CHECK(credentialstore::readLicenseKey().isEmpty());
+    CHECK(account.status().contains(u"cancelled"_s));
+}
+
+TEST_CASE("AccountManager: account-mode heartbeat keeps account on expiry and forgets on signed_out", "[account]") {
+    credentialstore::clearForTesting();
+    const auto cleanup = qScopeGuard([] {
+        credentialstore::clearForTesting();
+        qunsetenv("NEXA_LICENSE_API_URL");
+        qunsetenv("NEXA_ALLOW_INSECURE_LICENSE_API");
+    });
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString settingsPath = dir.filePath(u"account.ini"_s);
+    const QString fp = AccountManager::deviceFingerprint(settingsPath);
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const QString teamJwt = test::signAssistantJwt(
+        u"team"_s, fp, now, now + 86400,
+        QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiMonthlyRequests"_s, 1000},
+                    {u"ownVoice"_s, true}, {u"awayFromHome"_s, true}, {u"seats"_s, 5}},
+        u"assistant"_s, test::devSeed(), 77);
+
+    QString hbMode = u"expired"_s;
+    MockApiServer api([&](const QByteArray &, const QString &path, const QJsonObject &, const QByteArray &) {
+        if (path == u"/api/device/code"_s) {
+            return MockApiServer::Reply{200, okJson({
+                {u"deviceCode"_s, u"d2"_s},
+                {u"userCode"_s, u"AAAA-BBBB"_s},
+                {u"verificationUrl"_s, u"https://nexadownloadmanager.com/activate"_s},
+                {u"expiresIn"_s, 300},
+                {u"interval"_s, 1},
+            })};
+        }
+        if (path == u"/api/device/token"_s) {
+            return MockApiServer::Reply{200, okJson({
+                {u"status"_s, u"approved"_s},
+                {u"deviceToken"_s, u"acct-tok-hb"_s},
+                {u"account"_s, QJsonObject{{u"email"_s, u"bob@example.com"_s}, {u"id"_s, 77}}},
+            })};
+        }
+        if (path == u"/api/license/validate"_s) {
+            return MockApiServer::Reply{200, QJsonDocument(QJsonObject{
+                {u"valid"_s, true}, {u"plan"_s, u"team"_s}, {u"seats"_s, 5}, {u"activeSeats"_s, 1},
+                {u"account"_s, QJsonObject{{u"email"_s, u"bob@example.com"_s}, {u"id"_s, 77}}},
+                {u"token"_s, teamJwt},
+                {u"features"_s, QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiMonthlyRequests"_s, 1000},
+                                           {u"ownVoice"_s, true}, {u"awayFromHome"_s, true}, {u"seats"_s, 5}}},
+            }).toJson(QJsonDocument::Compact)};
+        }
+        if (path == u"/api/license/heartbeat"_s) {
+            return MockApiServer::Reply{200, QJsonDocument(QJsonObject{
+                {u"valid"_s, false}, {u"reason"_s, hbMode},
+            }).toJson(QJsonDocument::Compact)};
+        }
+        if (path == u"/api/assistant/v1/usage"_s) {
+            return MockApiServer::Reply{200, QByteArrayLiteral("{\"used\":0,\"limit\":1000,\"remaining\":1000}")};
+        }
+        return MockApiServer::Reply{404, {}};
+    });
+
+    qputenv("NEXA_LICENSE_API_URL", api.licenseValidateUrl().toUtf8());
+    qputenv("NEXA_ALLOW_INSECURE_LICENSE_API", "1");
+
+    AccountManager account(settingsPath);
+    QSignalSpy signInSpy(&account, &AccountManager::signInFinished);
+    account.beginSignIn();
+    REQUIRE(signInSpy.wait(7000));
+    REQUIRE(QTest::qWaitFor([&] { return account.isPaid(); }, 3000));
+
+    // Subscription expiry drops to Free while keeping account signed in.
+    hbMode = u"expired"_s;
+    account.sendHeartbeat();
+    REQUIRE(QTest::qWaitFor([&] { return !account.isPaid(); }, 3000));
+    CHECK(account.isSignedIn());
+    CHECK(account.status().contains(u"expired"_s));
+
+    // Re-validate and then observe signed_out -> forgets account token cleanly.
+    account.start();
+    REQUIRE(QTest::qWaitFor([&] { return account.isPaid(); }, 3000));
+    hbMode = u"signed_out"_s;
+    account.sendHeartbeat();
+    REQUIRE(QTest::qWaitFor([&] { return !account.isSignedIn(); }, 3000));
+    CHECK_FALSE(account.isPaid());
+    CHECK(credentialstore::readAccountToken().isEmpty());
+}

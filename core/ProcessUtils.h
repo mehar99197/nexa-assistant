@@ -12,6 +12,12 @@ namespace nexa::process {
 // - On Windows: suppresses console window flashes for piped CLI helpers.
 void configureChild(QProcess &process);
 
+// The same for a program started with startDetached, which is meant to outlive Nexa (an app the user
+// opened, a background command): a new session, reset signal handlers and closed descriptors, but no
+// parent-death signal — Qt forks twice for a detached start and the middle process exits at once, so
+// that signal would kill the program the moment it starts.
+void configureDetached(QProcess &process);
+
 // Terminates a spawned process and its descendant/group processes.
 // When includeRoot is true, the root pid itself is also killed; when false,
 // only its process group / descendants are targeted. When force is false,

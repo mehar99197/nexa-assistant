@@ -162,6 +162,12 @@ QStatusBar { background: @panel@; border-top: 1px solid @line@; color: @muted@; 
 QStatusBar::item { border: 0; }
 QStatusBar QLabel { color: @muted@; font-family: "@mono@"; font-size: 11px; padding: 0 6px; }
 QStatusBar QLabel[error="true"] { color: @error@; }
+QStatusBar QToolButton#modelsHint { background: transparent; border: 0; color: @idle@; font-family: "@mono@"; font-size: 11px; padding: 0 6px; }
+QStatusBar QToolButton#modelsHint:hover { color: @text@; text-decoration: underline; }
+QStatusBar QToolButton#helperStatus { background: transparent; border: 0; color: @muted@; font-family: "@mono@"; font-size: 11px; padding: 0 6px; }
+QStatusBar QToolButton#helperStatus[clickable="true"] { color: @idle@; }
+QStatusBar QToolButton#helperStatus[clickable="true"]:hover { color: @text@; text-decoration: underline; }
+QStatusBar QToolButton#helperStatus[allowed="true"] { color: @wake@; }
 
 /* ---- the phone app (android/) and the pages of Settings */
 
@@ -478,6 +484,29 @@ QLabel#hardcoreBanner {
 }
 QLabel#hardcoreBanner[level="locked"] { background: @errorSoft@; color: @text@; border-bottom: 1px solid @errorLine@; }
 QLabel#hardcoreBanner[level="failed"] { background: @panel2@; color: @act@; border-bottom: 1px solid @act@; }
+
+/* One-click administrator access prompt at start (Linux root helper). */
+QFrame#helperAccessBar { background: @panel2@; border-bottom: 1px solid @line@; }
+QFrame#helperAccessBar[refused="true"] { background: @errorSoft@; border-bottom: 1px solid @errorLine@; }
+QLabel#helperAccessText { color: @text@; font-weight: 600; background: transparent; }
+QPushButton#helperAllowButton {
+    background: @idle@;
+    color: @onAccent@;
+    border: 0;
+    border-radius: @radiusSmall@px;
+    padding: 5px 14px;
+    font-weight: 600;
+}
+QPushButton#helperAllowButton:hover { background: @listen@; }
+QPushButton#helperAllowButton:disabled { background: @panel@; color: @muted@; }
+QPushButton#helperNotNowButton {
+    background: transparent;
+    color: @muted@;
+    border: 1px solid @line@;
+    border-radius: @radiusSmall@px;
+    padding: 5px 12px;
+}
+QPushButton#helperNotNowButton:hover { color: @text@; border-color: @muted@; }
 
 /* Nexa Phone: the PC is locked by hardcore mode (Unlock PC); the questions its tasks wait on reuse the approval card. */
 QFrame#lockBar { background: @errorSoft@; border: 1px solid @errorLine@; border-radius: @radiusSmall@px; }

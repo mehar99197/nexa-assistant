@@ -1,22 +1,33 @@
 #!/usr/bin/env python3
 """Stands in for agy (Google's Antigravity CLI) in Nexa's tests.
 
-`agy models` prints two models. Otherwise it plays print mode with --input-format stream-json:
-one JSON line per turn on stdin, NDJSON events on stdout, the way agy 1.4.8 does. What each
-turn answers comes from the JSON list in $FAKE_AGY_SCRIPT, shared by every process of a test
-(the position is kept beside it), so a restarted agy carries on with the next entry:
-  {"text": "..."}    the reply, streamed in two pieces, then a SUCCESS result
-  {"deny": "Name"}   agy refused one of its own tools: an empty reply naming it
-  {"error": "..."}   a result with status ERROR
-  {"die": "..."}     that on stderr, and exit 1 before answering
-  {"hang": true}     never answer
-Each start ({"argv", "pid", "home", "cwd", "settings" — agy's settings.json under $HOME}) and each
-turn ({"turn"}) is appended to $FAKE_AGY_LOG.
+`agy models` prints two models (`fake-fast`, `fake-smart`).
 
-`agy acp` plays the Agent Client Protocol server of agy 1.4.12 (JSON-RPC 2.0, one object per line, both
-ways) as far as signing in goes. The "keyring" is the file named by $FAKE_AGY_KEYRING: it holds the plan
+`agy acp` plays the Agent Client Protocol server of agy 1.5.15 (JSON-RPC 2.0, one object per line, both
+ways) for both sign-in and chat. The "keyring" is the file named by $FAKE_AGY_KEYRING: it holds the plan
 name while someone is signed in, and is absent (or empty) while nobody is, so a sign-in in one process
-shows in the next. $FAKE_AGY_ACP is a JSON object that scripts the rest:
+shows in the next (if $FAKE_AGY_KEYRING is unset and $FAKE_AGY_SCRIPT is set, defaults to "Fake AI Pro").
+
+Chat turns (`session/prompt`) are scripted from the JSON list in $FAKE_AGY_SCRIPT, shared by every process
+of a test (the position is kept beside it), so a restarted agy carries on with the next entry:
+  {"text": "..."}              streamed as two `agent_message_chunk` notifications, then `end_turn`
+  {"deny": "Name"}             emits a `tool_call` + `session/request_permission` request for that tool,
+                               reads Nexa's reply (logged as {"clientReply"} and {"permissionChoice"}),
+                               then emits a failed `tool_call_update` and an empty `end_turn`
+  {"error": "..."}             JSON-RPC error (-32000) for the `session/prompt`
+  {"die": "..."}               writes that to stderr and exits 1 before answering
+  {"hang": true}               never answers the prompt until `session/cancel` arrives (then replies
+                               `stopReason: "cancelled"`), unless `"ignoreCancel": true` is also set
+  {"think": N, "delay": S, ...} emits N `agent_thought_chunk` notifications separated by S seconds first
+  {"agentRequest": true, ...}  sends a non-permission request (`fs/read_text_file`, id 98) before answering
+Each start ({"argv", "pid", "home", "cwd", "settings", "pdeathsig"}), each ACP request/notification
+({"acp": method, "id", "params"}), each prompt ({"turn": <text>, "images": <count>, "mimeTypes": [...]})
+and each answer Nexa gives to a request of the fake's ({"clientReply"}) is appended to $FAKE_AGY_LOG.
+
+`session/set_model` accepts `fake-fast` and `fake-smart`, and rejects any other modelId with -32602
+"Unknown model ID: <id>". `session/cancel` cancels a hung prompt; `session/close` replies {}.
+
+$FAKE_AGY_ACP is a JSON object that scripts sign-in and transport edge cases:
   {"canLogout": false}          no agentCapabilities.auth.logout (default true)
   {"plan": "X"}                 the plan a successful `authenticate` signs in (default "Fake AI Pro")
   {"authenticate": "ok"}        default: sign in, reply {}
@@ -38,8 +49,6 @@ shows in the next. $FAKE_AGY_ACP is a JSON object that scripts the rest:
   {"truncate": "<method>"}      write half an answer to that method and exit 0 (the end of the stream mid-line)
   {"child": true}               start a `sleep` child (its pid is logged as {"child"}) to show that the
                                 process group, not only agy, is killed
-Each request is logged as {"acp": method, "id", "params"}, and each answer Nexa gives to a request of the
-fake's as {"clientReply"}.
 """
 import json
 import os
@@ -112,11 +121,18 @@ AUTH_METHODS = [
     {"id": "agent-platform", "name": "Gemini Enterprise Agent Platform"},
 ]
 
+AVAILABLE_MODELS = [
+    {"modelId": "fake-fast", "name": "Fake Fast"},
+    {"modelId": "fake-smart", "name": "Fake Smart"},
+]
+
 
 def keyring_plan():
     """The plan of whoever is signed in (the fake keyring file), or None."""
     path = os.environ.get("FAKE_AGY_KEYRING")
-    if not path or not os.path.exists(path):
+    if not path:
+        return "Fake AI Pro" if os.environ.get("FAKE_AGY_SCRIPT") else None
+    if not os.path.exists(path):
         return None
     plan = open(path).read().strip()
     return plan or None
@@ -146,13 +162,18 @@ def acp_reply(mid, result=None, error=None):
     emit(message)
 
 
+def acp_update(session_id, update):
+    emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": update}})
+
+
 def acp_initialize(config):
     capabilities = {"loadSession": True,
+                    "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
                     "sessionCapabilities": {"resume": {}, "close": {}, "load": {}, "list": {}},
                     "_meta": {"antigravity": {"tier": True, "systemPrompt": {"append": True}}}}
     if config.get("canLogout", True):
         capabilities["auth"] = {"logout": {}}
-    return {"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server", "version": "1.4.12"},
+    return {"protocolVersion": 1, "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.15"},
             "agentCapabilities": capabilities, "authMethods": AUTH_METHODS}
 
 
@@ -164,7 +185,13 @@ def acp_main(args, config):
         cmd = [sys.executable, "-c", "import time; time.sleep(120)"] if os.name == "nt" else ["sleep", "120"]
         child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         log({"child": child.pid})
-    for line in sys.stdin:
+    hung_prompt = None      # (mid, ignore_cancel)
+    sessions_opened = 0
+    perm_req_id = 100
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
         if not line.strip():
             continue
         message = json.loads(line)
@@ -203,12 +230,98 @@ def acp_main(args, config):
             if plan is None:
                 acp_reply(mid, error={"code": -32000, "message": "Authentication required"})
             else:
-                result = {"models": {"availableModels": [{"modelId": "fake-fast"}], "currentModelId": "fake-fast"},
+                result = {"models": {"availableModels": AVAILABLE_MODELS, "currentModelId": "fake-fast"},
                           "_meta": {"antigravity": {"tier": {"name": plan, "id": "fake-tier",
-                                                              "upgradeUri": "https://example.invalid/upgrade"}}}}
+                                                             "upgradeUri": "https://example.invalid/upgrade"}}}}
                 if not config.get("noSessionId"):
-                    result["sessionId"] = "fake-session-%d" % os.getpid()
+                    sessions_opened += 1
+                    result["sessionId"] = ("fake-session-%d" % os.getpid() if sessions_opened == 1
+                                           else "fake-session-%d-%d" % (os.getpid(), sessions_opened))
                 acp_reply(mid, result)
+        elif method == "session/set_model":
+            model_id = params.get("modelId", "")
+            known = [m["modelId"] for m in AVAILABLE_MODELS]
+            if model_id not in known:
+                acp_reply(mid, error={"code": -32602, "message": "Unknown model ID: %s" % model_id})
+            else:
+                acp_reply(mid, {})
+        elif method == "session/prompt":
+            session_id = params.get("sessionId", "")
+            blocks = params.get("prompt", [])
+            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            image_blocks = [b for b in blocks if b.get("type") == "image"]
+            log({"turn": text, "images": len(image_blocks),
+                 "mimeTypes": [b.get("mimeType", "") for b in image_blocks]})
+            entry = next_entry()
+            if "die" in entry:
+                sys.stderr.write(entry["die"] + "\n")
+                sys.stderr.flush()
+                return 1
+            if entry.get("hang"):
+                hung_prompt = (mid, bool(entry.get("ignoreCancel")))
+                continue
+            if entry.get("agentRequest"):
+                emit({"jsonrpc": "2.0", "id": 98, "method": "fs/read_text_file", "params": {"path": "/nope"}})
+                req_reply_line = sys.stdin.readline()
+                if req_reply_line.strip():
+                    log({"clientReply": json.loads(req_reply_line)})
+            for _ in range(entry.get("think", 0)):
+                time.sleep(entry.get("delay", 0.1))
+                acp_update(session_id, {"sessionUpdate": "agent_thought_chunk",
+                                        "content": {"type": "text", "text": "thinking..."}})
+            if "error" in entry:
+                acp_reply(mid, error={"code": -32000, "message": entry["error"]})
+            elif "deny" in entry:
+                tool_name = entry["deny"]
+                perm_req_id += 1
+                call_id = "tc-%d" % perm_req_id
+                acp_update(session_id, {"sessionUpdate": "tool_call", "toolCallId": call_id,
+                                        "name": tool_name, "kind": "execute", "status": "pending"})
+                emit({"jsonrpc": "2.0", "id": perm_req_id, "method": "session/request_permission",
+                      "params": {"sessionId": session_id,
+                                 "toolCall": {"toolCallId": call_id, "name": tool_name, "kind": "execute"},
+                                 "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                                             {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+                cancelled = False
+                while True:
+                    reply_line = sys.stdin.readline()
+                    if not reply_line:
+                        return 0
+                    if not reply_line.strip():
+                        continue
+                    reply_msg = json.loads(reply_line)
+                    if "method" not in reply_msg:
+                        log({"clientReply": reply_msg})
+                        if reply_msg.get("id") == perm_req_id:
+                            log({"permissionChoice": reply_msg.get("result", {}).get("outcome", {})})
+                            break
+                    elif reply_msg.get("method") == "session/cancel":
+                        log({"acp": "session/cancel", "id": reply_msg.get("id"),
+                             "params": reply_msg.get("params", {})})
+                        cancelled = True
+                        break
+                if cancelled:
+                    acp_reply(mid, {"stopReason": "cancelled"})
+                else:
+                    acp_update(session_id, {"sessionUpdate": "tool_call_update", "toolCallId": call_id,
+                                            "name": tool_name, "kind": "execute", "status": "failed",
+                                            "rawOutput": {"error": "user denied permission for %s" % tool_name}})
+                    acp_reply(mid, {"stopReason": "end_turn"})
+            else:
+                reply = entry.get("text", "")
+                half = len(reply) // 2
+                acp_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": reply[:half]}})
+                acp_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": reply[half:]}})
+                acp_update(session_id, {"sessionUpdate": "usage_update", "used": 100, "size": 1000})
+                acp_reply(mid, {"stopReason": "end_turn"})
+        elif method == "session/cancel":
+            if hung_prompt is not None:
+                prompt_mid, ignore_cancel = hung_prompt
+                if not ignore_cancel:
+                    hung_prompt = None
+                    acp_reply(prompt_mid, {"stopReason": "cancelled"})
         elif method == "session/close":
             acp_reply(mid, {})
         elif method == "authenticate":
@@ -245,7 +358,8 @@ def acp_main(args, config):
                 os.remove(path)
             acp_reply(mid, {})
         else:
-            acp_reply(mid, error={"code": -32601, "message": "Method not found"})
+            if mid is not None:
+                acp_reply(mid, error={"code": -32601, "message": "Method not found"})
     return 0
 
 

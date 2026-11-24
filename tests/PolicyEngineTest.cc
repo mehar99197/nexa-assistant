@@ -24,7 +24,10 @@ TEST_CASE("PolicyEngine flags destructive commands") {
                                 u"mkfs.ext4 /dev/sdb1"_s, u"dd if=/dev/zero of=/dev/sda bs=1M"_s, u"shutdown now"_s,
                                 u"systemctl reboot"_s, u"git reset --hard HEAD~1"_s, u"git clean -fdx"_s,
                                 u"find . -name '*.o' -delete"_s, u"apt-get purge firefox-esr"_s, u"kill -9 -1"_s,
-                                u":(){ :|:& };:"_s, u"echo x > /dev/sda"_s, u"chmod -R 777 /"_s}) {
+                                u":(){ :|:& };:"_s, u"echo x > /dev/sda"_s, u"chmod -R 777 /"_s,
+                                u"Remove-Item -Recurse -Force C:\\temp"_s, u"rmdir /s /q C:\\old"_s,
+                                u"del /s /f *.log"_s, u"reg delete HKCU\\Software\\Test /f"_s,
+                                u"Stop-Computer -Force"_s, u"diskpart"_s}) {
         INFO(line.toStdString());
         CHECK_FALSE(PolicyEngine::destructiveReason(line).isEmpty());
     }
@@ -46,7 +49,8 @@ TEST_CASE("PolicyEngine judges typed text like the command it becomes") {
 TEST_CASE("PolicyEngine leaves ordinary commands alone") {
     for (const QString &line : {u"rm notes.txt"_s, u"ls -la"_s, u"rmdir empty"_s, u"grep -r TODO ."_s,
                                 u"git status"_s, u"apt install vim"_s, u"kill 1234"_s, u"df -h"_s,
-                                u"chmod 644 file"_s, u"find . -name '*.cc'"_s}) {
+                                u"chmod 644 file"_s, u"find . -name '*.cc'"_s,
+                                u"dir C:\\Users"_s, u"Get-Process | Select-Object -First 5"_s}) {
         INFO(line.toStdString());
         CHECK(PolicyEngine::destructiveReason(line).isEmpty());
     }

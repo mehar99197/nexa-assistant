@@ -296,3 +296,159 @@ TEST_CASE("safeText drops links and the values of secret-looking parameters", "[
     CHECK(AgyAcp::safeText(u"Authentication required (error code 32000)"_s)
           == u"Authentication required (error code 32000)"_s);
 }
+
+TEST_CASE("parseInitialize reads promptCapabilities.image and parseSession reads availableModels", "[agy-acp]") {
+    const std::optional<AcpInitialize> init = AgyAcp::parseInitialize(
+        QJsonDocument::fromJson(
+            R"({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false}},)"
+            R"("agentInfo":{"name":"Antigravity ACP Server","version":"1.5.15"},"authMethods":[]})")
+            .object());
+    REQUIRE(init);
+    CHECK(init->version == u"1.5.15"_s);
+    CHECK(init->acceptsImages);
+
+    const std::optional<AcpInitialize> noImage = AgyAcp::parseInitialize(AgyAcp::decode(kInitializeReply).result);
+    REQUIRE(noImage);
+    CHECK_FALSE(noImage->acceptsImages);
+
+    const std::optional<AcpSession> session = AgyAcp::parseSession(
+        QJsonDocument::fromJson(
+            R"({"sessionId":"s42","models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini"},)"
+            R"({"modelId":"gemini-3.8-flash-low"},{"name":"missing-id"}],"currentModelId":"gemini-4-neon-high"}})")
+            .object());
+    REQUIRE(session);
+    CHECK(session->sessionId == u"s42"_s);
+    CHECK(session->availableModels == QStringList{u"gemini-4-neon-high"_s, u"gemini-3.8-flash-low"_s});
+}
+
+TEST_CASE("setModelRequest and cancelNotification carry sessionId and the right JSON-RPC shape", "[agy-acp]") {
+    const QByteArray setModelLine = AgyAcp::setModelRequest(3, u"sid-1"_s, u"gemini-3.8-flash-low"_s);
+    REQUIRE(setModelLine.endsWith('\n'));
+    CHECK(setModelLine.count('\n') == 1);
+    const QJsonObject setModel = object(setModelLine);
+    CHECK(setModel.value(u"jsonrpc"_s).toString() == u"2.0"_s);
+    CHECK(setModel.value(u"id"_s).toInt() == 3);
+    CHECK(setModel.value(u"method"_s).toString() == u"session/set_model"_s);
+    CHECK(setModel.value(u"params"_s).toObject().value(u"sessionId"_s).toString() == u"sid-1"_s);
+    CHECK(setModel.value(u"params"_s).toObject().value(u"modelId"_s).toString() == u"gemini-3.8-flash-low"_s);
+
+    const QByteArray cancelLine = AgyAcp::cancelNotification(u"sid-1"_s);
+    REQUIRE(cancelLine.endsWith('\n'));
+    CHECK(cancelLine.count('\n') == 1);
+    const QJsonObject cancel = object(cancelLine);
+    CHECK(cancel.value(u"jsonrpc"_s).toString() == u"2.0"_s);
+    CHECK_FALSE(cancel.contains(u"id"_s));
+    CHECK(cancel.value(u"method"_s).toString() == u"session/cancel"_s);
+    CHECK(cancel.value(u"params"_s).toObject().value(u"sessionId"_s).toString() == u"sid-1"_s);
+}
+
+TEST_CASE("promptRequest sends text and base64 image blocks with their mimeType", "[agy-acp]") {
+    const QByteArray plainLine = AgyAcp::promptRequest(4, u"sid-1"_s, u"Hello\nworld"_s);
+    REQUIRE(plainLine.endsWith('\n'));
+    CHECK(plainLine.count('\n') == 1);
+    const QJsonObject plain = object(plainLine);
+    CHECK(plain.value(u"id"_s).toInt() == 4);
+    CHECK(plain.value(u"method"_s).toString() == u"session/prompt"_s);
+    CHECK(plain.value(u"params"_s).toObject().value(u"sessionId"_s).toString() == u"sid-1"_s);
+    const QJsonArray plainBlocks = plain.value(u"params"_s).toObject().value(u"prompt"_s).toArray();
+    REQUIRE(plainBlocks.size() == 1);
+    CHECK(plainBlocks.at(0).toObject().value(u"type"_s).toString() == u"text"_s);
+    CHECK(plainBlocks.at(0).toObject().value(u"text"_s).toString() == u"Hello\nworld"_s);
+
+    const QByteArray jpgBytes = QByteArrayLiteral("\xff\xd8\xff\xe0" "jpeg-bytes");
+    const QByteArray pngBytes = QByteArrayLiteral("\x89PNG" "png-bytes");
+    const QList<ImageAttachment> images{{jpgBytes, u"image/jpeg"_s}, {pngBytes, u"image/png"_s}};
+    const QJsonObject withImages = object(AgyAcp::promptRequest(5, u"sid-1"_s, u"What is in these?"_s, images));
+    const QJsonArray blocks = withImages.value(u"params"_s).toObject().value(u"prompt"_s).toArray();
+    REQUIRE(blocks.size() == 3);
+    CHECK(blocks.at(0).toObject().value(u"type"_s).toString() == u"text"_s);
+    CHECK(blocks.at(0).toObject().value(u"text"_s).toString() == u"What is in these?"_s);
+    CHECK(blocks.at(1).toObject().value(u"type"_s).toString() == u"image"_s);
+    CHECK(blocks.at(1).toObject().value(u"mimeType"_s).toString() == u"image/jpeg"_s);
+    CHECK(blocks.at(1).toObject().value(u"data"_s).toString() == QString::fromLatin1(jpgBytes.toBase64()));
+    CHECK(blocks.at(2).toObject().value(u"type"_s).toString() == u"image"_s);
+    CHECK(blocks.at(2).toObject().value(u"mimeType"_s).toString() == u"image/png"_s);
+    CHECK(blocks.at(2).toObject().value(u"data"_s).toString() == QString::fromLatin1(pngBytes.toBase64()));
+}
+
+TEST_CASE("permissionReply always chooses the first reject option, or cancelled when there is none", "[agy-acp]") {
+    const QJsonObject withReject = QJsonDocument::fromJson(
+        R"({"sessionId":"s1","toolCall":{"toolCallId":"tc-1","name":"read_file"},)"
+        R"("options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},)"
+        R"({"optionId":"deny","name":"Deny","kind":"reject_once"},)"
+        R"({"optionId":"deny-all","name":"Always deny","kind":"reject_always"}]})")
+        .object();
+    CHECK(AgyAcp::permissionToolName(withReject) == u"read_file"_s);
+    CHECK(AgyAcp::permissionToolCallId(withReject) == u"tc-1"_s);
+
+    const QJsonObject reply = object(AgyAcp::permissionReply(77, withReject));
+    CHECK(reply.value(u"jsonrpc"_s).toString() == u"2.0"_s);
+    CHECK(reply.value(u"id"_s).toInt() == 77);
+    const QJsonObject outcome = reply.value(u"result"_s).toObject().value(u"outcome"_s).toObject();
+    CHECK(outcome.value(u"outcome"_s).toString() == u"selected"_s);
+    CHECK(outcome.value(u"optionId"_s).toString() == u"deny"_s);
+
+    // String id preserved, and no reject option → cancelled.
+    const QJsonObject onlyAllow = QJsonDocument::fromJson(
+        R"({"sessionId":"s1","toolCall":{"title":"Shell"},"options":[{"optionId":"ok","kind":"allow_once"}]})")
+        .object();
+    CHECK(AgyAcp::permissionToolName(onlyAllow) == u"Shell"_s);
+    const QJsonObject cancelled = object(AgyAcp::permissionReply(u"req-2"_s, onlyAllow));
+    CHECK(cancelled.value(u"id"_s).toString() == u"req-2"_s);
+    const QJsonObject cancelOutcome = cancelled.value(u"result"_s).toObject().value(u"outcome"_s).toObject();
+    CHECK(cancelOutcome.value(u"outcome"_s).toString() == u"cancelled"_s);
+    CHECK_FALSE(cancelOutcome.contains(u"optionId"_s));
+
+    // Empty / missing options → cancelled.
+    const QJsonObject emptyOutcome = object(AgyAcp::permissionReply(8, QJsonObject{}))
+                                         .value(u"result"_s).toObject().value(u"outcome"_s).toObject();
+    CHECK(emptyOutcome.value(u"outcome"_s).toString() == u"cancelled"_s);
+}
+
+TEST_CASE("decodeUpdate maps session/update notifications and ignores non-content updates", "[agy-acp]") {
+    const AcpUpdate text = AgyAcp::decodeUpdate(AgyAcp::decode(
+        R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",)"
+        R"("update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ZEBRA 7"}}}})"));
+    CHECK(text.kind == AcpUpdate::Kind::Text);
+    CHECK(text.sessionId == u"s1"_s);
+    CHECK(text.text == u"ZEBRA 7"_s);
+
+    const AcpUpdate thought = AgyAcp::decodeUpdate(AgyAcp::decode(
+        R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",)"
+        R"("update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"internal"}}}})"));
+    CHECK(thought.kind == AcpUpdate::Kind::Thought);
+    CHECK(thought.text.isEmpty());
+
+    const AcpUpdate toolPending = AgyAcp::decodeUpdate(AgyAcp::decode(
+        R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",)"
+        R"("update":{"sessionUpdate":"tool_call","toolCallId":"tc-9","name":"read_file","kind":"read","status":"pending"}}})"));
+    CHECK(toolPending.kind == AcpUpdate::Kind::ToolCall);
+    CHECK(toolPending.toolCallId == u"tc-9"_s);
+    CHECK(toolPending.toolName == u"read_file"_s);
+    CHECK(toolPending.status == u"pending"_s);
+    CHECK_FALSE(toolPending.failed);
+
+    const AcpUpdate toolFailed = AgyAcp::decodeUpdate(AgyAcp::decode(
+        R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",)"
+        R"("update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-9","name":"read_file","status":"failed",)"
+        R"("rawOutput":{"error":"user denied permission"}}}})"));
+    CHECK(toolFailed.kind == AcpUpdate::Kind::ToolCall);
+    CHECK(toolFailed.toolName == u"read_file"_s);
+    CHECK(toolFailed.status == u"failed"_s);
+    CHECK(toolFailed.failed);
+
+    for (const QByteArray &ignored : {
+             QByteArray(R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"usage_update","used":10}}})"),
+             QByteArray(R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"session_info_update"}}})"),
+             QByteArray(R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"available_commands_update"}}})"),
+             QByteArray(R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"image"}}}})"),
+             QByteArray(R"({"jsonrpc":"2.0","method":"other/notification","params":{}})"),
+             QByteArray(R"({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}})"),
+         }) {
+        CHECK(AgyAcp::decodeUpdate(AgyAcp::decode(ignored)).kind == AcpUpdate::Kind::Ignored);
+    }
+
+    CHECK(AgyAcp::stopReason(QJsonObject{{u"stopReason"_s, u"end_turn"_s}}) == u"end_turn"_s);
+    CHECK(AgyAcp::stopReason(QJsonObject{{u"stopReason"_s, u"cancelled"_s}}) == u"cancelled"_s);
+    CHECK(AgyAcp::stopReason(QJsonValue()).isEmpty());
+}

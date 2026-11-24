@@ -131,7 +131,11 @@ TEST_CASE("AppContext tells the model what the app in front means for its tools"
         CHECK_FALSE(sentence.contains(u"type_text"_s));
     }
     context.noteOpened(kBrowser);
+#ifdef Q_OS_WIN
+    CHECK(context.promptSentence({}).contains(u"start "_s));
+#else
     CHECK(context.promptSentence({}).contains(u"xdg-open"_s));
+#endif
     // With the browser tools there, a page opens through them — in the browser they work in, which
     // need not be the one in front.
     const AppContext::Situation browsing{.browserTools = true, .browserTarget = u"the user's own Google Chrome"_s};

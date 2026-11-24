@@ -80,7 +80,8 @@ RootCommandRunner::~RootCommandRunner() {
     cancelAll();
 }
 
-void RootCommandRunner::run(const QString &command, const QString &workingDirectory, int timeoutMs, Done done) {
+void RootCommandRunner::run(const QString &command, const QString &workingDirectory, int timeoutMs, Done done,
+                          LocalCommandRunner::Shell shell) {
 #ifdef Q_OS_WIN
     const QString trimmed = command.trimmed();
     if (trimmed.isEmpty()) {
@@ -100,7 +101,11 @@ void RootCommandRunner::run(const QString &command, const QString &workingDirect
     }
     job->done = std::move(done);
 
-    const QString innerPath = QDir::toNativeSeparators(job->scratch.filePath(u"inner.cmd"_s));
+    const bool usePowerShell = (shell == LocalCommandRunner::Shell::PowerShell)
+                            || (shell == LocalCommandRunner::Shell::Auto
+                                && LocalCommandRunner::isPowerShellCommand(trimmed));
+    const QString innerPath =
+        QDir::toNativeSeparators(job->scratch.filePath(usePowerShell ? u"inner.ps1"_s : u"inner.cmd"_s));
     const QString wrapperPath = QDir::toNativeSeparators(job->scratch.filePath(u"wrapper.cmd"_s));
     const QString outPath = QDir::toNativeSeparators(job->scratch.filePath(u"out.txt"_s));
     const QString codePath = QDir::toNativeSeparators(job->scratch.filePath(u"code.txt"_s));
@@ -111,9 +116,18 @@ void RootCommandRunner::run(const QString &command, const QString &workingDirect
             job->done(Error{ErrorCode::Io, u"Cannot write elevated script: %1"_s.arg(inner.errorString())});
             return;
         }
-        inner.write("@echo off\r\nchcp 65001 >nul 2>&1\r\n");
-        inner.write(trimmed.toUtf8());
-        inner.write("\r\n");
+        if (usePowerShell) {
+            inner.write("\xEF\xBB\xBF");
+            inner.write("try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8 } catch {}\r\n");
+            inner.write("$OutputEncoding = [System.Text.Encoding]::UTF8\r\n");
+            inner.write(trimmed.toUtf8());
+            inner.write("\r\n");
+        } else {
+            inner.write("@echo off\r\nchcp 65001 >nul 2>&1\r\n");
+            inner.write(trimmed.toUtf8());
+            inner.write("\r\n");
+        }
     }
     {
         QFile wrapper(wrapperPath);
@@ -123,10 +137,18 @@ void RootCommandRunner::run(const QString &command, const QString &workingDirect
         }
         wrapper.write("@echo off\r\nchcp 65001 >nul 2>&1\r\n");
         if (!workingDirectory.isEmpty()) {
-            const QString nativeCwd = QDir::toNativeSeparators(workingDirectory);
+            QString nativeCwd = QDir::toNativeSeparators(workingDirectory);
+            nativeCwd.remove(u'"');
             wrapper.write(u"cd /d \"%1\"\r\n"_s.arg(nativeCwd).toUtf8());
         }
-        wrapper.write(u"call \"%1\" > \"%2\" 2>&1\r\n"_s.arg(innerPath, outPath).toUtf8());
+        if (usePowerShell) {
+            const QString psExe = QDir::toNativeSeparators(LocalCommandRunner::powerShellProgram());
+            wrapper.write(u"\"%1\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%2\" > \"%3\" 2>&1\r\n"_s
+                              .arg(psExe, innerPath, outPath)
+                              .toUtf8());
+        } else {
+            wrapper.write(u"call \"%1\" > \"%2\" 2>&1\r\n"_s.arg(innerPath, outPath).toUtf8());
+        }
         wrapper.write(u"echo %ERRORLEVEL% > \"%1\"\r\n"_s.arg(codePath).toUtf8());
     }
 
@@ -240,6 +262,7 @@ void RootCommandRunner::run(const QString &command, const QString &workingDirect
         }, Qt::QueuedConnection);
     });
 #else
+    Q_UNUSED(shell);
     if (!helper_) {
         done(Error{ErrorCode::NotSupported, u"The root helper is not available."_s});
         return;

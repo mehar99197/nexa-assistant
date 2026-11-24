@@ -147,6 +147,23 @@ TEST_CASE("Agent sends tool images back as a user message") {
     CHECK(last.images[0].data == "JPEG");
 }
 
+TEST_CASE("A screenshot reaches a seeing text-tools provider on its default model (agy's take_screenshot)") {
+    Fixture f;
+    f.provider.nativeTools = false;
+    f.provider.images = true;
+    f.provider.script = {{u"<tool_call>{\"name\": \"look\", \"arguments\": {}}</tool_call>"_s, {}, {}},
+                         {u"I see a desktop."_s, {}, {}}};
+    f.agent.run(&f.provider, &f.conversation, QString(), u"gui"_s);
+    REQUIRE(f.waitDone());
+    CHECK(f.toolRuns == QStringList{u"look:ok"_s});
+    REQUIRE(f.provider.requests.size() == 2);
+    const ChatMessage &last = f.provider.requests[1].messages.last();
+    CHECK(last.role == Role::User);
+    CHECK(last.text.contains(u"<tool_result name=\"look\">"_s));
+    REQUIRE(last.images.size() == 1);
+    CHECK(last.images[0].data == "JPEG");
+}
+
 TEST_CASE("Agent keeps a withheld tool from the model and refuses a call to it with the reason") {
     Fixture f;
     f.registry.withhold(u"look"_s, u"the user is not sharing the screen"_s);
@@ -507,13 +524,29 @@ TEST_CASE("A native first choice falling back to a text-only provider never show
 
 TEST_CASE("A picture is kept when some provider of the chain can see it, though the first choice cannot") {
     Fixture f;
-    f.provider.vision = false;      // the first choice (agy) cannot…
+    f.provider.vision = false;      // the first choice (Codex) cannot…
     f.provider.images = true;       // …but the chain can take the picture to one that can
     f.provider.script = {{u"A red square."_s, {}, {}}};
     QStringList notices;
     QObject::connect(&f.agent, &Agent::notice, [&notices](const QString &message) { notices.append(message); });
     f.conversation.addUser(u"what is on this picture?"_s, {ImageAttachment{"PNG", u"image/png"_s}});
     f.agent.run(&f.provider, &f.conversation, u"m"_s, u"gui"_s);
+    REQUIRE(f.waitDone());
+    REQUIRE(f.provider.requests.size() == 1);
+    CHECK(f.provider.requests.first().messages.last().images.size() == 1);
+    CHECK(notices.isEmpty());
+}
+
+TEST_CASE("A picture reaches a seeing provider run on its own default model (an empty model)") {
+    // agy, opencode and Claude Code run on their own default when no model is chosen: "" must not read as
+    // "the model whose image-free retry is on its way".
+    Fixture f;
+    f.provider.images = true;
+    f.provider.script = {{u"A red square."_s, {}, {}}};
+    QStringList notices;
+    QObject::connect(&f.agent, &Agent::notice, [&notices](const QString &message) { notices.append(message); });
+    f.conversation.addUser(u"what is on this picture?"_s, {ImageAttachment{"PNG", u"image/png"_s}});
+    f.agent.run(&f.provider, &f.conversation, QString(), u"gui"_s);
     REQUIRE(f.waitDone());
     REQUIRE(f.provider.requests.size() == 1);
     CHECK(f.provider.requests.first().messages.last().images.size() == 1);
@@ -604,4 +637,52 @@ TEST_CASE("A provider that cannot see is told the screen can still be read as te
         REQUIRE(notices.size() == 1);
         CHECK(notices.first().endsWith(u"The screen can still be read as text with screen_snapshot."_s));
     }
+}
+
+TEST_CASE("Tool result summaries skip leading markdown headers in both error and normal Playwright results") {
+    Fixture f;
+    f.registry.add(FunctionTool::sync(ToolSpec{u"browser_click"_s, u"Click"_s, {}},
+                                      [](const QJsonObject &) -> Result<ToolResult> {
+        return Error{ErrorCode::Unknown,
+                     u"### Error\nTypeError: Cannot read properties of undefined (reading 'url')"_s};
+    }));
+    f.registry.add(FunctionTool::sync(ToolSpec{u"browser_navigate"_s, u"Navigate"_s, {}},
+                                      [](const QJsonObject &) -> Result<ToolResult> {
+        return ToolResult{u"### Ran Playwright code\n```js\nawait page.goto('https://example.com');\n```\n"
+                          "### Page\n- Page URL: https://example.com"_s,
+                          std::nullopt};
+    }));
+
+    QSignalSpy agentTools(&f.agent, &Agent::toolFinished);
+    QSignalSpy execActions(&f.executor, &ToolExecutor::actionFinished);
+    f.provider.script = {
+        {{},
+         {call(u"c1"_s, u"browser_click"_s, u"{}"_s), call(u"c2"_s, u"browser_navigate"_s, u"{}"_s)},
+         {}},
+        {u"Done."_s, {}, {}},
+    };
+    f.agent.run(&f.provider, &f.conversation, u"m"_s, u"gui"_s);
+    REQUIRE(f.waitDone());
+
+    REQUIRE(agentTools.size() == 2);
+    CHECK(agentTools.at(0).at(0).toString() == u"browser_click"_s);
+    CHECK_FALSE(agentTools.at(0).at(1).toBool());
+    CHECK(agentTools.at(0).at(2).toString() == u"Error: TypeError: Cannot read properties of undefined (reading 'url')"_s);
+
+    CHECK(agentTools.at(1).at(0).toString() == u"browser_navigate"_s);
+    CHECK(agentTools.at(1).at(1).toBool());
+    CHECK(agentTools.at(1).at(2).toString() == u"await page.goto('https://example.com');"_s);
+
+    REQUIRE(execActions.size() == 2);
+    CHECK_FALSE(execActions.at(0).at(1).toBool());
+    CHECK(execActions.at(0).at(2).toString() == u"TypeError: Cannot read properties of undefined (reading 'url')"_s);
+    CHECK(execActions.at(1).at(1).toBool());
+    CHECK(execActions.at(1).at(2).toString() == u"await page.goto('https://example.com');"_s);
+
+    // The model still sees the full un-summarized tool result in the conversation.
+    const QList<ChatMessage> &messages = f.conversation.messages();
+    const auto errMsg = std::find_if(messages.cbegin(), messages.cend(),
+                                     [](const ChatMessage &m) { return m.toolCallId == u"c1"_s; });
+    REQUIRE(errMsg != messages.cend());
+    CHECK(errMsg->text.contains(u"### Error\nTypeError:"_s));
 }

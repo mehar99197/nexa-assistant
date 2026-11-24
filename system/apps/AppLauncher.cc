@@ -44,7 +44,7 @@ Result<qint64> startDetached(const QString &program, const QStringList &argument
     process.setStandardInputFile(QProcess::nullDevice());
     process.setStandardOutputFile(QProcess::nullDevice());
     process.setStandardErrorFile(QProcess::nullDevice());
-    process::configureChild(process);
+    process::configureDetached(process);
     qint64 pid = 0;
     if (!process.startDetached(&pid)) {
         return Error{ErrorCode::NotFound, u"Cannot start \"%1\": %2"_s.arg(program, process.errorString())};

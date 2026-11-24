@@ -2,6 +2,8 @@
 // what the controller makes of the tools that run and of the requests it is given. No window, no voice.
 
 #include "app/AppController.h"
+#include "core/account/AccountManager.h"
+#include "core/account/CredentialStore.h"
 #include "core/agent/AppContext.h"
 #include "core/ai/ProviderRegistry.h"
 #include "core/audit/AuditLog.h"
@@ -20,6 +22,7 @@
 #include "ScriptedProvider.h"
 
 #include <QPointer>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -41,7 +44,7 @@ Config withScriptedModel() {
 }
 
 struct ControllerRig {
-    explicit ControllerRig(Config config = withScriptedModel())
+    explicit ControllerRig(Config config = withScriptedModel(), AccountManager *account = nullptr)
         : store(dir.filePath(u"config.json"_s)),
           providers(&http),
           audit(dir.filePath(u"audit.jsonl"_s)),
@@ -73,7 +76,8 @@ struct ControllerRig {
                                                                  .panic = &panic,
                                                                  .policy = &policy,
                                                                  .context = &context,
-                                                                 .inputLock = &lock},
+                                                                 .inputLock = &lock,
+                                                                 .account = account},
                                                      std::move(config), u"a test machine"_s);
         controller->hardcore()->setCountdownMs(20);
     }
@@ -555,4 +559,74 @@ TEST_CASE("The screen-as-text tools are withheld with the screenshot until the s
     for (const QString &name : gated) CHECK(rig.tools.isOffered(name));
     REQUIRE(rig.controller->submit(u"stop sharing my screen"_s) != 0);
     for (const QString &name : gated) CHECK_FALSE(rig.tools.isOffered(name));
+}
+
+TEST_CASE("A request submitted when no model can answer stays in the chat with a visible notice") {
+    SECTION("no AI provider configured") {
+        ControllerRig rig(Config{});
+        rig.controller->start();
+        Feed feed(rig.controller.get());
+        QSignalSpy status(rig.controller.get(), &AppController::statusChanged);
+        QSignalSpy accountRequired(rig.controller.get(), &AppController::accountRequired);
+
+        CHECK(rig.controller->submit(u"hello"_s) == 0);
+        const QString expected = u"No AI provider is configured — open Settings → Providers to add one."_s;
+        CHECK(feed.log == QStringList{u"you: hello"_s, u"note: "_s + expected});
+        REQUIRE(status.size() == 1);
+        CHECK(status.at(0).at(0).toString() == expected);
+        CHECK(status.at(0).at(1).toBool());
+        CHECK(accountRequired.isEmpty());
+        CHECK(rig.controller->mission()->tasks().isEmpty());
+    }
+
+    SECTION("Nexa AI without a Pro or Team plan") {
+        QTemporaryDir accountDir;
+        REQUIRE(accountDir.isValid());
+        const auto cleanup = qScopeGuard([] { credentialstore::clearForTesting(); });
+        AccountManager account(accountDir.filePath(u"account.ini"_s));
+        REQUIRE_FALSE(account.verifiedFeatures().nexaAi);
+
+        Config config;
+        config.providers = {ProviderRegistry::fromPreset(ProviderRegistry::nexaAiPreset())};
+        config.activeProvider = u"nexa-ai"_s;
+        ControllerRig rig(config, &account);
+        rig.controller->start();
+        Feed feed(rig.controller.get());
+        QSignalSpy status(rig.controller.get(), &AppController::statusChanged);
+        QSignalSpy accountRequired(rig.controller.get(), &AppController::accountRequired);
+
+        CHECK(rig.controller->submit(u"explain quicksort"_s) == 0);
+        const QString expected = u"Nexa AI requires a Pro or Team plan (Settings → Account)."_s;
+        CHECK(feed.log == QStringList{u"you: explain quicksort"_s, u"note: "_s + expected});
+        REQUIRE(status.size() == 1);
+        CHECK(status.at(0).at(0).toString() == expected);
+        CHECK(status.at(0).at(1).toBool());
+        REQUIRE(accountRequired.size() == 1);
+        CHECK(accountRequired.at(0).at(0).toString() == expected);
+        CHECK(rig.controller->mission()->tasks().isEmpty());
+    }
+
+    SECTION("no model chosen for an HTTP provider") {
+        Config config;
+        config.providers = {ProviderConfig{.id = u"groq"_s,
+                                           .kind = QString(kKindOpenAiCompatible),
+                                           .name = u"Groq"_s,
+                                           .baseUrl = u"http://127.0.0.1:1/v1"_s,
+                                           .requiresKey = true}};
+        config.activeProvider = u"groq"_s;
+        ControllerRig rig(config);
+        rig.controller->start();
+        Feed feed(rig.controller.get());
+        QSignalSpy status(rig.controller.get(), &AppController::statusChanged);
+        QSignalSpy accountRequired(rig.controller.get(), &AppController::accountRequired);
+
+        CHECK(rig.controller->submit(u"hello"_s) == 0);
+        const QString expected = u"Choose a model first (model list in the toolbar)."_s;
+        CHECK(feed.log == QStringList{u"you: hello"_s, u"note: "_s + expected});
+        REQUIRE(status.size() == 1);
+        CHECK(status.at(0).at(0).toString() == expected);
+        CHECK(status.at(0).at(1).toBool());
+        CHECK(accountRequired.isEmpty());
+        CHECK(rig.controller->mission()->tasks().isEmpty());
+    }
 }

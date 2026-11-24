@@ -14,6 +14,12 @@
 # no file outside these five paths is touched.
 set -euo pipefail
 
+if command -v dpkg-query >/dev/null 2>&1 \
+    && [[ "$(dpkg-query -W -f='${Status}' nexa-assistant 2>/dev/null || true)" == "install ok installed" ]]; then
+    echo "The nexa-assistant package already includes the root helper; nothing to install."
+    exit 0
+fi
+
 if [[ "${EUID}" -ne 0 ]]; then
     echo "This script installs system files, so it needs root:" >&2
     echo "    sudo $0 $*" >&2

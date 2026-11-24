@@ -489,7 +489,7 @@ Result<ComPtr<IUIAutomation>> createAutomation() {
                                           reinterpret_cast<void **>(automation.put()));
     if (FAILED(hr) || !automation) {
         return Error{ErrorCode::NotSupported,
-                     u"Windows UI Automation could not be started (0x%1)."_s.arg(static_cast<quint32>(hr), 8, 16, u'0')};
+                     u"Windows UI Automation could not be started (0x%1)."_s.arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0'))};
     }
     return automation;
 }
@@ -536,7 +536,9 @@ Result<ComPtr<IUIAutomationElement>> resolveElement(IUIAutomation *automation, c
         return Error{ErrorCode::NotFound, u"That element is gone: take screen_snapshot again."_s};
     }
     ComPtr<IUIAutomationElement> found;
-    if (FAILED(root->FindFirst(TreeScope_Subtree, cond.ptr, found.put())) || !found) {
+    if (FAILED(root->FindFirst(static_cast<TreeScope>(TreeScope_Element | TreeScope_Children | TreeScope_Descendants),
+                               cond.ptr, found.put()))
+        || !found) {
         return Error{ErrorCode::NotFound, u"That element is gone: take screen_snapshot again."_s};
     }
     return found;

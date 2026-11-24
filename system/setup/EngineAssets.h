@@ -4,6 +4,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <optional>
+
 namespace nexa::engineassets {
 
 // One download the voice needs (pure data): a model file, or an archive whose listed members are installed. The
@@ -24,6 +26,8 @@ struct Asset {
 
 // The models, in the order they are fetched (small first, the biggest last).
 QList<Asset> all();
+// A pinned whisper.cpp model asset by name ("tiny.en", "base.en", "small.en"), or nullopt if unpinned.
+std::optional<Asset> whisperModel(const QString &name);
 // The engines a packaged build ships and a source install downloads (not models; scripts/build-deb.sh's pins).
 QList<Asset> engines();
 // Of `all()`, those with any installed file missing under `dataDir`.

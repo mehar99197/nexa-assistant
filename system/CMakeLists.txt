@@ -71,3 +71,13 @@ endif()
 if(WIN32)
     target_link_libraries(nexa_system PRIVATE user32 psapi shell32 ole32 oleaut32 uuid)
 endif()
+
+if(NEXA_PACKAGED)
+    target_compile_definitions(nexa_system PRIVATE NEXA_PACKAGED=1)
+endif()
+
+find_package(BZip2 QUIET)
+if(BZip2_FOUND)
+    target_link_libraries(nexa_system PUBLIC BZip2::BZip2)
+    target_compile_definitions(nexa_system PUBLIC NEXA_HAVE_BZIP2=1)
+endif()

@@ -25,7 +25,8 @@ public:
     ~RootCommandRunner() override;
 
     // `done` runs exactly once. The first call of a session waits for polkit / UAC approval.
-    void run(const QString &command, const QString &workingDirectory, int timeoutMs, Done done);
+    void run(const QString &command, const QString &workingDirectory, int timeoutMs, Done done,
+             LocalCommandRunner::Shell shell = LocalCommandRunner::Shell::Auto);
     void cancelAll();
 
 private:

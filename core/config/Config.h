@@ -69,6 +69,7 @@ struct VoiceConfig {
     QString ownerStrictness{QStringLiteral("normal")};  // low | normal | high: how sure "it is the owner" must be
     bool conversation{false};                           // keep listening to the owner after each reply, no name needed
     QString announceTasks{QStringLiteral("voice")};     // off | voice (tasks asked by voice) | all: said aloud when they end
+    bool autoDownloadModels{true};                      // download missing offline speech models in the background on start
 
     QJsonObject toJson() const;
     static VoiceConfig fromJson(const QJsonObject &json);
@@ -236,6 +237,16 @@ struct LocalApiConfig {
     bool operator==(const LocalApiConfig &) const = default;
 };
 
+// Settings → Helper (Linux): one-click administrator access prompt when Nexa starts.
+struct HelperConfig {
+    bool offerAccessAtStart{true};
+
+    QJsonObject toJson() const;
+    static HelperConfig fromJson(const QJsonObject &json);
+
+    bool operator==(const HelperConfig &) const = default;
+};
+
 // Typed view of ~/.config/nexa/config.json. Sections this build does not know stay in `extra` and
 // are written back unchanged, so no build drops settings it does not understand.
 struct Config {
@@ -261,6 +272,7 @@ struct Config {
     SkillsConfig skills;
     MissionConfig mission;
     LocalApiConfig localApi;
+    HelperConfig helper;
     QJsonObject extra;
 
     QJsonObject toJson() const;

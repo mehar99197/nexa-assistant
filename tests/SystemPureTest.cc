@@ -4,6 +4,7 @@
 #include "core/ai/OpenAiProvider.h"
 #include "core/tools/ToolSpec.h"
 #include "system/audio/WpctlAudioController.h"
+#include "system/helper/HelperClient.h"
 #include "system/media/MprisController.h"
 #include "system/screen/ScreenCapture.h"
 
@@ -90,4 +91,46 @@ TEST_CASE("Conversation sends only the newest images") {
     REQUIRE(messages[2].images.size() == 1);
     CHECK(messages[2].images[0].data == "B");
     CHECK(conversation.messages()[0].images.size() == 1);  // the history itself keeps them
+}
+
+TEST_CASE("HelperClient packaged restore hints use the downloaded .deb and current version") {
+    const QString cmd = HelperClient::packageInstallCommand(u"1.2.3"_s);
+    CHECK(cmd.contains(u"sudo apt install ./nexa-assistant_1.2.3_amd64.deb"_s));
+    CHECK(cmd.contains(u"https://assistant.nexadownloadmanager.com/download"_s));
+    CHECK_FALSE(cmd.contains(u"--reinstall"_s));
+
+    const QString hint = HelperClient::packageRestoreHint(u"1.2.3"_s);
+    CHECK(hint.contains(u"sudo apt install ./nexa-assistant_1.2.3_amd64.deb"_s));
+    CHECK(hint.contains(u"https://assistant.nexadownloadmanager.com/download"_s));
+    CHECK_FALSE(hint.contains(u"--reinstall"_s));
+
+    const QString fallback = HelperClient::packageInstallCommand();
+    CHECK(fallback.contains(u"nexa-assistant_"_s + QString::fromLatin1(NEXA_VERSION) + u"_amd64.deb"_s));
+}
+
+TEST_CASE("HelperClient interprets the id -u root check and recognises polkit refusals") {
+    const Result<QString> ok = HelperClient::interpretRootCheck(u"0.9.0"_s, 0, u"exited"_s, "0\n");
+    REQUIRE(ok.isOk());
+    CHECK(ok.value() == u"0.9.0"_s);
+
+    const Result<QString> timedOut = HelperClient::interpretRootCheck(u"0.9.0"_s, -1, u"timeout"_s, {});
+    REQUIRE_FALSE(timedOut.isOk());
+    CHECK(timedOut.error().code == ErrorCode::Timeout);
+    CHECK(timedOut.error().message.contains(u"timed out"_s));
+
+    const Result<QString> crashed = HelperClient::interpretRootCheck(u"0.9.0"_s, -1, u"crashed"_s, {});
+    REQUIRE_FALSE(crashed.isOk());
+    CHECK(crashed.error().message.contains(u"crashed"_s));
+
+    const Result<QString> nonZero = HelperClient::interpretRootCheck(u"0.9.0"_s, 1, u"exited"_s, {});
+    REQUIRE_FALSE(nonZero.isOk());
+    CHECK(nonZero.error().message.contains(u"code 1"_s));
+
+    const Result<QString> nonRoot = HelperClient::interpretRootCheck(u"0.9.0"_s, 0, u"exited"_s, "1000\n");
+    REQUIRE_FALSE(nonRoot.isOk());
+    CHECK(nonRoot.error().message.contains(u"uid 1000"_s));
+
+    CHECK(HelperClient::isRefusalError(Error{ErrorCode::PermissionDenied, u"polkit refused this action."_s}));
+    CHECK(HelperClient::isRefusalError(Error{ErrorCode::PermissionDenied, u"Permission was refused."_s}));
+    CHECK_FALSE(HelperClient::isRefusalError(Error{ErrorCode::Timeout, u"The root helper did not answer in time."_s}));
 }

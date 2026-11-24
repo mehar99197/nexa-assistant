@@ -117,7 +117,7 @@ void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text,
             return;
         }
 
-        const QString summary = result ? summarize(result.value().text) : result.error().message;
+        const QString summary = result ? summarize(result.value().text) : summarize(result.error().message);
         runner->hasContent_ = true;
         emit runner->toolFinished(toolName, result.isOk(), summary, elapsed);
         if (!result) {

@@ -2,6 +2,7 @@
 
 #include "core/Logging.h"
 
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -59,7 +60,18 @@ public:
         timer.start();
         whisper_context_params params = whisper_context_default_params();
         params.use_gpu = false;
-        context_ = whisper_init_from_file_with_params(QFile::encodeName(modelPath_).constData(), params);
+        context_ = whisper_init_from_file_with_params(QFile::encodeName(QDir::toNativeSeparators(modelPath_)).constData(), params);
+#ifdef Q_OS_WIN
+        if (!context_) {
+            QFile modelFile(modelPath_);
+            if (modelFile.open(QIODevice::ReadOnly)) {
+                QByteArray modelData = modelFile.readAll();
+                if (!modelData.isEmpty()) {
+                    context_ = whisper_init_from_buffer_with_params(modelData.data(), size_t(modelData.size()), params);
+                }
+            }
+        }
+#endif
         if (!context_) return Error{ErrorCode::Io, u"Cannot load the whisper model %1."_s.arg(modelPath_)};
         qCDebug(lcVoice) << "loaded" << QFileInfo(modelPath_).fileName() << "in" << timer.elapsed() << "ms";
         return {};

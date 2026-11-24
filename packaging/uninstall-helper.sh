@@ -22,11 +22,20 @@ FILES=(
 # Stop it first, or a running daemon keeps the name until it idles out.
 systemctl stop nexa-helper.service 2>/dev/null || true
 
+kept_any=0
 for file in "${FILES[@]}"; do
-    if [[ -e "$file" ]]; then
-        rm -f "$file"
-        echo "Removed $file"
+    if [[ ! -e "$file" && ! -L "$file" ]]; then
+        continue
     fi
+    if command -v dpkg >/dev/null 2>&1 && owner="$(dpkg -S "$file" 2>/dev/null)"; then
+        owner="${owner%%$'\n'*}"
+        pkg="${owner%%: *}"
+        echo "kept $file (belongs to $pkg)"
+        kept_any=1
+        continue
+    fi
+    rm -f "$file"
+    echo "Removed $file"
 done
 
 # Where the helper kept the fact that a login had given it a password.
@@ -44,5 +53,10 @@ if pgrep -x nexa-helper >/dev/null; then
 fi
 
 echo
-echo "The root helper is gone. Nexa keeps working, but can no longer run commands as root,"
-echo "and on Wayland it can no longer type or click."
+if [[ "$kept_any" -ne 0 ]]; then
+    echo "Removed the source-built helper files and kept the package-owned files above."
+    echo "To remove the packaged helper too, remove the nexa-assistant package."
+else
+    echo "The root helper is gone. Nexa keeps working, but can no longer run commands as root,"
+    echo "and on Wayland it can no longer type or click."
+fi

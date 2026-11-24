@@ -46,6 +46,7 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QUrl>
 #include <QGroupBox>
@@ -123,7 +124,11 @@ SettingsDialog::SettingsDialog(Config config, ProviderRegistry *registry, HttpCl
     addPage(missionPage_, tr("Mission"));
     voicePage_ = buildVoiceTab();
     addPage(voicePage_, tr("Voice"));
+#ifdef Q_OS_WIN
+    addPage(buildHelperTab(), tr("Permissions"));
+#else
     addPage(buildHelperTab(), tr("Helper"));
+#endif
     addPage(buildAndroidTab(), tr("Android"));
     addPage(buildRemoteTab(), tr("Remote"));
     addPage(buildConnectorsTab(), tr("Connectors"));
@@ -311,6 +316,9 @@ void SettingsDialog::accept() {
         }
     }
     storeVoice();
+#ifndef Q_OS_WIN
+    if (offerHelperAccessCheck_) config_.helper.offerAccessAtStart = offerHelperAccessCheck_->isChecked();
+#endif
     config_.android.autoReconnect = phoneReconnect_->isChecked();
     // GNOME's switch, not Nexa's config: changed only here, only when the box was moved.
     if (status_.a11y && exposeContentsCheck_->isEnabled() && exposeContentsCheck_->isChecked() != exposeContentsWas_) {
@@ -496,6 +504,20 @@ QWidget *SettingsDialog::buildVoiceTab() {
     whisperCombo_->addItems(models);
     whisperCombo_->setCurrentText(voice.whisperModel);
     connect(whisperCombo_, &QComboBox::currentTextChanged, this, &SettingsDialog::updateVoiceStatus);
+    whisperDownloadButton_ = new QPushButton(tr("Download"), page);
+    whisperDownloadButton_->setObjectName(u"whisperDownload"_s);
+    whisperDownloadButton_->setAutoDefault(false);
+    whisperDownloadButton_->hide();
+    connect(whisperDownloadButton_, &QPushButton::clicked, this, [this] {
+        if (!status_.assets || status_.assets->isRunning()) return;
+        const QString model = whisperCombo_->currentText().trimmed();
+        if (const std::optional<engineassets::Asset> asset = engineassets::whisperModel(model)) {
+            whisperStatus_->setText(tr("Starting download…"));
+            status_.assets->start({*asset});
+            refreshModels();
+            updateVoiceStatus();
+        }
+    });
     whisperStatus_ = new QLabel(page);
     whisperStatus_->setWordWrap(true);
     whisperStatus_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -507,7 +529,11 @@ QWidget *SettingsDialog::buildVoiceTab() {
     ttsCombo_->addItem(tr("Automatic — the cloud voice below, Piper if it fails"), u"auto"_s);
     ttsCombo_->addItem(tr("Cloud only — the cloud voice below"), u"cloud"_s);
     ttsCombo_->addItem(tr("Piper — local neural voice"), u"piper"_s);
+#ifdef Q_OS_WIN
+    ttsCombo_->addItem(tr("Windows Speech (SAPI) — built-in"), u"speechd"_s);
+#else
     ttsCombo_->addItem(tr("Speech Dispatcher — local, robotic"), u"speechd"_s);
+#endif
     ttsCombo_->addItem(tr("Off — never speak"), u"off"_s);
     selectData(ttsCombo_, voice.ttsBackend);
     ttsProviderCombo_ = new QComboBox(page);
@@ -658,12 +684,15 @@ QWidget *SettingsDialog::buildVoiceTab() {
         refreshMyVoice();
     });
 
+    auto *whisperRow = new QHBoxLayout;
+    whisperRow->addWidget(whisperCombo_, 1);
+    whisperRow->addWidget(whisperDownloadButton_);
     auto *listening = new QFormLayout;
     listening->addRow(tr("Speech recognition:"), sttCombo_);
     listening->addRow(tr("Cloud provider:"), sttProviderCombo_);
     listening->addRow(tr("Model:"), sttModelCombo_);
     listening->addRow(QString(), sttUsing_);
-    listening->addRow(tr("Local model:"), whisperCombo_);
+    listening->addRow(tr("Local model:"), whisperRow);
     listening->addRow(QString(), whisperStatus_);
     listening->addRow(tr("Language:"), languageEdit_);
     auto *speaking = new QFormLayout;
@@ -673,7 +702,11 @@ QWidget *SettingsDialog::buildVoiceTab() {
     speaking->addRow(tr("Voice:"), ttsVoiceCombo_);
     speaking->addRow(QString(), ttsUsing_);
     speaking->addRow(tr("Piper voice:"), piperCombo_);
+#ifdef Q_OS_WIN
+    speaking->addRow(tr("Windows voice:"), speechdCombo_);
+#else
     speaking->addRow(tr("Speech Dispatcher voice:"), speechdCombo_);
+#endif
     speaking->addRow(tr("Rate:"), rateSlider_);
     speaking->addRow(tr("Speak:"), speakCombo_);
     speaking->addRow(testVoiceButton, voiceTestResult_);
@@ -784,26 +817,44 @@ QWidget *SettingsDialog::buildVoiceTab() {
             status_.assets->start(engineassets::missing(status_.assets->dataDir()));
         }
         refreshModels();
+        updateVoiceStatus();
     });
     if (status_.assets) {
+        const auto syncModels = [this] {
+            refreshModels();
+            updateVoiceStatus();
+        };
+        connect(status_.assets, &AssetDownloader::started, this, syncModels);
+        connect(status_.assets, &AssetDownloader::cancelled, this, syncModels);
         connect(status_.assets, &AssetDownloader::progress, this, [this](const QString &id, qint64 received, qint64 total) {
             modelsProgress_->show();
             modelsProgress_->setRange(0, int(std::max<qint64>(1, total / 1024)));
             modelsProgress_->setValue(int(received / 1024));
             modelsProgress_->setFormat(tr("%1 — %p%").arg(id));
+            if (id.startsWith(u"whisper-"_s)) {
+                const int pct = total > 0 ? int(std::clamp<qint64>((received * 100) / total, 0, 100)) : 0;
+                whisperStatus_->setText(tr("Downloading %1 — %2%…").arg(id).arg(pct));
+            }
         });
-        connect(status_.assets, &AssetDownloader::assetInstalled, this, &SettingsDialog::refreshModels);
-        connect(status_.assets, &AssetDownloader::finished, this, &SettingsDialog::refreshModels);
+        connect(status_.assets, &AssetDownloader::assetInstalled, this, &SettingsDialog::refreshVoiceAfterDownload);
+        connect(status_.assets, &AssetDownloader::finished, this, &SettingsDialog::refreshVoiceAfterDownload);
         connect(status_.assets, &AssetDownloader::failed, this, [this](const QString &id, const Error &error) {
             refreshModels();
-            modelsStatus_->setText(modelsStatus_->text() + u"\n"_s + tr("%1: %2").arg(id, error.message));
+            updateVoiceStatus();
+            if (id.startsWith(u"whisper-"_s)) {
+                whisperStatus_->setText(tr("%1 failed: %2").arg(id, error.message));
+            }
         });
     }
+    autoDownloadModelsCheck_ = new QCheckBox(tr("Download missing speech models automatically"), modelsGroup);
+    autoDownloadModelsCheck_->setObjectName(u"autoDownloadModels"_s);
+    autoDownloadModelsCheck_->setChecked(voice.autoDownloadModels);
     auto *modelsRow = new QHBoxLayout;
     modelsRow->addWidget(modelsButton_);
     modelsRow->addWidget(modelsProgress_, 1);
     modelsLayout->addWidget(modelsStatus_);
     modelsLayout->addLayout(modelsRow);
+    modelsLayout->addWidget(autoDownloadModelsCheck_);
     refreshModels();
 
     auto *layout = new QVBoxLayout(page);
@@ -935,17 +986,73 @@ void SettingsDialog::updateUsingLines() {
 void SettingsDialog::updateVoiceStatus() {
     if (!VoiceBackends::whisperBuilt()) {
         whisperStatus_->setText(tr("This build has no local recognition (configure with -DNEXA_BUILD_WHISPER=ON)."));
+        whisperDownloadButton_->hide();
         wakeCheck_->setEnabled(false);
         return;
     }
     const QString model = whisperCombo_->currentText().trimmed();
     if (QFileInfo::exists(VoiceBackends::whisperModelPath(model))) {
         whisperStatus_->setText(tr("Installed."));
-    } else {
-        whisperStatus_->setText(model == u"base.en"_s
-                                    ? tr("Not installed — download the speech models above.")
-                                    : tr("Not installed — run: scripts/download-whisper-model.sh %1").arg(model));
+        whisperDownloadButton_->hide();
+        return;
     }
+    const std::optional<engineassets::Asset> downloadable = engineassets::whisperModel(model);
+    const bool running = status_.assets && status_.assets->isRunning();
+    whisperDownloadButton_->setVisible(downloadable.has_value() && status_.assets != nullptr);
+    whisperDownloadButton_->setEnabled(downloadable.has_value() && status_.assets != nullptr && !running);
+    if (downloadable) {
+        whisperDownloadButton_->setText(tr("Download (%1)").arg(engineassets::sizeText(downloadable->bytes)));
+        whisperStatus_->setText(status_.assets
+                                    ? tr("Not installed — click Download (%1) or download all speech models above.")
+                                          .arg(engineassets::sizeText(downloadable->bytes))
+                                    : tr("Not installed — download the speech models above."));
+    } else {
+#ifdef Q_OS_WIN
+        whisperStatus_->setText(tr("Not installed — place ggml-%1.bin in %2.")
+                                    .arg(model, QDir::toNativeSeparators(EngineLocator().modelsDir())));
+#else
+        whisperStatus_->setText(tr("Not installed — run: scripts/download-whisper-model.sh %1").arg(model));
+#endif
+    }
+}
+
+void SettingsDialog::refreshVoiceAfterDownload() {
+    refreshModels();
+    {
+        const QString current = whisperCombo_->currentText();
+        const QSignalBlocker blocker(whisperCombo_);
+        whisperCombo_->clear();
+        QStringList models = installedWhisperModels();
+        for (const QString &known : {u"tiny.en"_s, u"base.en"_s, u"small.en"_s}) {
+            if (!models.contains(known)) models.append(known);
+        }
+        whisperCombo_->addItems(models);
+        whisperCombo_->setCurrentText(current);
+    }
+    updateVoiceStatus();
+    {
+        const QString currentVoice = piperCombo_->currentText();
+        const QSignalBlocker blocker(piperCombo_);
+        piperCombo_->clear();
+        const QStringList voices = VoiceBackends::piperVoices();
+        piperCombo_->addItems(voices);
+        if (!currentVoice.isEmpty() && voices.contains(currentVoice)) {
+            piperCombo_->setCurrentText(currentVoice);
+        } else if (!voices.isEmpty()) {
+            piperCombo_->setCurrentIndex(0);
+        }
+    }
+    if (status_.sherpa && status_.sherpa->load()) {
+        spotterStatus_->setText(status_.sherpa->libraryDir() == SherpaRuntime::defaultDir()
+                                    ? tr("Instant spotting: installed (your copy)")
+                                    : tr("Instant spotting: installed (from the package)"));
+        spotterStatus_->setToolTip({});
+    } else {
+        spotterStatus_->setText(tr("Instant spotting: not installed — download the speech models above"));
+        if (status_.sherpa) spotterStatus_->setToolTip(status_.sherpa->problem());
+    }
+    refreshMyVoice();
+    refreshOwnVoice();
 }
 
 void SettingsDialog::refreshModels() {
@@ -969,6 +1076,10 @@ void SettingsDialog::refreshModels() {
     } else {
         lines.append(tr("They download into %1; a download that stops picks up where it was.").arg(dataDir));
         modelsProgress_->hide();
+    }
+    if (!running && status_.assets && status_.assets->lastError()) {
+        lines.append(tr("Last error (%1): %2")
+                         .arg(status_.assets->lastErrorAssetId(), status_.assets->lastError()->message));
     }
     modelsStatus_->setText(lines.join(u'\n'));
     modelsButton_->setEnabled(status_.assets && (running || !missing.isEmpty()));
@@ -1020,7 +1131,11 @@ void SettingsDialog::refreshOwnVoice() {
     } else if (entitled) {
         notes.append(tr("No sample yet: record the passage once, and Nexa can speak in your voice."));
     }
+#ifdef Q_OS_WIN
+    if (!engine) notes.append(tr("ZipVoice is not installed — download the speech models above."));
+#else
     if (!engine) notes.append(tr("ZipVoice is not installed — run scripts/download-sherpa.sh, then reopen Settings."));
+#endif
     if (!phonemizer.available()) notes.append(phonemizer.problem());
     ownVoiceStatus_->setText(notes.join(u' '));
 }
@@ -1073,6 +1188,7 @@ void SettingsDialog::storeVoice() {
     voice.endPause = endPauseCombo_->currentData().toString();
     voice.followUps = followUpsCheck_->isChecked();
     voice.noiseReduction = noiseCheck_->isChecked();
+    voice.autoDownloadModels = autoDownloadModelsCheck_->isChecked();
 }
 
 void SettingsDialog::testVoice() {
@@ -1113,7 +1229,9 @@ QWidget *SettingsDialog::buildHelperTab() {
     authState_->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
     helperTestButton_ = new QPushButton(tr("&Test the helper"), page);
-    helperTestButton_->setToolTip(tr("Starts the helper and asks for its version. This needs no password."));
+    helperTestButton_->setObjectName(u"helperTest"_s);
+    helperTestButton_->setToolTip(
+        tr("Starts the helper and runs a harmless root check — asks for your password the first time in a login."));
     connect(helperTestButton_, &QPushButton::clicked, this, &SettingsDialog::testHelper);
 
     helperForgetButton_ = new QPushButton(tr("&Forget my password"), page);
@@ -1121,6 +1239,27 @@ QWidget *SettingsDialog::buildHelperTab() {
     connect(helperForgetButton_, &QPushButton::clicked, this, &SettingsDialog::forgetAuthorization);
 
     auto *explanation = new QLabel(
+#ifdef Q_OS_WIN
+        tr("Nexa runs administrator commands through Windows User Account Control (UAC), so Windows itself asks "
+           "your permission when an elevated command is run.\n\n"
+           "Typing and clicking use Windows SendInput directly, without any extra helper service. Every action is "
+           "recorded in the Actions panel and written to Nexa's local audit log."),
+#elif defined(NEXA_PACKAGED)
+        tr("The helper is a small program that runs as root, started only when it is needed and stopping again "
+           "after ten idle minutes. Nexa uses it for two things: running commands as an administrator, and "
+           "typing and clicking for you (on Wayland nothing else can reach other windows).\n\n"
+           "The first of those actions in a login asks polkit, so you type your own password once — into the "
+           "desktop's own prompt, never into Nexa. All that is then remembered, until you log out or press "
+           "Forget, is that you said yes. Every action is written to the Actions panel, to "
+           "~/.local/share/nexa/audit.jsonl and to the system journal. The helper cannot read your keyboard or "
+           "your screen: it only sends events.\n\n"
+           "The helper comes with the package. To restore it, download the installer from "
+           "https://assistant.nexadownloadmanager.com/download and install it with:\n"
+           "  sudo apt install ./nexa-assistant_%1_amd64.deb\n"
+           "See what it did:  journalctl -u nexa-helper")
+            .arg(QCoreApplication::applicationVersion().isEmpty() ? QString::fromLatin1(NEXA_VERSION)
+                                                                 : QCoreApplication::applicationVersion()),
+#else
         tr("The helper is a small program that runs as root, started only when it is needed and stopping again "
            "after ten idle minutes. Nexa uses it for two things: running commands as an administrator, and "
            "typing and clicking for you (on Wayland nothing else can reach other windows).\n\n"
@@ -1132,23 +1271,42 @@ QWidget *SettingsDialog::buildHelperTab() {
            "Install it with:  sudo ./packaging/install-helper.sh\n"
            "Remove it with:   sudo ./packaging/uninstall-helper.sh\n"
            "See what it did:  journalctl -u nexa-helper"),
+#endif
         page);
     explanation->setWordWrap(true);
     explanation->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
     auto *form = new QFormLayout;
+#ifdef Q_OS_WIN
+    form->addRow(tr("Administrator commands:"), helperState_);
+    form->addRow(tr("Typing and clicking:"), inputState_);
+    form->addRow(tr("Permission:"), authState_);
+    helperTestButton_->hide();
+    helperForgetButton_->hide();
+    form->setRowVisible(authState_, false);
+#else
     form->addRow(tr("Root helper:"), helperState_);
     form->addRow(tr("Typing and clicking:"), inputState_);
     form->addRow(tr("Password:"), authState_);
+#endif
 
     auto *buttons = new QHBoxLayout;
     buttons->addWidget(helperTestButton_);
     buttons->addWidget(helperForgetButton_);
     buttons->addStretch();
 
+#ifndef Q_OS_WIN
+    offerHelperAccessCheck_ = new QCheckBox(tr("Offer administrator access when Nexa starts"), page);
+    offerHelperAccessCheck_->setObjectName(u"offerHelperAccess"_s);
+    offerHelperAccessCheck_->setChecked(config_.helper.offerAccessAtStart);
+#endif
+
     auto *layout = new QVBoxLayout(page);
     layout->addLayout(form);
     layout->addLayout(buttons);
+#ifndef Q_OS_WIN
+    layout->addWidget(offerHelperAccessCheck_);
+#endif
     layout->addSpacing(8);
     layout->addWidget(explanation);
     layout->addStretch();
@@ -1157,6 +1315,10 @@ QWidget *SettingsDialog::buildHelperTab() {
 }
 
 void SettingsDialog::showHelperStatus() {
+#ifdef Q_OS_WIN
+    helperState_->setText(tr("Ready — Windows UAC asks for permission when an administrator command runs."));
+    helperState_->setStyleSheet(u"color: #2bb3a0;"_s);
+#else
     if (HelperClient::isInstalled()) {
         helperState_->setText(tr("Installed."));
         helperState_->setStyleSheet(u"color: #2bb3a0;"_s);
@@ -1165,16 +1327,26 @@ void SettingsDialog::showHelperStatus() {
                                  "type or click."));
         helperState_->setStyleSheet(u"color: #e09b2d;"_s);
     }
+#endif
+    showInputStatus();
+    showAuthorizationState();
+}
+
+void SettingsDialog::showInputStatus() {
     QStringList lines;
     if (status_.inputSummary) lines.append(status_.inputSummary());
     if (status_.inputNotes) lines += status_.inputNotes();
     inputState_->setText(lines.isEmpty() ? tr("unknown") : lines.join(u'\n'));
-    showAuthorizationState();
 }
 
 // Whether the password has already been given for this login. Only asked of a helper that is
 // already running: opening this tab is no reason to start root-privileged code.
 void SettingsDialog::showAuthorizationState() {
+#ifdef Q_OS_WIN
+    helperForgetButton_->setEnabled(false);
+    authState_->setText(tr("Windows UAC."));
+    return;
+#else
     const bool installed = HelperClient::isInstalled();
     helperForgetButton_->setEnabled(installed && status_.helper != nullptr);
     if (!installed) {
@@ -1197,6 +1369,7 @@ void SettingsDialog::showAuthorizationState() {
                                       ? tr("Given for this login — nothing will ask again until you log out.")
                                       : tr("Asked for once, the next time Nexa needs the helper."));
     });
+#endif
 }
 
 void SettingsDialog::testHelper() {
@@ -1205,18 +1378,24 @@ void SettingsDialog::testHelper() {
     helperState_->setStyleSheet({});
     helperState_->setText(tr("Starting the helper…"));
     const QPointer<SettingsDialog> self(this);
-    status_.helper->probe([self](Result<QString> version) {
-        if (!self) return;
-        self->helperTestButton_->setEnabled(true);
-        if (version) {
-            self->helperState_->setText(tr("Working — helper version %1.").arg(version.value()));
-            self->helperState_->setStyleSheet(u"color: #2bb3a0;"_s);
-        } else {
-            self->helperState_->setText(version.error().message);
-            self->helperState_->setStyleSheet(u"color: #e5534b;"_s);
-        }
-        if (self->status_.inputSummary) self->showHelperStatus();
-    });
+    status_.helper->authorize(
+        [self](Result<QString> version) {
+            if (!self) return;
+            self->helperTestButton_->setEnabled(true);
+            if (version) {
+                self->helperState_->setText(tr("Working: helper %1, authenticated as root.").arg(version.value()));
+                self->helperState_->setStyleSheet(u"color: #2bb3a0;"_s);
+            } else {
+                self->helperState_->setText(version.error().message);
+                self->helperState_->setStyleSheet(u"color: #e5534b;"_s);
+            }
+            self->showInputStatus();
+            self->showAuthorizationState();
+        },
+        [self](const QString &version) {
+            if (!self) return;
+            self->helperState_->setText(tr("Helper %1 found — waiting for root authentication…").arg(version));
+        });
 }
 
 void SettingsDialog::forgetAuthorization() {
@@ -1383,7 +1562,11 @@ void SettingsDialog::showPhone() {
         return;
     }
     if (!AdbClient::isInstalled()) {
+#ifdef Q_OS_WIN
+        phoneState_->setText(tr("adb is not installed. Install Android Platform Tools and add adb to PATH."));
+#else
         phoneState_->setText(tr("adb is not installed. Install it with: sudo apt install adb"));
+#endif
         phoneState_->setStyleSheet(u"color: #e09b2d;"_s);
         return;
     }
@@ -2043,11 +2226,19 @@ void SettingsDialog::showRowsFor(const QString &kind, bool nexaManaged) {
     if (auto *label = qobject_cast<QLabel *>(form->labelForField(baseUrlEdit_))) {
         label->setText(http ? tr("Base URL:") : program ? tr("Program:") : tr("Server:"));
     }
+#ifdef Q_OS_WIN
+    baseUrlEdit_->setPlaceholderText(http    ? u"https://api.example.com/v1"_s
+                                     : agy    ? tr("agy on PATH or full path to agy.cmd / agy.exe")
+                                     : codex  ? tr("codex on PATH or full path to codex.cmd / codex.exe")
+                                     : claude ? tr("claude on PATH or full path to claude.exe / claude.cmd")
+                                              : tr("opencode on PATH, path to opencode.exe, or http:// server URL"));
+#else
     baseUrlEdit_->setPlaceholderText(http    ? u"https://api.example.com/v1"_s
                                      : agy    ? tr("agy on PATH or in ~/.local/bin")
                                      : codex  ? tr("codex on PATH or in ~/.npm-global/bin")
                                      : claude ? tr("claude on PATH or in ~/.local/bin")
-                                              : tr("Nexa starts its own"));
+                                              : tr("Nexa starts its own, a local path, or an http:// server URL"));
+#endif
     // agy, Codex and Claude Code sign in by themselves (Sign-in below); Nexa AI uses Settings → Account's
     // signed licence token (never stored in config.json); an opencode server has a password.
     form->setRowVisible(keyRow_, !program && !nexaManaged);
@@ -2126,10 +2317,13 @@ void SettingsDialog::fillAddMenu(QMenu *menu) {
     // of a category nobody listed goes under "Other" at the end (the grouping is ProviderRegistry's, tested).
     const QList<ProviderPreset> available = registry_->availablePresets();
     for (const PresetGroup &group : ProviderRegistry::groupPresets(available, ProviderRegistry::presetCategories())) {
-        QMenu *submenu = menu->addMenu(group.title == u"Other" ? tr("Other") : group.title);
+        QString title = group.title == u"Other" ? tr("Other") : group.title;
+        title.replace(u'&', u"&&"_s);
+        QMenu *submenu = menu->addMenu(title);
         for (const int index : group.indices) {
             const ProviderPreset &preset = available.at(index);
-            submenu->addAction(preset.name, this, [this, preset] { addProvider(preset); });
+            // "Weights & Biases Inference": a menu action reads a lone & as a mnemonic, so it is doubled.
+            submenu->addAction(QString(preset.name).replace(u'&', u"&&"_s), this, [this, preset] { addProvider(preset); });
         }
     }
     menu->addSeparator();

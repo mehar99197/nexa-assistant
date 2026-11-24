@@ -63,6 +63,7 @@
 #include "system/a11y/ScreenTools.h"
 #include "system/screen/ScreenAwake.h"
 #include "system/setup/AssetDownloader.h"
+#include "system/setup/EngineAssets.h"
 #include "system/screen/ScreenCapture.h"
 #include "core/mcp/McpConnectors.h"
 #include "ui/NexaDesigns.h"
@@ -89,6 +90,11 @@
 #include <QJsonValue>
 #include <QMessageBox>
 #include <QStandardPaths>
+#ifdef Q_OS_WIN
+#include <QSet>
+#include <QSslCertificate>
+#include <QSslConfiguration>
+#endif
 #include <QTimer>
 #include <cstdio>
 #include <string_view>
@@ -215,9 +221,58 @@ remote::ThemeStyle remoteThemeStyle(const ThemePack &pack, const DesignSpec &des
 }
 
 bool programExists(const QString &program) {
+#ifdef Q_OS_WIN
+    const QString trimmed = program.trimmed();
+    if (trimmed.isEmpty()) return false;
+    if (LocalCommandRunner::needsShell(trimmed) || LocalCommandRunner::isPowerShellCommand(trimmed)) return true;
+    const QString lower = trimmed.toLower();
+    if (lower == u"cmd" || lower == u"cmd.exe" || lower == u"powershell" || lower == u"powershell.exe"
+        || lower == u"pwsh" || lower == u"pwsh.exe") {
+        return true;
+    }
+    if (trimmed.contains(u'/') || trimmed.contains(u'\\')) {
+        if (QFileInfo::exists(trimmed)) return true;
+        for (const QString &ext : {u".exe"_s, u".cmd"_s, u".bat"_s, u".com"_s}) {
+            if (QFileInfo::exists(trimmed + ext)) return true;
+        }
+        return false;
+    }
+    return !findProgram(trimmed).isEmpty();
+#else
     if (program.contains(u'/')) return QFileInfo(program).isExecutable();
     return !QStandardPaths::findExecutable(program).isEmpty();
+#endif
 }
+
+#ifdef Q_OS_WIN
+// Load the bundled Mozilla CA certificates alongside the Windows ROOT store so Qt6's OpenSSL TLS
+// backend verifies GitHub/HuggingFace/Nexa endpoints reliably even when Windows Automatic Root
+// Update has not populated a specific intermediate/root in the local user store yet.
+void loadWindowsCaBundle() {
+    const QString pemPath = QCoreApplication::applicationDirPath() + u"/certs/cacert.pem"_s;
+    if (!QFileInfo::exists(pemPath)) return;
+    const QList<QSslCertificate> bundled = QSslCertificate::fromPath(pemPath, QSsl::Pem);
+    if (bundled.isEmpty()) return;
+    QSslConfiguration ssl = QSslConfiguration::defaultConfiguration();
+    QList<QSslCertificate> certs = QSslConfiguration::systemCaCertificates();
+    QSet<QByteArray> seen;
+    seen.reserve(certs.size() + bundled.size());
+    for (const QSslCertificate &c : certs) seen.insert(c.digest());
+    int added = 0;
+    for (const QSslCertificate &c : bundled) {
+        const QByteArray digest = c.digest();
+        if (!seen.contains(digest)) {
+            seen.insert(digest);
+            certs.append(c);
+            ++added;
+        }
+    }
+    ssl.setCaCertificates(certs);
+    QSslConfiguration::setDefaultConfiguration(ssl);
+    qCDebug(lcNet) << "Loaded Windows CA bundle:" << bundled.size() << "bundled," << added << "new,"
+                   << certs.size() << "total";
+}
+#endif
 
 } // namespace
 
@@ -230,6 +285,9 @@ int main(int argc, char *argv[]) {
         return 0;
     }
     QApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    loadWindowsCaBundle();
+#endif
     QApplication::setApplicationName(u"nexa"_s);
     QApplication::setApplicationVersion(QString::fromLatin1(NEXA_VERSION));
     // Never "nexa": that desktop id (and /usr/bin/nexa) belongs to Nexa Download Manager. The
@@ -240,7 +298,11 @@ int main(int argc, char *argv[]) {
     QApplication::setWindowIcon(QIcon::fromTheme(u"org.nexa.Assistant"_s, QIcon(u":/nexa/nexa.svg"_s)));
 
     QCommandLineParser parser;
+#ifdef Q_OS_WIN
+    parser.setApplicationDescription(u"Nexa — AI assistant for the Windows desktop"_s);
+#else
     parser.setApplicationDescription(u"Nexa — AI assistant for the Linux desktop"_s);
+#endif
     parser.addHelpOption();
     parser.addVersionOption();
     const QCommandLineOption askOption({u"a"_s, u"ask"_s},
@@ -520,12 +582,18 @@ int main(int argc, char *argv[]) {
         std::move(config), SystemInfo::summary());
     screenGate = &controller;
     QObject::connect(&browser, &BrowserService::notice, &controller, &AppController::notify);
+    QObject::connect(&assets, &AssetDownloader::assetInstalled, &controller, [&controller] { controller.reloadVoice(); });
+    QObject::connect(&assets, &AssetDownloader::finished, &controller, [&controller] { controller.reloadVoice(); });
 
     // The web remote: a phone's browser talks to Nexa. Off until Settings → Remote switches it on;
     // then every request it makes goes through the controller like one typed here.
     PairingManager pairing(PairingManager::defaultPath());
     TlsIdentity tlsIdentity(TlsIdentity::defaultDirectory());
     RemoteBridge remoteBridge(&controller, &http, &sherpa);
+    QObject::connect(&assets, &AssetDownloader::assetInstalled, &remoteBridge,
+                     [&remoteBridge, &controller] { remoteBridge.applyConfig(controller.runtimeConfig()); });
+    QObject::connect(&assets, &AssetDownloader::finished, &remoteBridge,
+                     [&remoteBridge, &controller] { remoteBridge.applyConfig(controller.runtimeConfig()); });
     controller.setPhonePaired([&pairing] { return !pairing.devices().isEmpty(); });
     RemoteServer remote(&pairing, &remoteBridge, &tlsIdentity);
     // Away from home: Tailscale watched, the Cloudflare and ngrok tunnels run as Settings → Remote says (Pro / Team).
@@ -721,6 +789,35 @@ int main(int argc, char *argv[]) {
     if (parser.isSet(hardcoreOption)) window.setHardcore(true, false);
     if (recording) controller.setWakeWordForced(true);     // --hear: the room is listened to, this run only
     QTimer::singleShot(0, &controller, &AppController::start);
+
+    // Speech models on first start: fetch any missing offline models in the background once, unless disabled
+    // in Settings → Voice or this is a scripted/screenshot/test run.
+    const bool scriptedRun = parser.isSet(askOption) || parser.isSet(screenshotOption)
+        || parser.isSet(settingsShotsOption) || parser.isSet(hearOption) || parser.isSet(newInstanceOption)
+        || parser.isSet(voiceFileOption) || parser.isSet(sayOption);
+    auto autoDownloadStarted = std::make_shared<bool>(false);
+    const auto startMissingModels = [&assets, autoDownloadStarted] {
+        if (*autoDownloadStarted || assets.isRunning()) return;
+        const QList<engineassets::Asset> missing = engineassets::missing(assets.dataDir());
+        if (missing.isEmpty()) return;
+        *autoDownloadStarted = true;
+        qCInfo(lcVoice) << "Downloading" << missing.size() << "missing speech model(s) in the background";
+        assets.start(missing);
+    };
+    if (!scriptedRun) {
+#ifndef Q_OS_WIN
+        // One-click administrator access bar at GUI start (checks without prompting; polkit only on click).
+        QTimer::singleShot(0, &window, &MainWindow::offerHelperAccessIfNeeded);
+#endif
+        if (controller.config().voice.autoDownloadModels) QTimer::singleShot(0, &assets, startMissingModels);
+        auto prevAutoDownload = std::make_shared<bool>(controller.config().voice.autoDownloadModels);
+        QObject::connect(&controller, &AppController::configChanged, &assets,
+                         [prevAutoDownload, startMissingModels](const Config &updated) {
+                             const bool enabledNow = updated.voice.autoDownloadModels && !*prevAutoDownload;
+                             *prevAutoDownload = updated.voice.autoDownloadModels;
+                             if (enabledNow) startMissingModels();
+                         });
+    }
 
     // Scripted requests (--say, --voice-file, --ask, --hear, from this start or handed over by a later
     // one): one step at a time, each once Nexa is idle again — reply finished and spoken, recording played.

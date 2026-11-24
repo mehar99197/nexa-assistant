@@ -104,7 +104,7 @@ private:
     bool filtering_{false};         // this step's words go through filter_ (text tools, or a fallback answered)
     QSet<QString> blindModels_;
     QSet<QString> sightlessNoticed_;    // providers without vision the user has been told about
-    QString pendingBlind_;          // the model whose image-free retry is on its way
+    std::optional<QString> pendingBlind_;   // the model whose image-free retry is on its way ("" = the default)
     bool stepHadImages_{false};     // the request on its way carries images
 };
 

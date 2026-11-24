@@ -319,8 +319,12 @@ void VoicePipeline::onAudio(const QByteArray &pcm) {
     const double level = EnergyVad::rmsDb(reinterpret_cast<const qint16 *>(pcm.constData()), pcm.size() / 2);
     emit levelChanged(std::clamp((level + 60.0) / 50.0, 0.0, 1.0));
     micSamples_ += pcm.size() / 2;
-    micCheck_.feed(pcm, micSamples_ / 16);
-    if (const std::optional<QString> trouble = micCheck_.notice(micSamples_ / 16)) emit microphoneOverloaded(*trouble);
+    if (state_ == VoiceState::Listening || wakeWordActive()) {
+        micCheck_.feed(pcm, micSamples_ / 16);
+        if (const std::optional<QString> trouble = micCheck_.notice(micSamples_ / 16)) {
+            emit microphoneOverloaded(*trouble);
+        }
+    }
     if (measuring_) measured_.append(pcm);
     ring_.append(pcm);
     if (state_ == VoiceState::Listening && !fromVad_) recording_.append(pcm);
@@ -472,6 +476,12 @@ void VoicePipeline::fromOwner(const QByteArray &pcm, std::function<void()> then,
         }
         qCDebug(lcVoice) << "not the owner's voice, ignored; score" << score;
         emit strangerIgnored(score);
+        if (!strangerNoticeClock_.isValid() || strangerNoticeClock_.elapsed() >= settings_.strangerNoticeCooldownMs) {
+            strangerNoticeClock_.restart();
+            emit notice(tr("I heard a request, but it did not sound like your enrolled voice. Enrol again in "
+                           "Settings → Voice → My voice, or set “Listen to” to anyone."),
+                        true);
+        }
         if (otherwise) {
             otherwise();
         } else if (state_ == VoiceState::Transcribing || state_ == VoiceState::Listening) {
@@ -521,7 +531,7 @@ void VoicePipeline::finishListening() {
     fromVad_ = false;
     if (!heard || audio.size() < kMinUtteranceBytes) {
         setState(VoiceState::Idle);
-        emit notice(tr("I didn't hear anything."), false);
+        if (!micCheck_.silent()) emit notice(tr("I didn't hear anything."), false);
         return;
     }
     transcribe(EnergyVad::trimSilence(audio, vadSettings()));
@@ -777,7 +787,9 @@ void VoicePipeline::updateMicrophone() {
             state_ = VoiceState::Idle;      // directly: setState() would come back here
             emit stateChanged(state_);
         }
+        return;
     }
+    micCheck_.beginSession(input_->name());
 }
 
 } // namespace nexa

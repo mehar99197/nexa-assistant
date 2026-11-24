@@ -9,6 +9,7 @@
 #include "system/commands/LocalCommandRunner.h"
 #include "system/commands/RootCommandRunner.h"
 #include "system/files/FileAccess.h"
+#include "system/helper/HelperClient.h"
 #include "system/input/IInputBackend.h"
 #include "system/info/SystemInfo.h"
 #include "system/media/MprisController.h"
@@ -77,7 +78,71 @@ Result<DesktopEntryIndex::Match> findApp(DesktopEntryIndex *apps, const QString 
     return matches.first();
 }
 
+void invokeShellCommand(LocalCommandRunner *commands, const QJsonObject &arguments,
+                        LocalCommandRunner::Shell defaultShell, ITool::Done done) {
+    const Result<QString> command = requiredString(arguments, u"command"_s);
+    if (!command) {
+        done(command.error());
+        return;
+    }
+    // sudo here would sit waiting for a password on a terminal that does not exist, and
+    // time out. run_root_command is the way to ask for elevated/admin rights.
+    static const QRegularExpression elevator(u"^\\s*(sudo|pkexec|doas)\\b"_s);
+    if (elevator.match(command.value()).hasMatch()) {
+#ifdef Q_OS_WIN
+        done(Error{ErrorCode::InvalidArgument,
+                   u"Do not use sudo on Windows — use run_root_command to run a command as Administrator (Windows UAC)."_s});
+#else
+        done(Error{ErrorCode::InvalidArgument,
+                   u"Do not use sudo here — there is no terminal to type a password into. Use the "
+                   "run_root_command tool instead, with the command itself."_s});
+#endif
+        return;
+    }
+    const QString shellArg = arguments.value(u"shell"_s).toString().trimmed();
+    const LocalCommandRunner::Shell shell =
+        shellArg.isEmpty() ? defaultShell : LocalCommandRunner::parseShell(shellArg);
+    const QString directory = arguments.value(u"working_directory"_s).toString();
+    if (boolArg(arguments, u"background"_s).value_or(false)) {
+        const Result<qint64> pid = commands->startDetached(command.value(), directory, shell);
+        if (!pid) {
+            done(pid.error());
+            return;
+        }
+        done(text(u"Started in the background (pid %1): %2"_s.arg(pid.value()).arg(command.value())));
+        return;
+    }
+    const int seconds = qBound(1, intArg(arguments, u"timeout_seconds"_s).value_or(kDefaultTimeoutSeconds),
+                               kMaxTimeoutSeconds);
+    commands->run(command.value(), directory, seconds * 1000,
+                  [command = command.value(), seconds, done](Result<CommandOutput> output) {
+        if (!output) {
+            done(output.error());
+            return;
+        }
+        done(text(commandReport(command, output.value(), seconds)));
+    }, shell);
+}
+
 void addCommandTools(ToolRegistry &registry, LocalCommandRunner *commands) {
+#ifdef Q_OS_WIN
+    ToolSpec spec{
+        u"run_command"_s,
+        u"Run a shell command on the user's Windows PC (Command Prompt or PowerShell — PowerShell cmdlets are "
+        "detected automatically, or set shell to \"powershell\" or \"cmd\") in the home folder unless "
+        "working_directory is set, and return its exit code and output. Only for commands that finish on their own; "
+        "never for graphical apps (use open_app). Set background=true to start a server or long-running program "
+        "without waiting for it."_s,
+        schema::object({{u"command"_s, schema::string(u"The command or script, e.g. \"dir\" or \"Get-Process | Select-Object -First 10\""_s)},
+                        {u"shell"_s, schema::choice(u"Which Windows shell to use (default: auto)"_s,
+                                                    {u"auto"_s, u"powershell"_s, u"cmd"_s})},
+                        {u"timeout_seconds"_s, schema::integer(u"Kill the command after this many seconds (default 30)"_s,
+                                                               1, kMaxTimeoutSeconds)},
+                        {u"working_directory"_s, schema::string(u"Folder to run in (default: home)"_s)},
+                        {u"background"_s, schema::boolean(u"Start it detached and return immediately"_s)}},
+                       {u"command"_s}),
+    };
+#else
     ToolSpec spec{
         u"run_command"_s,
         u"Run a shell command on the user's PC (bash, as the user, in the home folder unless working_directory "
@@ -91,53 +156,53 @@ void addCommandTools(ToolRegistry &registry, LocalCommandRunner *commands) {
                         {u"background"_s, schema::boolean(u"Start it detached and return immediately"_s)}},
                        {u"command"_s}),
     };
+#endif
     registry.add(std::make_unique<FunctionTool>(
         spec,
         [commands](const QJsonObject &arguments, ITool::Done done) {
-            const Result<QString> command = requiredString(arguments, u"command"_s);
-            if (!command) {
-                done(command.error());
-                return;
-            }
-            // sudo here would sit waiting for a password on a terminal that does not exist, and
-            // time out. run_root_command is the way to ask for root.
-            static const QRegularExpression elevator(u"^\\s*(sudo|pkexec|doas)\\b"_s);
-            if (elevator.match(command.value()).hasMatch()) {
-                done(Error{ErrorCode::InvalidArgument,
-                           u"Do not use sudo here — there is no terminal to type a password into. Use the "
-                           "run_root_command tool instead, with the command itself."_s});
-                return;
-            }
-            const QString directory = arguments.value(u"working_directory"_s).toString();
-            if (boolArg(arguments, u"background"_s).value_or(false)) {
-                const Result<qint64> pid = commands->startDetached(command.value(), directory);
-                if (!pid) {
-                    done(pid.error());
-                    return;
-                }
-                done(text(u"Started in the background (pid %1): %2"_s.arg(pid.value()).arg(command.value())));
-                return;
-            }
-            const int seconds = qBound(1, intArg(arguments, u"timeout_seconds"_s).value_or(kDefaultTimeoutSeconds),
-                                       kMaxTimeoutSeconds);
-            commands->run(command.value(), directory, seconds * 1000,
-                          [command = command.value(), seconds, done](Result<CommandOutput> output) {
-                if (!output) {
-                    done(output.error());
-                    return;
-                }
-                const CommandOutput &result = output.value();
-                QString status = u"exit code %1"_s.arg(result.exitCode);
-                if (result.timedOut) status = u"killed after the %1 s timeout"_s.arg(seconds);
-                else if (result.crashed) status = u"terminated by a signal"_s;
-                QString body = result.output.trimmed();
-                if (body.isEmpty()) body = u"(no output)"_s;
-                done(text(u"%1 (%2 s)\n$ %3\n%4"_s.arg(status)
-                              .arg(result.elapsedMs / 1000.0, 0, 'f', 1)
-                              .arg(command, body)));
-            });
+            invokeShellCommand(commands, arguments, LocalCommandRunner::Shell::Auto, std::move(done));
         },
         [commands] { commands->cancelAll(); }));
+
+#ifdef Q_OS_WIN
+    ToolSpec psSpec{
+        u"run_powershell"_s,
+        u"Run a Windows PowerShell command or script in the home folder (unless working_directory is set) and return "
+        "its exit code and UTF-8 output. Best for PowerShell cmdlets (Get-*, Set-*, Invoke-*), pipelines, WMI/CIM "
+        "queries, and scripting. Never for graphical apps (use open_app)."_s,
+        schema::object({{u"command"_s, schema::string(u"The PowerShell command or script, e.g. \"Get-ComputerInfo | Select-Object CsName, OsName\""_s)},
+                        {u"timeout_seconds"_s, schema::integer(u"Kill the command after this many seconds (default 30)"_s,
+                                                               1, kMaxTimeoutSeconds)},
+                        {u"working_directory"_s, schema::string(u"Folder to run in (default: home)"_s)},
+                        {u"background"_s, schema::boolean(u"Start it detached and return immediately"_s)}},
+                       {u"command"_s}),
+    };
+    registry.add(std::make_unique<FunctionTool>(
+        psSpec,
+        [commands](const QJsonObject &arguments, ITool::Done done) {
+            invokeShellCommand(commands, arguments, LocalCommandRunner::Shell::PowerShell, std::move(done));
+        },
+        [commands] { commands->cancelAll(); }));
+
+    ToolSpec cmdSpec{
+        u"run_cmd"_s,
+        u"Run a Windows Command Prompt (cmd.exe) command in the home folder (unless working_directory is set) and "
+        "return its exit code and output. Best for cmd builtins (dir, ipconfig, set, where), batch files, and CLI "
+        "tools. Never for graphical apps (use open_app)."_s,
+        schema::object({{u"command"_s, schema::string(u"The Command Prompt line, e.g. \"dir /b\" or \"ipconfig /all\""_s)},
+                        {u"timeout_seconds"_s, schema::integer(u"Kill the command after this many seconds (default 30)"_s,
+                                                               1, kMaxTimeoutSeconds)},
+                        {u"working_directory"_s, schema::string(u"Folder to run in (default: home)"_s)},
+                        {u"background"_s, schema::boolean(u"Start it detached and return immediately"_s)}},
+                       {u"command"_s}),
+    };
+    registry.add(std::make_unique<FunctionTool>(
+        cmdSpec,
+        [commands](const QJsonObject &arguments, ITool::Done done) {
+            invokeShellCommand(commands, arguments, LocalCommandRunner::Shell::Cmd, std::move(done));
+        },
+        [commands] { commands->cancelAll(); }));
+#endif
 }
 
 OpenedApp openedApp(const DesktopEntry &entry) {
@@ -285,9 +350,16 @@ void addScreenTool(ToolRegistry &registry, ScreenCapture *screen) {
 }
 
 void addFileTools(ToolRegistry &registry, FileAccess *files) {
+#ifdef Q_OS_WIN
+    const QString fileLocation = u"in the user's home folder or Temp folder"_s;
+    const QString pathHint = u"File path (e.g. C:\\Users\\... or ~\\Documents\\...)"_s;
+#else
+    const QString fileLocation = u"in the user's home folder or /tmp"_s;
+    const QString pathHint = u"File path; ~ is the home folder"_s;
+#endif
     registry.add(FunctionTool::sync(
-        ToolSpec{u"read_file"_s, u"Read a text file in the user's home folder or /tmp."_s,
-                 schema::object({{u"path"_s, schema::string(u"File path; ~ is the home folder"_s)},
+        ToolSpec{u"read_file"_s, u"Read a text file "_s + fileLocation + u"."_s,
+                 schema::object({{u"path"_s, schema::string(pathHint)},
                                  {u"max_bytes"_s, schema::integer(u"Read at most this many bytes (default 65536)"_s,
                                                                   1, 1024 * 1024)}},
                                 {u"path"_s}),
@@ -302,9 +374,9 @@ void addFileTools(ToolRegistry &registry, FileAccess *files) {
 
     registry.add(FunctionTool::sync(
         ToolSpec{u"write_file"_s,
-                 u"Write a text file in the user's home folder or /tmp (creates missing folders). Overwrites the "
-                 "file unless append=true."_s,
-                 schema::object({{u"path"_s, schema::string(u"File path; ~ is the home folder"_s)},
+                 u"Write a text file "_s + fileLocation
+                     + u" (creates missing folders). Overwrites the file unless append=true."_s,
+                 schema::object({{u"path"_s, schema::string(pathHint)},
                                  {u"content"_s, schema::string(u"Text to write"_s)},
                                  {u"append"_s, schema::boolean(u"Append instead of overwriting"_s)}},
                                 {u"path"_s, u"content"_s})},
@@ -334,6 +406,21 @@ void addInfoTool(ToolRegistry &registry) {
 // run_root_command: the same shape as run_command, but through nexa-helper. Marked privileged, so
 // the policy engine can ask first and the audit log records it as an elevated action.
 void addRootCommandTool(ToolRegistry &registry, RootCommandRunner *root) {
+#ifdef Q_OS_WIN
+    ToolSpec spec{
+        u"run_root_command"_s,
+        u"Run a command as Administrator on the user's Windows PC via a UAC elevation prompt (Command Prompt or "
+        "PowerShell — PowerShell cmdlets are detected automatically, or set shell to \"powershell\" or \"cmd\"). "
+        "Use it only when the command genuinely needs administrator privileges; prefer run_command otherwise."_s,
+        schema::object({{u"command"_s, schema::string(u"The command or PowerShell line, e.g. \"winget install Git.Git\" or \"Restart-Service Spooler\""_s)},
+                        {u"shell"_s, schema::choice(u"Which Windows shell to use (default: auto)"_s,
+                                                    {u"auto"_s, u"powershell"_s, u"cmd"_s})},
+                        {u"timeout_seconds"_s, schema::integer(u"Kill the command after this many seconds "
+                                                               "(default 60)"_s, 1, kMaxTimeoutSeconds)},
+                        {u"working_directory"_s, schema::string(u"Folder to run in"_s)}},
+                       {u"command"_s}),
+    };
+#else
     ToolSpec spec{
         u"run_root_command"_s,
         u"Run a shell command as root (administrator) on the user's PC. The user is asked for their password the "
@@ -345,6 +432,7 @@ void addRootCommandTool(ToolRegistry &registry, RootCommandRunner *root) {
                         {u"working_directory"_s, schema::string(u"Folder to run in"_s)}},
                        {u"command"_s}),
     };
+#endif
     spec.privileged = true;
     registry.add(std::make_unique<FunctionTool>(
         spec,
@@ -356,6 +444,8 @@ void addRootCommandTool(ToolRegistry &registry, RootCommandRunner *root) {
             }
             const int seconds = qBound(1, intArg(arguments, u"timeout_seconds"_s).value_or(kDefaultRootTimeoutSeconds),
                                        kMaxTimeoutSeconds);
+            const LocalCommandRunner::Shell shell =
+                LocalCommandRunner::parseShell(arguments.value(u"shell"_s).toString());
             root->run(command.value(), arguments.value(u"working_directory"_s).toString(), seconds * 1000,
                       [command = command.value(), seconds, done](Result<CommandOutput> output) {
                 if (!output) {
@@ -363,7 +453,7 @@ void addRootCommandTool(ToolRegistry &registry, RootCommandRunner *root) {
                     return;
                 }
                 done(text(commandReport(command, output.value(), seconds)));
-            });
+            }, shell);
         },
         [root] { root->cancelAll(); }));
 }
@@ -410,10 +500,15 @@ void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCap
     const auto backendOr = [input](ITool::Done &done) -> IInputBackend * {
         IInputBackend *backend = input();
         if (!backend) {
+#ifdef Q_OS_WIN
+            done(Error{ErrorCode::NotSupported,
+                       u"Nexa cannot type or click on this PC: Windows SendInput is unavailable."_s});
+#else
             done(Error{ErrorCode::NotSupported,
                        u"Nexa cannot type or click on this desktop: the root helper is not installed "
-                       "(sudo ./packaging/install-helper.sh), the desktop offers no remote-control portal, and "
-                       "there is no X11 fallback."_s});
+                       "(%1), the desktop offers no remote-control portal, and "
+                       "there is no X11 fallback."_s.arg(HelperClient::installCommand())});
+#endif
         }
         return backend;
     };

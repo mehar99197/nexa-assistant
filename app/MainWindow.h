@@ -22,6 +22,7 @@ class QBoxLayout;
 class QComboBox;
 class QDragEnterEvent;
 class QDropEvent;
+class QFrame;
 class QHBoxLayout;
 class QMimeData;
 class QLabel;
@@ -75,6 +76,9 @@ public:
     void wear(const QString &palette, const QString &design);
     // The Hardcore switch: on asks first (and names the ways out), unless `ask` is false (--hardcore).
     void setHardcore(bool on, bool ask = true);
+    // Checks (without prompting) whether the Linux root helper still needs this login's permission,
+    // and offers the one-click bar when configured. Never called in scripted runs.
+    void offerHelperAccessIfNeeded();
     // Asked when the window is closed: true means "hidden to the tray, keep running".
     void setCloseToTray(std::function<bool()> hide) { closeToTray_ = std::move(hide); }
     NexaCoreWidget *presence() const { return presence_; }    // the core beside the chat (the tray copies it)
@@ -128,6 +132,8 @@ private:
     void showPolicy();
     void showVoiceEngines();
     void showHelper();
+    void requestHelperAccess();
+    void updateHelperAccessBar();
     void showPhone(const QString &description);
     void showRemote();
     void showScreenSharing(bool shared);
@@ -189,6 +195,15 @@ private:
     QAction *shareScreenAction_{nullptr};
     QAction *hardcoreAction_{nullptr};      // the Hardcore switch beside Share screen
     QLabel *hardcoreBanner_{nullptr};       // the countdown, the lock and its ways out, at the top of every design
+    QFrame *helperAccessBar_{nullptr};      // Linux: one-click administrator access prompt at start, top of every design
+    QLabel *helperAccessText_{nullptr};
+    QPushButton *helperAllowButton_{nullptr};
+    QPushButton *helperNotNowButton_{nullptr};
+    bool helperOfferVisible_{false};
+    bool helperOfferDismissed_{false};
+    bool helperOfferRefused_{false};
+    bool helperAuthorizing_{false};
+    bool hadMicTrouble_{false};
     QLabel *statusLabel_{nullptr};
     QToolButton *lowerMicButton_{nullptr};
     QToolButton *signInButton_{nullptr};    // in the status bar while a program provider needs its sign-in
@@ -200,8 +215,8 @@ private:
     QLabel *appLabel_{nullptr};     // "In: GNOME Terminal" while Nexa knows where the user is
     QString appHint_;
     void showSpeechModels();
-    QLabel *helperLabel_{nullptr};
-    QLabel *modelsLabel_{nullptr};          // "Speech models: 540 MB missing — Settings → Voice", hidden when complete
+    QToolButton *helperLabel_{nullptr};
+    QToolButton *modelsLabel_{nullptr};    // "Speech models: 540 MB missing — Settings → Voice", hidden when complete
     QLabel *sttLabel_{nullptr};
     QLabel *ttsLabel_{nullptr};
     QLabel *phoneLabel_{nullptr};

@@ -107,24 +107,49 @@ private:
 } // namespace
 #endif
 
-void configureChild(QProcess &process) {
 #ifdef Q_OS_UNIX
-    static constexpr QProcess::UnixProcessParameters kProcessFlags{
-        QProcess::UnixProcessFlag::CreateNewSession
-        | QProcess::UnixProcessFlag::ResetSignalHandlers
-        | QProcess::UnixProcessFlag::CloseFileDescriptors,
-    };
-    process.setUnixProcessParameters(kProcessFlags);
-    process.setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGKILL); });
+namespace {
+
+constexpr QProcess::UnixProcessParameters kProcessFlags{
+    QProcess::UnixProcessFlag::CreateNewSession
+    | QProcess::UnixProcessFlag::ResetSignalHandlers
+    | QProcess::UnixProcessFlag::CloseFileDescriptors,
+};
+
+} // namespace
 #elif defined(Q_OS_WIN)
+namespace {
+
+void hideConsole(QProcess &process) {
     process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
         if ((args->flags & CREATE_NEW_CONSOLE) == 0) {
             args->flags |= CREATE_NO_WINDOW;
         }
     });
+}
+
+} // namespace
+#endif
+
+void configureChild(QProcess &process) {
+#ifdef Q_OS_UNIX
+    process.setUnixProcessParameters(kProcessFlags);
+    process.setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGKILL); });
+#elif defined(Q_OS_WIN)
+    hideConsole(process);
     if (!process.findChild<QObject *>(QStringLiteral("_nexaWinJobGuard"), Qt::FindDirectChildrenOnly)) {
         new WinJobGuard(process);
     }
+#else
+    Q_UNUSED(process);
+#endif
+}
+
+void configureDetached(QProcess &process) {
+#ifdef Q_OS_UNIX
+    process.setUnixProcessParameters(kProcessFlags);
+#elif defined(Q_OS_WIN)
+    hideConsole(process);
 #else
     Q_UNUSED(process);
 #endif

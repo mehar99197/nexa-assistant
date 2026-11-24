@@ -206,3 +206,30 @@ TEST_CASE("StreamFilter holds back <function_calls> and <antml:function_calls> p
     CHECK(antml.feed(u"function_calls><antml:invoke name=\"take_screenshot\"/></antml:function_calls>"_s).isEmpty());
     CHECK(antml.shown() == u"Working."_s);
 }
+
+TEST_CASE("Unclosed literal opening tags do not abort subsequent valid blocks and stay O(n)") {
+    const QString reply1 =
+        u"Note about <tool_call> syntax.\n"
+        "<function_calls><invoke name=\"open_app\"><parameter name=\"name\">Firefox</parameter></invoke></function_calls>"_s;
+    const auto p1 = TextToolParser::parse(reply1, kKnown);
+    REQUIRE(p1.calls.size() == 1);
+    CHECK(p1.calls[0].name == u"open_app"_s);
+    CHECK(p1.text == u"Note about <tool_call> syntax."_s);
+
+    const QString reply2 =
+        u"Literal <function_calls> mention.\n"
+        "<tool_call>{\"name\": \"set_volume\", \"arguments\": {\"level\": 25}}</tool_call>"_s;
+    const auto p2 = TextToolParser::parse(reply2, kKnown);
+    REQUIRE(p2.calls.size() == 1);
+    CHECK(p2.calls[0].name == u"set_volume"_s);
+    CHECK(p2.text == u"Literal <function_calls> mention."_s);
+
+    // Adversarial repetition of unclosed tags finishes in linear time and finds the trailing call.
+    QString manyUnclosed;
+    manyUnclosed.reserve(70000);
+    for (int i = 0; i < 4000; ++i) manyUnclosed += u"<tool_call> "_s;
+    manyUnclosed += u"<function_calls><invoke name=\"take_screenshot\"/></function_calls>"_s;
+    const auto p3 = TextToolParser::parse(manyUnclosed, kKnown);
+    REQUIRE(p3.calls.size() == 1);
+    CHECK(p3.calls[0].name == u"take_screenshot"_s);
+}
