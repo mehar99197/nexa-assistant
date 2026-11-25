@@ -112,6 +112,9 @@ QNetworkRequest jsonRequest(const QUrl &endpoint, int timeoutMs = 15'000, const 
         ? u"1.0.0"_s : QCoreApplication::applicationVersion();
     request.setHeader(QNetworkRequest::UserAgentHeader, u"NexaAssistant/%1"_s.arg(version));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    // Qt 6.8's single-channel HTTP/2 connector stalls on the first AAAA record on IPv4-only/broken-IPv6 networks
+    // until transfer timeout; HTTP/1.1 cycles across resolved addresses and falls back to IPv4 immediately.
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     request.setTransferTimeout(timeoutMs);
     if (!bearer.isEmpty()) request.setRawHeader("Authorization", "Bearer " + bearer.toUtf8());
     return request;

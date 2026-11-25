@@ -21,6 +21,7 @@ QNetworkRequest HttpClient::jsonRequest(const QUrl &url, const QString &bearerTo
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
     request.setRawHeader("Accept", "application/json");
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     if (!bearerToken.isEmpty()) request.setRawHeader("Authorization", "Bearer " + bearerToken.toUtf8());
     return request;
 }
@@ -28,6 +29,7 @@ QNetworkRequest HttpClient::jsonRequest(const QUrl &url, const QString &bearerTo
 QNetworkReply *HttpClient::get(const QNetworkRequest &request, int timeoutMs, QObject *context,
                                BodyCallback done) {
     QNetworkRequest timed(request);
+    timed.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     timed.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
     return deliver(manager_.get(timed), context, std::move(done));
 }
@@ -35,6 +37,7 @@ QNetworkReply *HttpClient::get(const QNetworkRequest &request, int timeoutMs, QO
 QNetworkReply *HttpClient::deleteResource(const QNetworkRequest &request, int timeoutMs, QObject *context,
                                           BodyCallback done) {
     QNetworkRequest timed(request);
+    timed.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     timed.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
     return deliver(manager_.deleteResource(timed), context, std::move(done));
 }
@@ -42,6 +45,7 @@ QNetworkReply *HttpClient::deleteResource(const QNetworkRequest &request, int ti
 QNetworkReply *HttpClient::post(const QNetworkRequest &request, const QByteArray &body, int timeoutMs,
                                 QObject *context, BodyCallback done) {
     QNetworkRequest timed(request);
+    timed.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     timed.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
     return deliver(manager_.post(timed, body), context, std::move(done));
 }
@@ -49,6 +53,7 @@ QNetworkReply *HttpClient::post(const QNetworkRequest &request, const QByteArray
 QNetworkReply *HttpClient::postStreaming(const QNetworkRequest &request, const QByteArray &body,
                                          int idleTimeoutMs) {
     QNetworkRequest streaming(request);
+    streaming.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     streaming.setRawHeader("Accept", "text/event-stream");
     streaming.setTransferTimeout(std::chrono::milliseconds(idleTimeoutMs));
     QNetworkReply *reply = manager_.post(streaming, body);
@@ -58,6 +63,7 @@ QNetworkReply *HttpClient::postStreaming(const QNetworkRequest &request, const Q
 
 QNetworkReply *HttpClient::getStreaming(const QNetworkRequest &request, int idleTimeoutMs) {
     QNetworkRequest streaming(request);
+    streaming.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     streaming.setRawHeader("Accept", "text/event-stream");
     streaming.setTransferTimeout(std::chrono::milliseconds(idleTimeoutMs));
     return manager_.get(streaming);

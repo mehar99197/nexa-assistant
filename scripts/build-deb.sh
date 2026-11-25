@@ -39,8 +39,11 @@ SHERPA_TOP='sherpa-onnx-v2.0.1-linux-x64-shared-lib'
 PIPER_URL='https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz'
 PIPER_SHA256='a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992'
 # Never bundled — the host's: glibc (tied to the kernel), libstdc++/libgcc (forward compatible, safer from the
-# host) and the GPU/GL driver stack (a driver bundled for one GPU crashes on another).
-DENY='^(ld-linux.*|libc|libm|libmvec|libanl|libdl|libpthread|librt|libresolv|libnss_[a-z]+|libstdc\+\+|libgcc_s|libGL|libGLX|libGLdispatch|libOpenGL|libEGL|libdrm|libgbm|libglapi)\.so'
+# host), OpenSSL 3 (libcrypto/libssl — Qt's TLS backend and FFmpeg stub dlopen libssl.so.3 at runtime, so bundling
+# only libcrypto.so.3 causes an OPENSSL_3.3.0 version mismatch against host libssl.so.3 on newer distros; keeping
+# both on the host gives matching ABI, OS security updates, and host CA/config compatibility), and the GPU/GL driver
+# stack (a driver bundled for one GPU crashes on another).
+DENY='^(ld-linux.*|libc|libm|libmvec|libanl|libdl|libpthread|librt|libresolv|libnss_[a-z]+|libstdc\+\+|libgcc_s|libcrypto|libssl|libGL|libGLX|libGLdispatch|libOpenGL|libEGL|libdrm|libgbm|libglapi)\.so'
 
 VERSION="$(sed -n 's/^\s*VERSION \([0-9][0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt" | head -1)"
 [[ -n "$VERSION" ]] || { echo "could not read the version from CMakeLists.txt" >&2; exit 1; }

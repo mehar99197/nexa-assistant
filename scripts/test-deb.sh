@@ -34,6 +34,12 @@ docker run --rm -v "$DIR:/pkg:ro" "$IMAGE" bash -euxc "
     if dpkg -L nexa-assistant | grep '^/usr/lib/x86_64-linux-gnu/systemd'; then
         echo 'the package installs files under /usr/lib/x86_64-linux-gnu/systemd, which systemd never reads' >&2; exit 1
     fi
+    # OpenSSL (libcrypto/libssl) must come from the host so Qt's runtime-dlopened libssl.so.3 always matches
+    # libcrypto.so.3 across OpenSSL 3.0–3.6+ distros (bundling libcrypto.so.3 alone breaks TLS on OpenSSL >= 3.3).
+    if find /usr/lib/nexa-assistant/lib -maxdepth 1 \( -name 'libcrypto.so*' -o -name 'libssl.so*' \) | grep -q .; then
+        echo 'libcrypto/libssl must not be bundled in /usr/lib/nexa-assistant/lib' >&2; exit 1
+    fi
+    test -f /usr/lib/nexa-assistant/plugins/tls/libqopensslbackend.so
     mkdir -p /tmp/xdg && chmod 0700 /tmp/xdg
     export XDG_RUNTIME_DIR=/tmp/xdg QT_QPA_PLATFORM=offscreen HOME=/root LANG=C.UTF-8
     timeout 120 nexa-assistant --new-instance --ask 'run uname -sr' --screenshot /tmp/shot.png

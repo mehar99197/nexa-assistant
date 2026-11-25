@@ -162,6 +162,7 @@ void UpdateChecker::check(const QString &currentVersion) {
 
     QNetworkRequest req(url);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     req.setHeader(QNetworkRequest::UserAgentHeader,
                   u"NexaAssistant updater/%1 (%2)"_s.arg(currentVersion, platformKey()));
     req.setTransferTimeout(15'000);
@@ -243,6 +244,7 @@ void UpdateChecker::downloadUpdate(const QString &url, const QString &expectedSh
 
     QNetworkRequest req(parsed);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     req.setTransferTimeout(60'000);
 
     downloadReply_ = nam_->get(req);
