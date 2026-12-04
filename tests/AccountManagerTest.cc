@@ -491,3 +491,93 @@ TEST_CASE("AccountManager: account-mode heartbeat keeps account on expiry and fo
     CHECK_FALSE(account.isPaid());
     CHECK(credentialstore::readAccountToken().isEmpty());
 }
+
+TEST_CASE("AccountManager: refresh re-validates Free->Pro and heartbeat upgrade fetches usage", "[account]") {
+    credentialstore::clearForTesting();
+    const auto cleanup = qScopeGuard([] {
+        credentialstore::clearForTesting();
+        qunsetenv("NEXA_LICENSE_API_URL");
+        qunsetenv("NEXA_ALLOW_INSECURE_LICENSE_API");
+    });
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString settingsPath = dir.filePath(u"account.ini"_s);
+    const QString fp = AccountManager::deviceFingerprint(settingsPath);
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const QString freeJwt = test::signAssistantJwt(
+        u"free"_s, fp, now, now + 86400,
+        QJsonObject{{u"nexaAi"_s, false}, {u"nexaAiMonthlyRequests"_s, 0},
+                    {u"ownVoice"_s, false}, {u"awayFromHome"_s, false}, {u"seats"_s, 1}},
+        u"assistant"_s, test::devSeed(), 41);
+    const QString proJwt = test::signAssistantJwt(
+        u"pro"_s, fp, now, now + 86400,
+        QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiMonthlyRequests"_s, 1000},
+                    {u"ownVoice"_s, true}, {u"awayFromHome"_s, true}, {u"seats"_s, 1}},
+        u"assistant"_s, test::devSeed(), 41);
+
+    bool upgraded = false;
+    int usageHits = 0;
+    MockApiServer api([&](const QByteArray &, const QString &path, const QJsonObject &, const QByteArray &) {
+        if (path == u"/api/device/code"_s) {
+            return MockApiServer::Reply{200, okJson({
+                {u"deviceCode"_s, u"d-ref"_s},
+                {u"userCode"_s, u"REF1-2345"_s},
+                {u"verificationUrl"_s, u"https://nexadownloadmanager.com/activate"_s},
+                {u"expiresIn"_s, 300},
+                {u"interval"_s, 1},
+            })};
+        }
+        if (path == u"/api/device/token"_s) {
+            return MockApiServer::Reply{200, okJson({
+                {u"status"_s, u"approved"_s},
+                {u"deviceToken"_s, u"acct-tok-ref"_s},
+                {u"account"_s, QJsonObject{{u"email"_s, u"pro@example.com"_s}, {u"id"_s, 41}}},
+            })};
+        }
+        if (path == u"/api/license/validate"_s || path == u"/api/license/heartbeat"_s) {
+            const QString plan = upgraded ? u"pro"_s : u"free"_s;
+            const QString jwt = upgraded ? proJwt : freeJwt;
+            return MockApiServer::Reply{200, QJsonDocument(QJsonObject{
+                {u"valid"_s, true}, {u"plan"_s, plan}, {u"seats"_s, 1}, {u"activeSeats"_s, 1},
+                {u"account"_s, QJsonObject{{u"email"_s, u"pro@example.com"_s}, {u"id"_s, 41}}},
+                {u"token"_s, jwt},
+            }).toJson(QJsonDocument::Compact)};
+        }
+        if (path == u"/api/assistant/v1/usage"_s) {
+            ++usageHits;
+            return MockApiServer::Reply{200, QByteArrayLiteral("{\"enabled\":true,\"plan\":\"pro\",\"used\":5,\"limit\":1000,\"remaining\":995}")};
+        }
+        return MockApiServer::Reply{404, {}};
+    });
+
+    qputenv("NEXA_LICENSE_API_URL", api.licenseValidateUrl().toUtf8());
+    qputenv("NEXA_ALLOW_INSECURE_LICENSE_API", "1");
+
+    AccountManager account(settingsPath);
+    QSignalSpy signInSpy(&account, &AccountManager::signInFinished);
+    account.beginSignIn();
+    REQUIRE(signInSpy.wait(7000));
+    REQUIRE(QTest::qWaitFor([&] { return account.status().contains(u"Free plan"_s); }, 3000));
+    CHECK_FALSE(account.isPaid());
+
+    // Upgrade on server, then call refresh() -> immediate Pro + usage fetch.
+    upgraded = true;
+    const int beforeRefreshUsage = usageHits;
+    account.refresh();
+    REQUIRE(QTest::qWaitFor([&] { return account.isPaid() && account.aiUsage().known && usageHits > beforeRefreshUsage; }, 3000));
+    CHECK(account.plan() == u"pro"_s);
+    CHECK(account.verifiedFeatures().nexaAi);
+    CHECK(account.aiUsage().remaining == 995);
+
+    // Downgrade via heartbeat clears usage, then upgrade via heartbeat auto-fetches usage.
+    upgraded = false;
+    account.sendHeartbeat();
+    REQUIRE(QTest::qWaitFor([&] { return !account.isPaid() && !account.aiUsage().known; }, 3000));
+
+    upgraded = true;
+    const int beforeHbUsage = usageHits;
+    account.sendHeartbeat();
+    REQUIRE(QTest::qWaitFor([&] { return account.isPaid() && account.aiUsage().known && usageHits > beforeHbUsage; }, 3000));
+    CHECK(account.aiUsage().limit == 1000);
+}

@@ -200,7 +200,7 @@ AccountSettingsPage::AccountSettingsPage(const LocalApiConfig &localApi, Account
         if (account_) account_->deactivate();
     });
     connect(refreshUsageButton_, &QPushButton::clicked, this, [this] {
-        if (account_) account_->fetchUsage();
+        if (account_) account_->refresh();
     });
 
     connect(checkUpdateButton_, &QPushButton::clicked, this, &AccountSettingsPage::checkUpdates);
@@ -339,11 +339,14 @@ void AccountSettingsPage::refreshUsage() {
         return;
     }
     const Entitlements ent = account_->verifiedFeatures();
+    const bool canRefreshAccount = account_->isSignedIn() || account_->hasLicenseKey();
     if (!ent.nexaAi) {
         usageLabel_->setText(tr("Free plan — upgrade to Pro or Team for 1,000 Nexa AI requests/month."));
-        refreshUsageButton_->setEnabled(false);
+        refreshUsageButton_->setText(canRefreshAccount ? tr("Refresh plan && quota") : tr("Refresh quota"));
+        refreshUsageButton_->setEnabled(canRefreshAccount);
         return;
     }
+    refreshUsageButton_->setText(tr("Refresh quota"));
     refreshUsageButton_->setEnabled(true);
     const NexaAiUsage &u = account_->aiUsage();
     if (!u.known) {

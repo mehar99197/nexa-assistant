@@ -301,6 +301,18 @@ void AccountManager::start() {
     validate(accountToken_.isEmpty() ? licenseKey_ : QString(), false);
 }
 
+void AccountManager::refresh() {
+    if (!accountToken_.isEmpty()) {
+        validate(QString(), true);
+        return;
+    }
+    if (!licenseKey_.isEmpty()) {
+        validate(licenseKey_, true);
+        return;
+    }
+    fetchUsage();
+}
+
 void AccountManager::activate(const QString &licenseKey) {
     const QString key = licenseKey.trimmed().toUpper();
     if (key.isEmpty()) {
@@ -817,6 +829,12 @@ void AccountManager::adoptRefreshedToken(const QString &token) {
             msg = tr("Signed in as %1 · %2").arg(accountEmail_, msg);
         }
         setPlan(claims.plan, msg);
+        if (features_.nexaAi) {
+            fetchUsage();
+        } else {
+            usage_ = {};
+            emit usageChanged(usage_);
+        }
     } else {
         recheckEntitlements();
     }

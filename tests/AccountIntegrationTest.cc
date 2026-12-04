@@ -440,3 +440,80 @@ TEST_CASE("AccountIntegration: Pro token injects runtime bearer without persisti
 
     account.releaseSeat();
 }
+
+TEST_CASE("AccountSettingsPage: Refresh plan & quota stays enabled on Free and upgrades live", "[account]") {
+    credentialstore::clearForTesting();
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString settingsPath = dir.filePath(u"account.ini"_s);
+    const QString fp = AccountManager::deviceFingerprint(settingsPath);
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const QString freeJwt = test::signAssistantJwt(
+        u"free"_s, fp, now, now + 86400,
+        QJsonObject{{u"nexaAi"_s, false}, {u"nexaAiMonthlyRequests"_s, 0},
+                    {u"ownVoice"_s, false}, {u"awayFromHome"_s, false}, {u"seats"_s, 1}},
+        u"assistant"_s, test::devSeed(), 41);
+    const QString proJwt = test::signAssistantJwt(
+        u"pro"_s, fp, now, now + 86400,
+        QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiMonthlyRequests"_s, 1000},
+                    {u"ownVoice"_s, true}, {u"awayFromHome"_s, true}, {u"seats"_s, 1}},
+        u"assistant"_s, test::devSeed(), 41);
+
+    bool upgraded = false;
+    RelayMockServer server([&](const RelayMockServer::Request &req) -> RelayMockServer::Reply {
+        if (req.method == "POST" && req.path == "/api/device/code") {
+            return {200, "application/json", {},
+                    R"({"ok":true,"data":{"deviceCode":"dc-ui","userCode":"UI12-3456","verificationUrl":"https://nexadownloadmanager.com/activate","expiresIn":300,"interval":1}})"};
+        }
+        if (req.method == "POST" && req.path == "/api/device/token") {
+            return {200, "application/json", {},
+                    R"({"ok":true,"data":{"status":"approved","deviceToken":"acct-tok-ui","account":{"id":41,"email":"ui@example.com"}}})"};
+        }
+        if (req.method == "POST" && req.path == "/api/license/validate") {
+            const QJsonObject resp{
+                {u"valid"_s, true},
+                {u"plan"_s, upgraded ? u"pro"_s : u"free"_s},
+                {u"token"_s, upgraded ? proJwt : freeJwt},
+                {u"account"_s, QJsonObject{{u"id"_s, 41}, {u"email"_s, u"ui@example.com"_s}}},
+            };
+            return {200, "application/json", {}, QJsonDocument(resp).toJson(QJsonDocument::Compact)};
+        }
+        if (req.method == "GET" && req.path == "/api/assistant/v1/usage") {
+            return {200, "application/json", {},
+                    R"({"enabled":true,"plan":"pro","used":0,"limit":1000,"remaining":1000})"};
+        }
+        return {404, "application/json", {}, R"({"error":"not found"})"};
+    });
+
+    const QByteArray oldUrl = qgetenv("NEXA_LICENSE_API_URL");
+    const QByteArray oldInsecure = qgetenv("NEXA_ALLOW_INSECURE_LICENSE_API");
+    qputenv("NEXA_LICENSE_API_URL", (server.rootUrl() + u"/api/license/validate"_s).toUtf8());
+    qputenv("NEXA_ALLOW_INSECURE_LICENSE_API", "1");
+    const auto restore = qScopeGuard([&oldUrl, &oldInsecure] {
+        credentialstore::clearForTesting();
+        if (oldUrl.isEmpty()) qunsetenv("NEXA_LICENSE_API_URL");
+        else qputenv("NEXA_LICENSE_API_URL", oldUrl);
+        if (oldInsecure.isEmpty()) qunsetenv("NEXA_ALLOW_INSECURE_LICENSE_API");
+        else qputenv("NEXA_ALLOW_INSECURE_LICENSE_API", oldInsecure);
+    });
+
+    AccountManager account(settingsPath);
+    QSignalSpy signedIn(&account, &AccountManager::signInFinished);
+    account.beginSignIn();
+    REQUIRE(signedIn.wait(7000));
+    REQUIRE(QTest::qWaitFor([&] { return account.status().contains(u"Free plan"_s); }, kWaitMs));
+
+    HttpClient http;
+    ProviderRegistry registry(&http);
+    Config cfg;
+    SettingsDialog dlg(cfg, &registry, &http, SystemStatus{.account = &account});
+    auto *refreshBtn = dlg.findChild<QPushButton *>(u"refreshUsageButton"_s);
+    REQUIRE(refreshBtn != nullptr);
+    CHECK(refreshBtn->isEnabled());
+
+    upgraded = true;
+    refreshBtn->click();
+    REQUIRE(QTest::qWaitFor([&] { return account.isPaid() && account.aiUsage().known; }, kWaitMs));
+    CHECK(account.plan() == u"pro"_s);
+    CHECK(account.aiUsage().remaining == 1000);
+}

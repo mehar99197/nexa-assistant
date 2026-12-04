@@ -41,6 +41,7 @@ public:
     ~AccountManager() override;
 
     void start();
+    void refresh();
     void activate(const QString &licenseKey);
     void deactivate();
 
