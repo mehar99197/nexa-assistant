@@ -369,7 +369,8 @@ jobs:
       - name: Build and sign Nexa Phone APK
         run: |
           set -euo pipefail
-          NEXA_VERSION="$(sed -n 's/^.*VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          NEXA_VERSION="$(sed -n 's/^\s*VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          [[ -n "$NEXA_VERSION" ]]
           export QT_VERSION="${{ env.QT_VERSION }}"
           export QT_HOST_PATH="${QT_ROOT_DIR:-${{ runner.temp }}/qt-host/Qt/${{ env.QT_VERSION }}/gcc_64}"
           export QT_ANDROID="${{ runner.temp }}/qt-android/${{ env.QT_VERSION }}/android_arm64_v8a"
