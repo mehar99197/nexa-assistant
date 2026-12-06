@@ -69,7 +69,7 @@ bool CallSession::hasTask(quint64 id) const {
 
 QString CallSession::formatDuration(int seconds) {
     const int s = std::max(0, seconds);
-    return u"%1:%2"_s.arg(s / 60, 2, 10, u'0').arg(s % 60, 2, 10, u'0');
+    return u"%1:%2"_s.arg(s / 60, 2, 10, QChar(u'0')).arg(s % 60, 2, 10, QChar(u'0'));
 }
 
 QString CallSession::shortTitle(const QString &text) {

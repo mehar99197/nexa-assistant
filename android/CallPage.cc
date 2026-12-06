@@ -270,7 +270,7 @@ void CallPage::showSummary(const QString &summary, int durationSec) {
     tickTimer_.stop();
     timerLabel_->setText(tr("ENDED"));
     const QString dur = durationSec > 0
-                            ? u"%1:%2"_s.arg(durationSec / 60, 2, 10, u'0').arg(durationSec % 60, 2, 10, u'0')
+                            ? u"%1:%2"_s.arg(durationSec / 60, 2, 10, QChar(u'0')).arg(durationSec % 60, 2, 10, QChar(u'0'))
                             : timerLabel_->text();
     summaryMeta_->setText(tr("Saved to your phone & PC · Duration %1").arg(dur));
     summaryText_->setPlainText(summary);
@@ -344,7 +344,7 @@ void CallPage::setMuted(bool muted) {
 void CallPage::updateTimerText() {
     if (phase_ != Phase::Active) return;
     const qint64 secs = callClock_.elapsed() / 1000;
-    timerLabel_->setText(u"%1:%2"_s.arg(secs / 60, 2, 10, u'0').arg(secs % 60, 2, 10, u'0'));
+    timerLabel_->setText(u"%1:%2"_s.arg(secs / 60, 2, 10, QChar(u'0')).arg(secs % 60, 2, 10, QChar(u'0')));
 }
 
 void CallPage::setPocketMode(bool on) {

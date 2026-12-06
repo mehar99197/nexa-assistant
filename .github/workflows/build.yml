@@ -329,18 +329,26 @@ jobs:
           cache: true
           cache-key-prefix: 'qt-host-'
 
-      - name: Install Qt ${{ env.QT_VERSION }} (Android arm64-v8a)
-        uses: jurplel/install-qt-action@v4
+      - name: Set up Python for aqtinstall
+        uses: actions/setup-python@v5
         with:
-          version: ${{ env.QT_VERSION }}
-          dir: ${{ runner.temp }}/qt-android
-          host: linux
-          target: android
-          arch: android_arm64_v8a
-          modules: 'qtwebsockets qtmultimedia'
-          set-env: false
-          cache: true
-          cache-key-prefix: 'qt-android-'
+          python-version: '3.12'
+
+      - name: Cache Qt ${{ env.QT_VERSION }} (Android arm64-v8a)
+        id: cache-qt-android
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/qt-android
+          key: qt-android-${{ env.QT_VERSION }}-arm64_v8a-ws-mm-v1
+
+      - name: Install Qt ${{ env.QT_VERSION }} (Android arm64-v8a)
+        if: steps.cache-qt-android.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet 'aqtinstall==3.3.*'
+          python3 -m aqt install-qt all_os android "${{ env.QT_VERSION }}" android_arm64_v8a \
+            -m qtwebsockets qtmultimedia \
+            -O "${{ runner.temp }}/qt-android"
 
       - name: Ensure Android platform 35, NDK r26b & OpenSSL 3 (arm64-v8a)
         run: |
