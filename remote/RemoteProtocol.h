@@ -52,10 +52,15 @@ struct ThemeStyle {
 
 // What a client may send.
 struct ClientMessage {
-    enum class Type { Hello, Text, Cancel, Ping, Unlock, Answer };
+    enum class Type {
+        Hello, Text, Cancel, Ping, Unlock, Answer,
+        CallStart, CallAccept, CallDecline, CallEnd, CallAudioDone, CallMute,
+    };
     Type type{Type::Ping};
     QString token;      // Hello: the token pairing handed out
     QString text;       // Text: the request, as typed
+    QString callId;     // CallAccept, CallDecline, CallEnd, CallAudioDone, CallMute
+    bool muted{false};  // CallMute
     quint64 id{0};      // Answer: the question answered (approval's id)
     bool allow{false};  // Answer: yes or no
 };
@@ -90,19 +95,27 @@ QByteArray lock(bool locked, const QString &text);
 // A question a task waits on (the confirm-risky policy's), answered with answer(id, allow); settled when it was.
 QByteArray approval(quint64 id, const QString &agent, const QString &tool, const QString &question);
 QByteArray settled(quint64 id, bool allowed);
+// Bidirectional voice call signalling (PC <-> Phone).
+QByteArray callIncoming(const QString &callId, const QString &caller, const QString &reason = {});
+QByteArray callAccepted(const QString &callId);
+QByteArray callEnded(const QString &callId, const QString &reason = {});
+QByteArray callState(const QString &callId, const QString &state);
 
 // The same messages as Nexa's own phone app reads them (the browser page reads the JSON itself).
 struct ServerMessage {
     enum class Type {
         Welcome, Accepted, Delta, Step, Finished, Failed, Transcript, Speech, Busy, Error, Pong, State, Lock, Approval,
-        Settled, Routes, Theme,
+        Settled, Routes, Theme, CallIncoming, CallAccepted, CallEnded, CallState,
     };
     Type type{Type::Pong};
     QString text;       // Accepted, Delta, Step, Failed, Transcript, Error: the words; Lock: until when; Approval: the question
     QString source;     // Accepted: "pc", "phone" or "phone-voice"
     QString attachments; // Accepted: human summary of attached files ("a.txt (120 B)")
     QString device;     // Welcome: this phone, as it was named when it paired
-    QString reason;     // Finished
+    QString reason;     // Finished, CallIncoming, CallEnded
+    QString callId;     // CallIncoming, CallAccepted, CallEnded, CallState
+    QString caller;     // CallIncoming
+    QString callState;  // CallState ("ringing" | "listening" | "thinking" | "speaking" | "ended")
     QString url;        // Speech: the WAV, relative to the server
     QString code;       // Error
     QString mode;       // Welcome, State: the core's state ("idle", "listen", …; empty from an older PC)
@@ -131,5 +144,11 @@ QByteArray cancel();
 QByteArray ping();
 QByteArray unlock();                            // Unlock PC
 QByteArray answer(quint64 id, bool allow);      // Approve / Deny
+QByteArray callStart();
+QByteArray callAccept(const QString &callId);
+QByteArray callDecline(const QString &callId);
+QByteArray callEnd(const QString &callId);
+QByteArray callAudioDone(const QString &callId);
+QByteArray callMute(const QString &callId, bool muted);
 
 } // namespace nexa::remote

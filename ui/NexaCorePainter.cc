@@ -747,8 +747,206 @@ double NexaCorePainter::polygonRadiusAt(double degrees, double radius, int sides
     return apothem / std::cos(theta);
 }
 
+void NexaCorePainter::paintAvatar(QPainter &p, const QRectF &rect, AvatarLook look, const QColor &primary,
+                                  const QColor &secondary, double level, double seconds, bool active,
+                                  const QPixmap &customAvatar) {
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const QPointF c = rect.center();
+    const double R = std::min(rect.width(), rect.height()) * 0.46;
+    const double breath = 1.0 + 0.03 * std::sin(seconds * 1.9) + level * 0.06;
+
+    // Subtle sci-fi circular tick dial around the character.
+    QPen dialPen(withAlpha(primary, 0.22), 1.0);
+    p.setPen(dialPen);
+    p.setBrush(Qt::NoBrush);
+    p.drawEllipse(c, R * 0.96, R * 0.96);
+    for (int i = 0; i < 60; ++i) {
+        const double deg = i * 6.0 + seconds * (active ? 12.0 : 3.0);
+        const double len = (i % 5 == 0) ? 0.065 : 0.03;
+        p.setPen(QPen(withAlpha(i % 2 ? primary : secondary, i % 5 == 0 ? 0.45 : 0.16), 1.0));
+        p.drawLine(c + polar(deg, R * 0.96), c + polar(deg, R * (0.96 - len)));
+    }
+
+    // Soft ambient backdrop aura.
+    QRadialGradient aura(c, R * 1.05);
+    aura.setColorAt(0.0, withAlpha(primary, 0.24 + level * 0.22));
+    aura.setColorAt(0.55, withAlpha(secondary, 0.12 + level * 0.08));
+    aura.setColorAt(1.0, QColor(0, 0, 0, 0));
+    p.setPen(Qt::NoPen);
+    p.setBrush(aura);
+    p.drawEllipse(c, R * 1.05, R * 1.05);
+
+    if (look == AvatarLook::CustomImage) {
+        const double rClip = R * 0.78 * std::clamp(breath, 0.96, 1.06);
+        const QRectF circle(c.x() - rClip, c.y() - rClip, rClip * 2.0, rClip * 2.0);
+        QPainterPath clipPath;
+        clipPath.addEllipse(circle);
+
+        p.save();
+        p.setClipPath(clipPath);
+        if (!customAvatar.isNull() && customAvatar.width() > 0 && customAvatar.height() > 0) {
+            const double imgW = customAvatar.width();
+            const double imgH = customAvatar.height();
+            const double scale = std::max(circle.width() / imgW, circle.height() / imgH);
+            const double drawW = imgW * scale;
+            const double drawH = imgH * scale;
+            const QRectF target(c.x() - drawW / 2.0, c.y() - drawH / 2.0, drawW, drawH);
+            p.drawPixmap(target, customAvatar, QRectF(0, 0, imgW, imgH));
+        } else {
+            QRadialGradient bg(c, rClip);
+            bg.setColorAt(0.0, withAlpha(primary, 0.35));
+            bg.setColorAt(1.0, withAlpha(secondary, 0.15));
+            p.fillRect(circle, bg);
+            p.setPen(QPen(withAlpha(Qt::white, 0.75), std::max(1.5, R * 0.03)));
+            p.setBrush(withAlpha(primary, 0.45));
+            p.drawEllipse(QPointF(c.x(), c.y() - rClip * 0.18), rClip * 0.26, rClip * 0.26);
+            p.drawEllipse(QPointF(c.x(), c.y() + rClip * 0.56), rClip * 0.50, rClip * 0.38);
+        }
+        p.restore();
+
+        // Luminous holographic framing ring around the custom portrait.
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(withAlpha(primary, 0.80 + level * 0.20), std::max(1.8, R * 0.035)));
+        p.drawEllipse(circle);
+        p.setPen(QPen(withAlpha(secondary, 0.45), std::max(1.0, R * 0.015)));
+        p.drawEllipse(circle.adjusted(-3.0, -3.0, 3.0, 3.0));
+        p.restore();
+        return;
+    }
+
+    if (look == AvatarLook::FemaleLight) {
+        // Ethereal light-form silhouette: soft glowing head, flowing light hair ribbons, draped shoulders.
+        p.translate(c);
+        p.scale(breath, breath);
+
+        for (int i = 0; i < 7; ++i) {
+            const double sway = std::sin(seconds * 1.4 + i * 0.7) * R * 0.05;
+            const double k = double(i) / 6.0;
+            QPainterPath hair;
+            hair.moveTo(-R * (0.14 + k * 0.18), -R * (0.48 - k * 0.04));
+            hair.cubicTo(-R * (0.55 + k * 0.12) + sway, -R * 0.12,
+                         -R * (0.62 - k * 0.08) - sway, R * 0.25,
+                         -R * (0.36 - k * 0.10), R * 0.56);
+            hair.moveTo(R * (0.10 + k * 0.12), -R * (0.45 - k * 0.05));
+            hair.cubicTo(R * (0.42 + k * 0.08) - sway, -R * 0.06,
+                         R * (0.46 + k * 0.05) + sway, R * 0.24,
+                         R * (0.54 - k * 0.06), R * 0.54);
+            QPen ribbon(withAlpha(mix(primary, secondary, k), 0.16 + 0.12 * (1.0 - k) + level * 0.18),
+                        std::max(1.2, R * (0.045 - k * 0.004)));
+            ribbon.setCapStyle(Qt::RoundCap);
+            p.setPen(ribbon);
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(hair);
+        }
+
+        QPainterPath torso;
+        torso.moveTo(-R * 0.62, R * 0.58);
+        torso.cubicTo(-R * 0.42, R * 0.18, -R * 0.16, R * 0.14, 0.0, R * 0.12);
+        torso.cubicTo(R * 0.18, R * 0.14, R * 0.44, R * 0.20, R * 0.60, R * 0.58);
+        torso.closeSubpath();
+        QRadialGradient torsoGrad(QPointF(0, R * 0.25), R * 0.65);
+        torsoGrad.setColorAt(0.0, withAlpha(Qt::white, 0.42 + level * 0.2));
+        torsoGrad.setColorAt(0.45, withAlpha(primary, 0.36));
+        torsoGrad.setColorAt(1.0, withAlpha(secondary, 0.0));
+        p.setPen(Qt::NoPen);
+        p.setBrush(torsoGrad);
+        p.drawPath(torso);
+
+        for (int s = 0; s < 3; ++s) {
+            QPainterPath fold;
+            const double dy = s * R * 0.08;
+            fold.moveTo(-R * 0.44, R * 0.34 + dy);
+            fold.cubicTo(-R * 0.12, R * 0.52 + dy, R * 0.18, R * 0.46 + dy, R * 0.46, R * 0.32 + dy);
+            p.setPen(QPen(withAlpha(Qt::white, 0.30 - s * 0.07 + level * 0.15), std::max(1.2, R * 0.018)));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(fold);
+        }
+
+        QRadialGradient headGrad(QPointF(R * 0.09, -R * 0.18), R * 0.34);
+        headGrad.setColorAt(0.0, withAlpha(Qt::white, 0.90));
+        headGrad.setColorAt(0.45, withAlpha(primary, 0.58));
+        headGrad.setColorAt(1.0, withAlpha(primary, 0.0));
+        p.setPen(Qt::NoPen);
+        p.setBrush(headGrad);
+        p.drawEllipse(QPointF(0.0, -R * 0.18), R * 0.24, R * 0.30);
+
+        for (int i = 0; i < 36; ++i) {
+            const double a = i * 2.39996 + seconds * 0.35;
+            const double rad = R * (0.30 + 0.56 * std::fmod(i * 0.6180339, 1.0));
+            const double alpha = 0.25 + 0.55 * std::pow(std::sin(seconds * 2.1 + i), 2.0);
+            p.setBrush(withAlpha(i % 3 == 0 ? Qt::white : (i % 2 ? primary : secondary), alpha));
+            const double sz = (i % 5 == 0) ? 2.2 : 1.3;
+            p.drawEllipse(QPointF(std::cos(a) * rad, std::sin(a) * rad * 0.9), sz, sz);
+        }
+    } else if (look == AvatarLook::MaleHologram) {
+        p.translate(c);
+        const double yaw = std::sin(seconds * 0.65) * 0.28;
+        const double cy = std::cos(yaw);
+        const double sy = std::sin(yaw);
+
+        const auto plot = [&](double x, double y, double z, double bright) {
+            const double rx = x * cy + z * sy;
+            const double rz = -x * sy + z * cy;
+            const double persp = 1.0 / (1.0 - rz * 0.28);
+            const double sx = rx * R * persp * breath;
+            const double sy2 = y * R * persp * breath;
+            const double depth = std::clamp(0.45 + rz * 0.55, 0.15, 1.0);
+            const double jitter = active ? (std::sin(seconds * 14.0 + x * 19.0 + y * 23.0) * level * 2.2) : 0.0;
+            const QColor col = mix(secondary, primary, depth);
+            p.setBrush(withAlpha(bright > 0.85 ? Qt::white : col, depth * (0.55 + 0.35 * bright + level * 0.25)));
+            const double pt = std::max(1.0, R * 0.011 * (0.7 + 0.6 * depth));
+            p.drawEllipse(QPointF(sx + jitter, sy2), pt, pt);
+        };
+
+        p.setPen(Qt::NoPen);
+        constexpr int kHeadPts = 260;
+        for (int i = 0; i < kHeadPts; ++i) {
+            const double v = 1.0 - 2.0 * (i + 0.5) / kHeadPts;
+            const double phi = std::acos(std::clamp(v, -1.0, 1.0));
+            const double theta = i * 2.39996323;
+            double x = std::sin(phi) * std::cos(theta) * 0.27;
+            const double y = -0.22 + std::cos(phi) * 0.33;
+            const double z = std::sin(phi) * std::sin(theta) * 0.28;
+            if (y > -0.10) x *= 0.86;
+            const double eyeBand = (y > -0.27 && y < -0.17 && z > 0.16) ? 0.95 : 0.5;
+            plot(x, y, z, eyeBand);
+        }
+        for (int i = 0; i < 160; ++i) {
+            const double u = double(i % 20) / 19.0;
+            const double row = double(i / 20) / 7.0;
+            const double y = 0.12 + row * 0.44;
+            const double width = 0.14 + std::pow(row, 0.72) * 0.52;
+            const double ang = (u - 0.5) * kPi;
+            const double x = std::sin(ang) * width;
+            const double z = std::cos(ang) * (0.14 + row * 0.12);
+            plot(x, y, z, row < 0.25 ? 0.7 : 0.45);
+        }
+
+        p.setPen(QPen(withAlpha(primary, 0.10 + level * 0.10), 1.0));
+        for (double y = -R * 0.60; y <= R * 0.60; y += 6.0) {
+            p.drawLine(QPointF(-R * 0.62, y), QPointF(R * 0.62, y));
+        }
+    }
+    p.restore();
+}
+
 void NexaCorePainter::paint(QPainter &p, const QRectF &rect, const CorePaint &paint, const CoreGeometry &geometry,
                             CoreNodes lit, double coreScale, std::span<const CoreLayer> layers) {
+    if (geometry.avatar != AvatarLook::Core) {
+        double level = 0.0;
+        double seconds = 0.0;
+        bool active = false;
+        for (const CoreLayer &layer : layers) {
+            level = std::max(level, layer.frame.tickSwell);
+            seconds = layer.frame.ringAngle / 5.0;
+            if (layer.mode != CoreMode::Idle && layer.mode != CoreMode::Offline) active = true;
+        }
+        const QPixmap custom = geometry.customAvatar ? *geometry.customAvatar : QPixmap{};
+        paintAvatar(p, rect, geometry.avatar, paint.accent, paint.act, level, seconds, active, custom);
+        return;
+    }
     const Geometry g = layout(rect, geometry);
     const std::unique_ptr<Shape> shape = shapeFor(g, paint, geometry);
     p.setRenderHint(QPainter::Antialiasing, true);

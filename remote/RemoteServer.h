@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Result.h"
+#include "core/config/Config.h"
 #include "remote/RemoteProtocol.h"
 #include "remote/RemoteRoutes.h"
 
@@ -75,6 +76,13 @@ public:
     QString problem() const { return problem_; }
     int clientCount() const;
 
+    // Bidirectional voice calling (In-App WebSocket/TLS + optional Twilio PSTN webhook).
+    void setCallConfig(const CallConfig &config) { callConfig_ = config; }
+    Result<QString> initiateCall(const QString &reason = {});
+    void endCall(const QString &reason = {});
+    bool isCallActive() const { return !activeCallId_.isEmpty(); }
+    QString activeCallId() const { return activeCallId_; }
+
     // The address a phone on the same network would use: Wi-Fi or Ethernet, never a container bridge.
     static QString lanAddress();
     // Pure: same-origin check for a WebSocket upgrade. A browser always sends Origin; a request
@@ -102,6 +110,7 @@ public slots:
 signals:
     void clientsChanged(int count);
     void runningChanged(bool running);
+    void callStateChanged(bool active, const QString &label);
 
 private:
     struct Speech {
@@ -119,6 +128,12 @@ private:
     QHttpServerResponse uploadRoute(const QHttpServerRequest &request);
     QHttpServerResponse staticFile(const QString &name) const;
     QHttpServerResponse speechRoute(const QString &file);
+    QHttpServerResponse twilioVoiceRoute(const QHttpServerRequest &request);
+    QHttpServerResponse twilioTurnRoute(const QHttpServerRequest &request);
+    void handleCallStart(RemoteSession *session);
+    void handleCallAccept(RemoteSession *session, const QString &callId);
+    void handleCallDecline(RemoteSession *session, const QString &callId);
+    void handleCallEnd(RemoteSession *session, const QString &callId);
     bool allowPairingAttempt(const QHostAddress &from);
     bool refuseWhenBusy(RemoteSession *session);
     void pruneSpeeches();
@@ -147,6 +162,10 @@ private:
     bool running_{false};
     bool busy_{false};
     quint64 generation_{0};                             // a stop() makes late callbacks stale
+    CallConfig callConfig_;
+    QString activeCallId_;
+    QPointer<RemoteSession> callSession_;
+    QString lastCallReply_;
 };
 
 } // namespace nexa

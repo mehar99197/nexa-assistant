@@ -20,6 +20,7 @@ endif()
 
 # The screens and what they need, as a library so the tests can drive them.
 add_library(nexa_phone_ui STATIC
+    CallPage.h CallPage.cc
     ChatPage.h ChatPage.cc
     LaunchIntent.h LaunchIntent.cc
     MessageDelegate.h MessageDelegate.cc
@@ -27,6 +28,7 @@ add_library(nexa_phone_ui STATIC
     PhoneSettings.h PhoneSettings.cc
     PhoneWindow.h PhoneWindow.cc
     Recorder.h Recorder.cc
+    RingtonePlayer.h RingtonePlayer.cc
     SpeechPlayer.h SpeechPlayer.cc
 )
 target_include_directories(nexa_phone_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${NEXA_ROOT}")

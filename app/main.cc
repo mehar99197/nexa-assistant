@@ -1,6 +1,7 @@
 #include "app/AppController.h"
 #include "app/GlobalShortcuts.h"
 #include "app/MainWindow.h"
+#include "app/MiniOverlayWindow.h"
 #include "app/PhoneLink.h"
 #include "app/RemoteAccess.h"
 #include "app/RemoteBridge.h"
@@ -26,9 +27,15 @@
 #include "core/policy/PanicController.h"
 #include "core/memory/MemoryStore.h"
 #include "core/memory/MemoryTools.h"
+#include "core/memory/VisualMemoryStore.h"
+#include "core/briefing/BriefingStore.h"
+#include "core/history/HistoryStore.h"
+#include "core/notes/NotesStore.h"
+#include "core/notes/NotesTools.h"
 #include "core/policy/PolicyEngine.h"
 #include "core/skills/SkillCatalog.h"
 #include "core/skills/SkillTools.h"
+#include "core/tools/FunctionTool.h"
 #include "core/tools/ToolExecutor.h"
 #include "core/tools/ToolRegistry.h"
 #include "system/SystemTools.h"
@@ -38,6 +45,7 @@
 #include "remote/PairingManager.h"
 #include "remote/RemoteServer.h"
 #include "remote/TlsIdentity.h"
+#include "remote/TwilioCallService.h"
 #include "system/android/AdbClient.h"
 #include "system/android/AdbDiscovery.h"
 #include "system/android/MdnsBrowser.h"
@@ -268,6 +276,10 @@ int main(int argc, char *argv[]) {
         u"screenshot"_s, u"Save a picture of the window to <file> once the start-up requests are done, then quit."_s,
         u"file"_s);
     parser.addOption(screenshotOption);
+    const QCommandLineOption screenshotMiniOption(
+        u"screenshot-mini"_s, u"Save a picture of the floating mini-overlay pill to <file>, then quit."_s,
+        u"file"_s);
+    parser.addOption(screenshotMiniOption);
     const QCommandLineOption sizeOption(
         u"size"_s, u"Open the window at <width>x<height> for this run (to see a design at a given size)."_s, u"size"_s);
     parser.addOption(sizeOption);
@@ -477,6 +489,15 @@ int main(int argc, char *argv[]) {
     MemoryStore memory;
     if (const Result<void> loaded = memory.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
     syncMemoryTools(tools, &memory, config.memory);
+    VisualMemoryStore visualMemory;
+    if (const Result<void> loaded = visualMemory.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    NotesStore notes;
+    if (const Result<void> loaded = notes.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    registerNotesTools(tools, &notes);
+    BriefingStore briefing;
+    if (const Result<void> loaded = briefing.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    HistoryStore history;
+    if (const Result<void> loaded = history.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
     SkillCatalog skills;
     syncSkillTools(tools, &skills, config.skills);
 
@@ -528,6 +549,49 @@ int main(int argc, char *argv[]) {
     RemoteBridge remoteBridge(&controller, &http, &sherpa);
     controller.setPhonePaired([&pairing] { return !pairing.devices().isEmpty(); });
     RemoteServer remote(&pairing, &remoteBridge, &tlsIdentity);
+    TwilioCallService twilio;
+    const auto initiatePhoneCall = [&remote, &twilio, &controller](const QString &reason,
+                                                                   std::function<void(Result<QString>)> done) {
+        const CallConfig &calls = controller.config().calls;
+        if (calls.inAppCallsEnabled && remote.isRunning() && remote.clientCount() > 0) {
+            const Result<QString> started = remote.initiateCall(reason);
+            if (started) {
+                done(QObject::tr("Ringing your paired phone in Nexa Phone (call %1).").arg(started.value()));
+                return;
+            }
+        }
+        if (calls.twilioEnabled && !calls.userPhoneNumber.isEmpty()) {
+            const QString token = QString::number(QDateTime::currentMSecsSinceEpoch());
+            twilio.placeCall(calls, calls.userPhoneNumber, token, [done = std::move(done)](Result<QString> sid) {
+                if (!sid) {
+                    done(sid.error());
+                } else {
+                    done(QObject::tr("Calling your phone number via Twilio (SID %1).").arg(sid.value()));
+                }
+            });
+            return;
+        }
+        done(Error{ErrorCode::NotFound,
+                   QObject::tr("No paired phone is online and Twilio PSTN is not configured. Open Settings → Remote.")});
+    };
+    tools.add(std::make_unique<FunctionTool>(
+        ToolSpec{.name = u"call_my_phone"_s,
+                 .description =
+                     u"Call the user's phone (rings Nexa Phone / Web Remote in-app, or dials their real phone number via Twilio)."_s,
+                 .parameters = schema::object(
+                     {{u"reason"_s, schema::string(u"Optional short reason shown on the incoming call screen"_s)}}),
+                 .mutating = true,
+                 .privileged = false},
+        [initiatePhoneCall](const QJsonObject &args, ITool::Done done) {
+            initiatePhoneCall(args.value(u"reason"_s).toString().trimmed(),
+                              [done = std::move(done)](Result<QString> res) {
+                                  if (!res) {
+                                      done(res.error());
+                                  } else {
+                                      done(ToolResult{.text = res.value()});
+                                  }
+                              });
+        }));
     // Away from home: Tailscale watched, the Cloudflare and ngrok tunnels run as Settings → Remote says (Pro / Team).
     RemoteAccess remoteAccess(&remote);
     remoteAccess.setEntitled(account.verifiedFeatures().awayFromHome);
@@ -582,6 +646,7 @@ int main(int argc, char *argv[]) {
     const auto applyRemote = [&remote, &remoteBridge, &remoteAccess, &phone, &controller](const Config &updated) {
         remoteBridge.applyConfig(controller.runtimeConfig());
         remoteAccess.apply(updated.remote);
+        remote.setCallConfig(updated.calls);
         if (!updated.remote.enabled) {
             remote.stop();
             return;
@@ -687,8 +752,21 @@ int main(int argc, char *argv[]) {
                                    .replyRunning = [&controller] { return controller.isBusy(); },
                                    .providersChanged = [&controller] { controller.reloadProviders(); },
                                    .account = &account,
-                                   .updater = &updater},
+                                   .updater = &updater,
+                                   .notes = &notes,
+                                   .briefing = &briefing,
+                                   .history = &history,
+                                   .visualMemory = &visualMemory,
+                                   .twilio = &twilio,
+                                   .callPhone = [&controller, initiatePhoneCall] {
+                                       initiatePhoneCall(QObject::tr("Voice call from Nexa PC"),
+                                                         [&controller](Result<QString> res) {
+                                                             controller.report(res ? res.value() : res.error().message,
+                                                                               !res.isOk());
+                                                         });
+                                   }},
                       AuditLog::defaultPath());
+    QObject::connect(&remote, &RemoteServer::callStateChanged, &window, &MainWindow::setCallActive);
     if (!runDesign.isEmpty() || !runPalette.isEmpty()) window.wear(runPalette, runDesign);
     const auto syncRemoteTheme = [&window, &remote] {
         remote.setTheme(remoteThemeStyle(window.theme(), window.design()));
@@ -820,6 +898,19 @@ int main(int argc, char *argv[]) {
     }
     if (!heard.isEmpty()) QTimer::singleShot(1500, runNext);
     if (steps.isEmpty() && !screenshotPath.isEmpty()) QTimer::singleShot(1500, runNext);
+    if (parser.isSet(screenshotMiniOption)) {
+        const QString miniPath = parser.value(screenshotMiniOption);
+        QTimer::singleShot(900, &window, [&window, miniPath] {
+            window.showFloating(true, false);
+            QTimer::singleShot(400, &window, [&window, miniPath] {
+                if (MiniOverlayWindow *mini = window.miniOverlay()) {
+                    const bool saved = mini->grab().save(miniPath);
+                    qCInfo(lcApp).noquote() << (saved ? u"Saved %1"_s.arg(miniPath) : u"Could not save %1"_s.arg(miniPath));
+                }
+                QCoreApplication::quit();
+            });
+        });
+    }
     if (parser.isSet(settingsShotsOption)) {
         const QString directory = parser.value(settingsShotsOption);
         // Quits once the pictures are taken: a slow start (loading a whisper model) must not cut them short.

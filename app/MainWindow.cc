@@ -11,17 +11,26 @@
 #include "app/AgentsRail.h"
 #include "app/AppController.h"
 #include "app/ChatView.h"
+#include "app/CircuitTracesWidget.h"
 #include "app/CoreCard.h"
 #include "app/MetricsTiles.h"
+#include "app/MiniOverlayWindow.h"
 #include "app/MissionBoard.h"
 #include "app/TaskListModel.h"
 #include "app/TaskStrip.h"
 #include "app/TaskTranscriptDrawer.h"
+#include "app/WaveformWidget.h"
+#include "app/WorldGlobeWidget.h"
 #include "app/GlobalShortcuts.h"
 #include "app/MicButton.h"
 #include "app/PhonePanel.h"
 #include "app/SettingsDialog.h"
+#include "core/briefing/BriefingStore.h"
+#include "core/history/HistoryStore.h"
+#include "core/memory/MemoryStore.h"
+#include "core/memory/VisualMemoryStore.h"
 #include "core/mission/MissionControl.h"
+#include "core/notes/NotesStore.h"
 #include "core/tools/ToolExecutor.h"
 #include "remote/RemoteServer.h"
 #include "system/android/AndroidDevice.h"
@@ -36,6 +45,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -47,6 +57,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -54,11 +65,13 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScreen>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -144,15 +157,19 @@ MainWindow::MainWindow(AppController *controller, ProviderRegistry *registry, To
     buildToolbar();
     buildCentral();
     buildMission();
+    buildHud();
     buildStatusBar();
     applyDesign(design_);
+    applyAvatarFromConfig();
     connectController();
     connectVoice();
     refreshTheme();
     showPolicy();
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow() {
+    delete miniOverlay_;
+}
 
 void MainWindow::buildToolbar() {
     QToolBar *toolbar = toolbar_ = addToolBar(tr("Main"));
@@ -288,8 +305,8 @@ void MainWindow::buildCentral() {
     QWidget *bar = inputBar_ = new QWidget(this);
     bar->setObjectName(u"inputBar"_s);
     auto *inputColumn = new QVBoxLayout(bar);
-    inputColumn->setContentsMargins(20, 12, 20, 14);
-    inputColumn->setSpacing(8);
+    inputColumn->setContentsMargins(10, 8, 10, 10);
+    inputColumn->setSpacing(6);
     // The files attached to the request being typed, one chip each, above the box; hidden without any.
     attachmentStrip_ = new QWidget(bar);
     attachmentStrip_->setObjectName(u"attachmentStrip"_s);
@@ -299,10 +316,6 @@ void MainWindow::buildCentral() {
     attachmentChips_->addStretch(1);
     attachmentStrip_->hide();
     inputColumn->addWidget(attachmentStrip_);
-    auto *inputRow = new QHBoxLayout;
-    inputRow->setContentsMargins(0, 0, 0, 0);
-    inputRow->setSpacing(10);
-    inputColumn->addLayout(inputRow);
     attachments_ = new AttachmentLoader(AttachmentLoader::defaultKeepDir(), this);
     setAcceptDrops(true);
     input_ = new QPlainTextEdit(bar);
@@ -312,7 +325,12 @@ void MainWindow::buildCentral() {
     input_->setFixedHeight(kInputHeight);
     input_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     input_->installEventFilter(this);
-    inputRow->addWidget(input_, 1);
+    inputColumn->addWidget(input_);
+
+    auto *inputRow = new QHBoxLayout;
+    inputRow->setContentsMargins(0, 0, 0, 0);
+    inputRow->setSpacing(6);
+    inputColumn->addLayout(inputRow);
 
     // Attach: files given with the request — pictures, text, documents — as to any agent. A drop on the window or a
     // paste of files or of a picture does the same.
@@ -358,11 +376,12 @@ void MainWindow::buildCentral() {
     seePhone->setShortcut(QKeySequence(u"Ctrl+Shift+P"_s));
     connect(seePhone, &QAction::triggered, this, [this] { controller_->askAboutPhone(input_->toPlainText()); });
     inputRow->addWidget(makeIconButton(NexaIcons::Kind::Phone, u"inputButton"_s, seePhone));
+    inputRow->addStretch(1);
 
     sendButton_ = new QPushButton(tr("Send"), bar);
     sendButton_->setObjectName(u"send"_s);
-    sendButton_->setMinimumWidth(84);
-    sendButton_->setFixedHeight(kInputHeight);
+    sendButton_->setMinimumWidth(72);
+    sendButton_->setFixedHeight(38);
     sendButton_->setCursor(Qt::PointingHandCursor);
     connect(sendButton_, &QPushButton::clicked, this, &MainWindow::sendOrStop);
     inputRow->addWidget(sendButton_);
@@ -397,10 +416,14 @@ void MainWindow::buildCentral() {
 // out of sight, the parts as cards. The pieces are built once; only their arrangement changes.
 void MainWindow::applyDesign(const DesignSpec &design) {
     design_ = design;
-    for (NexaCoreWidget *core : {presence_, statusCore_, coreCard_ ? coreCard_->core() : nullptr}) {
+    for (NexaCoreWidget *core : {presence_, hudCore_, statusCore_, coreCard_ ? coreCard_->core() : nullptr}) {
         if (core) core->setShape(design.shape);
     }
     if (micButton_) micButton_->setShape(design.shape);
+    if (hudMissionsBtn_) {
+        const QSignalBlocker block(hudMissionsBtn_);
+        hudMissionsBtn_->setChecked(design_.layout == WindowLayout::MissionControl);
+    }
     rebuildCentral();
     showCoreMode(controller_->coreMode());
 }
@@ -408,89 +431,103 @@ void MainWindow::applyDesign(const DesignSpec &design) {
 void MainWindow::rebuildCentral() {
     const WindowLayout layout = design_.layout;
     missionColumns_ = missionColumnsFor(width());
-    // A piece the new arrangement leaves out (Console has no header) must not go down with the
-    // old central widget: every piece is taken back first, and placed again below.
+    // Reclaim persistent pieces before swapping centralWidget so Qt never deletes them.
     for (QWidget *piece : std::initializer_list<QWidget *>{header_, chatView_, inputBar_, rail_, coreCard_, centreStack_,
-                                                           stream_, hardcoreBanner_}) {
-        if (piece->parentWidget() != this) piece->setParent(this);
+                                                           stream_, hardcoreBanner_, hudTopBar_, worldCard_,
+                                                           stageContainer_, rightHudCard_, nebulaRail_, pulseDock_}) {
+        if (piece && piece->parentWidget() != this) piece->setParent(this);
     }
     const bool mission = layout == WindowLayout::MissionControl;
-    for (QWidget *piece : std::initializer_list<QWidget *>{rail_, coreCard_, centreStack_, stream_}) piece->setVisible(false);
-    for (QWidget *piece : std::initializer_list<QWidget *>{header_, chatView_}) piece->setVisible(!mission);
+    const bool hud = !mission;
+    for (QWidget *piece : std::initializer_list<QWidget *>{rail_, coreCard_, centreStack_, stream_}) {
+        if (piece) piece->setVisible(false);
+    }
+    for (QWidget *piece : std::initializer_list<QWidget *>{hudTopBar_, worldCard_, stageContainer_, rightHudCard_,
+                                                           nebulaRail_, pulseDock_}) {
+        if (piece) piece->setVisible(false);
+    }
+    header_->setVisible(false);
+    chatView_->setVisible(true);
     inputBar_->setVisible(true);
-    auto *central = new BackdropWidget(this);     // the ground, wearing the theme's backdrop
+    chatView_->setMaximumWidth(QWIDGETSIZE_MAX);
+    inputBar_->setMaximumWidth(QWIDGETSIZE_MAX);
+
+    auto *central = new BackdropWidget(this);
     auto *column = new QVBoxLayout(central);
     column->setContentsMargins(0, 0, 0, 0);
     column->setSpacing(0);
 
-    // The header: beside the chat, or stacked and centred; its size by layout.
-    const bool stacked = layout == WindowLayout::Focus || layout == WindowLayout::Orb || layout == WindowLayout::Sidebar;
-    headerLayout_->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
-    headerLayout_->setAlignment(presence_, stacked ? Qt::AlignHCenter : Qt::AlignVCenter);
-    headerLayout_->setStretchFactor(titles_, stacked ? 0 : 1);
-    titles_->setSizePolicy(QSizePolicy::Preferred, stacked ? QSizePolicy::Maximum : QSizePolicy::Preferred);
-    headerLayout_->setContentsMargins(stacked ? QMargins(24, 24, 24, 12) : QMargins(24, 12, 24, 12));
-    stateTitle_->setAlignment(stacked ? Qt::AlignHCenter : Qt::AlignLeft);
-    stateHint_->setAlignment(stacked ? Qt::AlignHCenter : Qt::AlignLeft);
-    stateTitle_->setObjectName(layout == WindowLayout::Orb ? u"orbTitle"_s : u"stateTitle"_s);
-    repolish(stateTitle_);
-    int diameter = 88;
-    switch (layout) {
-    case WindowLayout::Focus: diameter = 160; break;
-    case WindowLayout::Orb: diameter = 240; break;
-    case WindowLayout::Sidebar: diameter = 140; break;
-    case WindowLayout::Dashboard: diameter = 96; break;
-    case WindowLayout::Bottom: diameter = 72; break;
-    default: break;
+    column->addWidget(hardcoreBanner_);
+    if (hudTopBar_) {
+        column->addWidget(hudTopBar_);
+        hudTopBar_->setVisible(true);
     }
-    presence_->setDiameter(diameter);
-    header_->setVisible(layout != WindowLayout::Console && layout != WindowLayout::MissionControl);
-    header_->setMaximumWidth(layout == WindowLayout::Sidebar ? 300 : QWIDGETSIZE_MAX);
-    header_->setMinimumWidth(layout == WindowLayout::Sidebar ? 240 : 0);
-    header_->setProperty("tile", layout == WindowLayout::Dashboard);
-    repolish(header_);
 
-    // Centred layouts keep the conversation to a readable column.
-    const int maxWidth = layout == WindowLayout::Focus ? 820 : layout == WindowLayout::Orb ? 760 : QWIDGETSIZE_MAX;
-    chatView_->setMaximumWidth(maxWidth);
-    inputBar_->setMaximumWidth(maxWidth);
-    chatView_->setProperty("tile", layout == WindowLayout::Dashboard);
-    repolish(chatView_);
-    input_->setPlaceholderText(layout == WindowLayout::Console ? tr("› type a request  (Enter to send)")
-                               : maxWidth < 900                ? tr("Type a request…")
-                                                               : tr("Type a request…  (Enter to send, Shift+Enter for a new line)"));
+    if (hud) {
+        // Place chatView_ + inputBar_ inside the VOICE tab of rightHudCard_.
+        if (voiceTabHost_) {
+            if (!voiceTabHost_->layout()) {
+                auto *vl = new QVBoxLayout(voiceTabHost_);
+                vl->setContentsMargins(0, 0, 0, 0);
+                vl->setSpacing(0);
+            }
+            auto *vl = static_cast<QVBoxLayout *>(voiceTabHost_->layout());
+            vl->addWidget(chatView_, 1);
+            vl->addWidget(inputBar_);
+        }
+        auto *body = new QHBoxLayout;
+        body->setContentsMargins(14, 12, 14, 12);
+        body->setSpacing(12);
+        worldCard_->setMaximumWidth(300);
+        worldCard_->setMinimumWidth(235);
+        rightHudCard_->setMaximumWidth(420);
+        rightHudCard_->setMinimumWidth(300);
 
-    const auto centred = [](QWidget *widget) {
-        auto *row = new QHBoxLayout;
-        row->setContentsMargins(0, 0, 0, 0);
-        row->addStretch();
-        row->addWidget(widget, 1);
-        row->addStretch();
-        return row;
-    };
-    const auto tile = [central](QWidget *widget) {
-        auto *frame = new ChromeFrame(central);     // a card, in the theme's chrome
-        frame->setObjectName(u"tile"_s);
-        auto *inside = new QVBoxLayout(frame);
-        inside->setContentsMargins(6, 6, 6, 6);
-        inside->addWidget(widget);
-        return frame;
-    };
-
-    column->addWidget(hardcoreBanner_);     // every design: what hardcore mode holds is never out of sight
-
-    switch (layout) {
-    case WindowLayout::Studio:
-    case WindowLayout::Bottom:
-        column->addWidget(header_);
-        column->addWidget(chatView_, 1);
-        column->addWidget(inputBar_);
-        break;
-    case WindowLayout::MissionControl: {
-        // The agents | the core card, the board (or a task) and the input | the live activity.
-        // As many columns as the width holds: below kThreeColumns the agents go (each board row names its agent),
-        // below kTwoColumns the live activity too (a question then opens as a dialog). The side columns take their
-        // share of the width, never a fixed minimum, so the window can always be made narrower.
+        switch (layout) {
+        case WindowLayout::Halo:
+            body->addWidget(worldCard_, 0);
+            body->addWidget(stageContainer_, 1);
+            body->addWidget(rightHudCard_, 0);
+            worldCard_->show();
+            stageContainer_->show();
+            rightHudCard_->show();
+            break;
+        case WindowLayout::Nebula:
+            body->addWidget(nebulaRail_, 0);
+            body->addWidget(stageContainer_, 1);
+            body->addWidget(rightHudCard_, 0);
+            nebulaRail_->show();
+            stageContainer_->show();
+            rightHudCard_->show();
+            break;
+        case WindowLayout::Pulse: {
+            auto *leftCol = new QVBoxLayout;
+            leftCol->setContentsMargins(0, 0, 0, 0);
+            leftCol->setSpacing(10);
+            leftCol->addWidget(stageContainer_, 1);
+            leftCol->addWidget(pulseDock_, 0);
+            body->addLayout(leftCol, 1);
+            body->addWidget(rightHudCard_, 0);
+            stageContainer_->show();
+            pulseDock_->show();
+            rightHudCard_->show();
+            break;
+        }
+        case WindowLayout::Eclipse:
+            // Mirrored HUD: Voice/Notes/History left, Core Stage center, Your World right.
+            body->addWidget(rightHudCard_, 0);
+            body->addWidget(stageContainer_, 1);
+            body->addWidget(worldCard_, 0);
+            rightHudCard_->show();
+            stageContainer_->show();
+            worldCard_->show();
+            break;
+        case WindowLayout::MissionControl:
+            break;
+        }
+        column->addLayout(body, 1);
+    } else {
+        // Multi-agent Mission Control room: Agents rail | Core card & Mission board | Live activity.
         auto *row = new QHBoxLayout;
         row->setContentsMargins(12, 12, 12, 0);
         row->setSpacing(12);
@@ -514,76 +551,28 @@ void MainWindow::rebuildCentral() {
         centreStack_->show();
         rail_->setVisible(missionColumns_ >= 3);
         stream_->setVisible(missionColumns_ >= 2);
-        break;
     }
-    case WindowLayout::Focus:
-    case WindowLayout::Orb:
-        column->addWidget(header_);
-        column->addLayout(centred(chatView_), 1);
-        column->addLayout(centred(inputBar_));
-        break;
-    case WindowLayout::Console:
-        column->addWidget(chatView_, 1);
-        column->addWidget(inputBar_);
-        break;
-    case WindowLayout::Sidebar: {
-        auto *row = new QHBoxLayout;
-        row->setContentsMargins(0, 0, 0, 0);
-        row->setSpacing(0);
-        row->addWidget(header_);
-        auto *right = new QVBoxLayout;
-        right->setContentsMargins(0, 0, 0, 0);
-        right->setSpacing(0);
-        right->addWidget(chatView_, 1);
-        right->addWidget(inputBar_);
-        row->addLayout(right, 1);
-        column->addLayout(row, 1);
-        break;
-    }
-    case WindowLayout::Dashboard:
-        column->setContentsMargins(12, 12, 12, 12);
-        column->setSpacing(12);
-        column->addWidget(tile(header_));
-        column->addWidget(tile(chatView_), 1);
-        column->addWidget(tile(inputBar_));
-        break;
-    }
-    // The pieces have moved into the new central widget; the old one, empty now, goes with it.
+
     setCentralWidget(central);
     showHardcore();
 
-    // The Actions panel: on a side, along the bottom, or out of sight until asked (Ctrl+L).
-    const Qt::DockWidgetArea area = (layout == WindowLayout::Console || layout == WindowLayout::Bottom)
-                                        ? Qt::BottomDockWidgetArea
-                                        : layout == WindowLayout::Sidebar ? Qt::LeftDockWidgetArea : Qt::RightDockWidgetArea;
     removeDockWidget(actionLog_);
-    addDockWidget(area, actionLog_);
-    // Mission Control has its own live activity: the Actions panel stays out of the way there.
-    const bool shown = !(layout == WindowLayout::Focus || layout == WindowLayout::Orb || mission);
-    actionLog_->setVisible(shown);
-    if (area == Qt::BottomDockWidgetArea) {
-        resizeDocks({actionLog_}, {180}, Qt::Vertical);
-    } else {
-        resizeDocks({actionLog_}, {340}, Qt::Horizontal);
-    }
+    addDockWidget(Qt::RightDockWidgetArea, actionLog_);
+    actionLog_->setVisible(false);
+    resizeDocks({actionLog_}, {340}, Qt::Horizontal);
 
-    // The Phone panel: on the right, outside the Actions panel when that is there too; in view
-    // while a phone is connected.
     removeDockWidget(phonePanel_);
     addDockWidget(Qt::RightDockWidgetArea, phonePanel_);
-    if (shown && area == Qt::RightDockWidgetArea) splitDockWidget(actionLog_, phonePanel_, Qt::Horizontal);
     showPhonePanel(phonePanel_->isConnected());
 
-    // Console: the state lives in the status line.
-    statusCore_->setVisible(layout == WindowLayout::Console);
-    statusState_->setVisible(layout == WindowLayout::Console);
+    statusCore_->setVisible(false);
+    statusState_->setVisible(false);
 
     for (QAction *action : missionBar_) action->setVisible(mission);
-    // The control room's top bar is full: the shortcut stays in the tooltip.
     stopAllButton_->setText(mission || compactBar_ ? tr("Stop all") : tr("Stop all · Ctrl+Alt+Esc"));
-    modelCombo_->setMinimumContentsLength(mission ? 12 : 18);
+    modelCombo_->setMinimumContentsLength(mission ? 12 : 16);
     for (QAction *action : chatBar_) action->setVisible(!mission);
-    fitTimer_.start();      // the pills that fit, for this design
+    fitTimer_.start();
     if (mission) {
         clock_.start();
         centreStack_->setCurrentWidget(board_);
@@ -875,11 +864,24 @@ void MainWindow::connectController() {
             [this](const QString &text, const QString &source, const QString &attachments) {
                 chatView_->addUserMessage(text, source, attachments);
                 input_->clear();
+                lastUserPrompt_ = text;
+                currentReplyBuffer_.clear();
+                if (stageTranscript_) stageTranscript_->setText(tr("You: %1").arg(text.left(120)));
             });
-    connect(controller_, &AppController::replyStarted, this, [this] { chatView_->beginAssistantMessage(); });
+    connect(controller_, &AppController::replyStarted, this, [this] {
+        chatView_->beginAssistantMessage();
+        currentReplyBuffer_.clear();
+    });
     connect(controller_, &AppController::replyRoute, chatView_, &ChatView::setReplyRoute);
     connect(controller_, &AppController::replyVia, chatView_, &ChatView::setReplyVia);
-    connect(controller_, &AppController::replyDelta, chatView_, &ChatView::appendAssistantDelta);
+    connect(controller_, &AppController::replyDelta, this, [this](const QString &delta) {
+        chatView_->appendAssistantDelta(delta);
+        currentReplyBuffer_ += delta;
+        if (stageTranscript_) {
+            const QString preview = currentReplyBuffer_.trimmed().simplified();
+            stageTranscript_->setText(preview.size() > 140 ? preview.left(139) + u"…"_s : preview);
+        }
+    });
     connect(controller_, &AppController::replyNotice, chatView_, &ChatView::addNotice);
     connect(controller_, &AppController::replyAction, chatView_, &ChatView::addAction);
     connect(controller_, &AppController::replyFinished, this, [this](FinishReason reason, bool empty) {
@@ -893,6 +895,20 @@ void MainWindow::connectController() {
         } else if (empty) {
             chatView_->addNotice(tr("(empty reply)"));
         }
+        const QString replyText = currentReplyBuffer_.trimmed();
+        if (!replyText.isEmpty()) {
+            if (status_.history) {
+                const QString title = lastUserPrompt_.isEmpty() ? tr("Voice session") : lastUserPrompt_.left(48);
+                status_.history->saveSession(
+                    title, {{u"user"_s, lastUserPrompt_, u"pc"_s}, {u"assistant"_s, replyText, u"pc"_s}});
+                refreshHistoryTab();
+            }
+            if (floating_ && miniOverlay_) {
+                miniOverlay_->showQuickReply(controller_->config().character.customName, replyText);
+            }
+        }
+        refreshNotesTab();
+        refreshMemoryDrawer();
     });
     connect(controller_, &AppController::replyFailed, this, [this](const QString &message) {
         chatView_->endAssistantMessage();
@@ -907,6 +923,7 @@ void MainWindow::connectController() {
     connect(controller_, &AppController::coreModeChanged, this, &MainWindow::showCoreMode);
     connect(controller_, &AppController::litNodesChanged, this, [this](unsigned nodes) {
         presence_->setLitNodes(nodes);
+        if (hudCore_) hudCore_->setLitNodes(nodes);
         coreCard_->core()->setLitNodes(nodes);
     });
     connect(controller_, &AppController::lastHeardChanged, coreCard_, &CoreCard::setLastHeard);
@@ -918,6 +935,13 @@ void MainWindow::connectController() {
     connect(controller_, &AppController::configChanged, this, [this](const Config &updated) {
         showPolicy();
         if (status_.phone) showPhone(status_.phone->currentDescription());
+        const ThemePack pack = NexaThemes::resolve(updated.ui.theme);
+        if (pack.id != pack_.id) {
+            pack_ = pack;
+            NexaTheme::apply(qApp, pack_.tokens, pack_.style, design_, pack_.chrome);
+            refreshTheme();
+            emit visualChanged();
+        }
         // A new design: the pieces move, and the sheet is cut to its corners and type.
         const DesignSpec design = NexaDesigns::resolve(updated.ui.design);
         if (design.id != design_.id) {
@@ -926,6 +950,17 @@ void MainWindow::connectController() {
             refreshTheme();
             emit visualChanged();
         }
+        applyAvatarFromConfig();
+        if (hudHotkeyKey_) hudHotkeyKey_->setText(updated.ui.pushToTalkKey);
+        if (hudHandsFreeBtn_) {
+            const QSignalBlocker b(hudHandsFreeBtn_);
+            hudHandsFreeBtn_->setChecked(updated.voice.wakeWord);
+        }
+        if (miniOverlay_) {
+            miniOverlay_->setHotkeyBadge(tr("Hold %1").arg(updated.ui.pushToTalkKey));
+            miniOverlay_->setHandsFree(updated.voice.wakeWord);
+        }
+        refreshSettingsQuickHub();
     });
 
     connect(executor_, &ToolExecutor::actionStarted, this,
@@ -946,6 +981,9 @@ void MainWindow::connectVoice() {
     if (!voice) return;
     connect(voice, &VoicePipeline::levelChanged, this, [this](double level) {
         presence_->setLevel(level);
+        if (hudCore_) hudCore_->setLevel(level);
+        if (waveform_) waveform_->setLevel(level);
+        if (miniOverlay_) miniOverlay_->setLevel(level);
         coreCard_->core()->setLevel(level);
         coreCard_->pushLevel(level);
         rail_->pushVoiceLevel(int(level * 100));
@@ -986,6 +1024,30 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
 void MainWindow::showCoreMode(CoreMode mode) {
     presence_->setMode(mode);
+    if (hudCore_) hudCore_->setMode(mode);
+    if (waveform_) waveform_->setMode(mode);
+    if (miniOverlay_) {
+        miniOverlay_->setCoreMode(mode);
+        miniOverlay_->setStatusLine(u"%1 · %2"_s.arg(controller_->config().character.customName, titleFor(mode)));
+    }
+    if (hudVoicePill_) {
+        hudVoicePill_->setText(u"● %1"_s.arg(titleFor(mode).toUpper()));
+        const QString prop = mode == CoreMode::Idle      ? u"idle"_s
+                           : mode == CoreMode::Thinking  ? u"think"_s
+                           : mode == CoreMode::Offline   ? u"error"_s
+                                                         : u"active"_s;
+        hudVoicePill_->setProperty("mode", prop);
+        repolish(hudVoicePill_);
+    }
+    if (stageStateLabel_) {
+        stageStateLabel_->setText(titleFor(mode).toUpper());
+        stageStateLabel_->setStyleSheet(u"color: %1;"_s.arg(presence_->colorFor(mode).name()));
+    }
+    if (talkPill_) {
+        const bool active = mode == CoreMode::Listening || mode == CoreMode::Speaking;
+        talkPill_->setProperty("active", active);
+        repolish(talkPill_);
+    }
     if (coreCard_) {
         coreCard_->core()->setMode(mode);
         coreCard_->setState(titleFor(mode), hintFor(mode));
@@ -1175,6 +1237,10 @@ void MainWindow::refreshTheme() {
     const ThemePack next = NexaThemes::nextInCategory(pack_);
     themeAction_->setToolTip(next.id == pack_.id ? pack_.name
                                                  : tr("%1 · %2 — next: %3").arg(pack_.name, pack_.category, next.name));
+    if (globe_) globe_->setAccent(tokens.idle, tokens.think);
+    if (waveform_) waveform_->setColors(tokens.idle, tokens.think);
+    if (circuitStage_) circuitStage_->setThemeColors(tokens.idle, tokens.think, tokens.line);
+    if (miniOverlay_) miniOverlay_->setAccent(tokens.idle, tokens.think);
     // The stylesheet has set the core's colours by now; the title takes the state's.
     showCoreMode(controller_->coreMode());
 }
@@ -1767,6 +1833,738 @@ void MainWindow::refreshSendButton() {
     sendButton_->setText(stop ? tr("Stop") : tr("Send"));
     sendButton_->setProperty("busy", stop);
     repolish(sendButton_);
+}
+
+void MainWindow::buildHud() {
+    const Config &cfg = controller_->config();
+
+    // 1. Top Compact Floating HUD Bar
+    auto *bar = new QFrame(this);
+    bar->setObjectName(u"topCompactBar"_s);
+    hudTopBar_ = bar;
+    auto *bl = new QHBoxLayout(bar);
+    bl->setContentsMargins(14, 6, 14, 6);
+    bl->setSpacing(10);
+
+    auto *badge = new QLabel(u"N"_s, bar);
+    badge->setObjectName(u"brandBadge"_s);
+    badge->setAlignment(Qt::AlignCenter);
+    badge->setFixedSize(26, 26);
+    bl->addWidget(badge);
+
+    auto *title = new QLabel(tr("Nexa · Mission Control"), bar);
+    title->setObjectName(u"appTitle"_s);
+    bl->addWidget(title);
+
+    hudVoicePill_ = new QLabel(tr("● READY"), bar);
+    hudVoicePill_->setObjectName(u"voiceStatusPill"_s);
+    bl->addWidget(hudVoicePill_);
+
+    auto *hkFrame = new QFrame(bar);
+    hkFrame->setObjectName(u"hotkeyBadge"_s);
+    auto *hkl = new QHBoxLayout(hkFrame);
+    hkl->setContentsMargins(8, 3, 8, 3);
+    hkl->setSpacing(6);
+    auto *holdLbl = new QLabel(tr("Hold"), hkFrame);
+    holdLbl->setObjectName(u"mutedCaption"_s);
+    hudHotkeyKey_ = new QLabel(cfg.ui.pushToTalkKey, hkFrame);
+    hudHotkeyKey_->setObjectName(u"hotkeyKey"_s);
+    auto *speakLbl = new QLabel(tr("to speak"), hkFrame);
+    speakLbl->setObjectName(u"mutedCaption"_s);
+    hkl->addWidget(holdLbl);
+    hkl->addWidget(hudHotkeyKey_);
+    hkl->addWidget(speakLbl);
+    bl->addWidget(hkFrame);
+
+    bl->addStretch(1);
+
+    hudHandsFreeBtn_ = new QPushButton(tr("Hands-Free"), bar);
+    hudHandsFreeBtn_->setObjectName(u"topChip"_s);
+    hudHandsFreeBtn_->setCheckable(true);
+    hudHandsFreeBtn_->setChecked(cfg.voice.wakeWord);
+    hudHandsFreeBtn_->setCursor(Qt::PointingHandCursor);
+    connect(hudHandsFreeBtn_, &QPushButton::toggled, this, [this](bool on) {
+        Config next = controller_->config();
+        if (next.voice.wakeWord == on) return;
+        next.voice.wakeWord = on;
+        controller_->updateConfig(next);
+    });
+    bl->addWidget(hudHandsFreeBtn_);
+
+    hudCallBtn_ = new QPushButton(tr("Call Phone"), bar);
+    hudCallBtn_->setObjectName(u"topChip"_s);
+    hudCallBtn_->setCursor(Qt::PointingHandCursor);
+    hudCallBtn_->setToolTip(tr("Call your paired Android phone (In-App) or real phone number (Twilio)"));
+    connect(hudCallBtn_, &QPushButton::clicked, this, [this] {
+        if (status_.callPhone) {
+            status_.callPhone();
+        } else {
+            openSettings(tr("Remote"));
+        }
+    });
+    bl->addWidget(hudCallBtn_);
+
+    hudFloatBtn_ = new QPushButton(tr("Mini Overlay"), bar);
+    hudFloatBtn_->setObjectName(u"topChip"_s);
+    hudFloatBtn_->setCursor(Qt::PointingHandCursor);
+    hudFloatBtn_->setToolTip(tr("Switch to compact floating desktop pill"));
+    connect(hudFloatBtn_, &QPushButton::clicked, this, [this] { showFloating(true, true); });
+    bl->addWidget(hudFloatBtn_);
+
+    hudMissionsBtn_ = new QPushButton(tr("Agents Room"), bar);
+    hudMissionsBtn_->setObjectName(u"topChip"_s);
+    hudMissionsBtn_->setCheckable(true);
+    hudMissionsBtn_->setChecked(design_.layout == WindowLayout::MissionControl);
+    hudMissionsBtn_->setCursor(Qt::PointingHandCursor);
+    hudMissionsBtn_->setToolTip(tr("Toggle between Mission Control HUD and Multi-Agent Mission Board"));
+    connect(hudMissionsBtn_, &QPushButton::toggled, this, [this](bool on) {
+        Config next = controller_->config();
+        next.ui.design = on ? u"agents"_s : (pack_.id.isEmpty() ? u"halo"_s : pack_.id);
+        controller_->updateConfig(next);
+    });
+    bl->addWidget(hudMissionsBtn_);
+
+    auto *accountChip = new QPushButton(tr("Account"), bar);
+    accountChip->setObjectName(u"topChip"_s);
+    accountChip->setCursor(Qt::PointingHandCursor);
+    connect(accountChip, &QPushButton::clicked, this, [this] { openSettings(tr("Account")); });
+    bl->addWidget(accountChip);
+
+    // 2. Left Panel: "Your World" Daily Briefing + 3D Dotted Earth Globe
+    worldCard_ = new QFrame(this);
+    worldCard_->setObjectName(u"hudCard"_s);
+    auto *wl = new QVBoxLayout(worldCard_);
+    wl->setContentsMargins(14, 14, 14, 14);
+    wl->setSpacing(10);
+
+    auto *worldHead = new QHBoxLayout;
+    auto *worldTag = new QLabel(tr("YOUR WORLD"), worldCard_);
+    worldTag->setObjectName(u"sectionTag"_s);
+    auto *refreshBriefBtn = new QPushButton(tr("Refresh"), worldCard_);
+    refreshBriefBtn->setObjectName(u"topChip"_s);
+    refreshBriefBtn->setCursor(Qt::PointingHandCursor);
+    connect(refreshBriefBtn, &QPushButton::clicked, this, [this] {
+        controller_->submit(
+            tr("Give me a concise 3-topic daily briefing for Your World right now (title and 1-sentence summary each)."));
+        refreshBriefing();
+    });
+    worldHead->addWidget(worldTag);
+    worldHead->addStretch(1);
+    worldHead->addWidget(refreshBriefBtn);
+    wl->addLayout(worldHead);
+
+    globe_ = new WorldGlobeWidget(worldCard_);
+    globe_->setFixedHeight(168);
+    wl->addWidget(globe_);
+
+    briefingList_ = new QWidget(worldCard_);
+    auto *blist = new QVBoxLayout(briefingList_);
+    blist->setContentsMargins(0, 0, 0, 0);
+    blist->setSpacing(8);
+    wl->addWidget(briefingList_, 1);
+    refreshBriefing();
+
+    // 3. Center Stage: Wired PCB Circuit Stage + Inline Core System Drawers
+    stageContainer_ = new QWidget(this);
+    auto *scl = new QVBoxLayout(stageContainer_);
+    scl->setContentsMargins(0, 0, 0, 0);
+    scl->setSpacing(0);
+    centerViewStack_ = new QStackedWidget(stageContainer_);
+    scl->addWidget(centerViewStack_, 1);
+
+    // Page 0: Wired PCB Circuit Stage
+    circuitStage_ = new CircuitTracesWidget(centerViewStack_);
+    auto *chamber = new QFrame(circuitStage_);
+    chamber->setObjectName(u"coreChamber"_s);
+    auto *chl = new QVBoxLayout(chamber);
+    chl->setContentsMargins(16, 16, 16, 16);
+    chl->setSpacing(10);
+
+    hudCore_ = new NexaCoreWidget(chamber);
+    hudCore_->setDiameter(188);
+    hudCore_->setShowNodes(true);
+    hudCore_->setShape(design_.shape);
+    chl->addWidget(hudCore_, 0, Qt::AlignHCenter);
+
+    waveform_ = new WaveformWidget(chamber);
+    waveform_->setFixedSize(220, 32);
+    chl->addWidget(waveform_, 0, Qt::AlignHCenter);
+
+    stageStateLabel_ = new QLabel(tr("READY"), chamber);
+    stageStateLabel_->setObjectName(u"stageStateLabel"_s);
+    stageStateLabel_->setAlignment(Qt::AlignCenter);
+    chl->addWidget(stageStateLabel_);
+
+    stageTranscript_ = new QLabel(tr("Hold %1 or tap Talk to speak with %2.")
+                                      .arg(cfg.ui.pushToTalkKey, cfg.character.customName),
+                                  chamber);
+    stageTranscript_->setObjectName(u"stageTranscript"_s);
+    stageTranscript_->setAlignment(Qt::AlignCenter);
+    stageTranscript_->setWordWrap(true);
+    chl->addWidget(stageTranscript_);
+
+    talkPill_ = new QPushButton(tr("Hold to Talk"), chamber);
+    talkPill_->setObjectName(u"talkPill"_s);
+    talkPill_->setCursor(Qt::PointingHandCursor);
+    connect(talkPill_, &QPushButton::pressed, this, [this] {
+        if (VoicePipeline *v = controller_->voice()) v->startListening(true);
+    });
+    connect(talkPill_, &QPushButton::released, this, [this] {
+        if (VoicePipeline *v = controller_->voice()) v->releaseHold();
+    });
+    chl->addWidget(talkPill_, 0, Qt::AlignHCenter);
+
+    circuitStage_->setCenterWidget(chamber);
+    connect(circuitStage_, &CircuitTracesWidget::moduleClicked, this, [this](const QString &moduleId) {
+        if (moduleId == u"memory"_s) {
+            openHudSection(2);
+        } else if (moduleId == u"skills"_s) {
+            openHudSection(3);
+        } else if (moduleId == u"character"_s) {
+            openHudSection(1);
+        } else if (moduleId == u"settings"_s) {
+            openHudSection(4);
+        }
+    });
+    centerViewStack_->addWidget(circuitStage_);
+
+    const auto makeDrawerHeader = [this](QWidget *parent, const QString &tag, const QString &subtitle) {
+        auto *row = new QHBoxLayout;
+        auto *back = new QPushButton(tr("← Core"), parent);
+        back->setObjectName(u"topChip"_s);
+        back->setCursor(Qt::PointingHandCursor);
+        connect(back, &QPushButton::clicked, this, [this] { openHudSection(0); });
+        auto *t = new QLabel(tag, parent);
+        t->setObjectName(u"sectionTag"_s);
+        auto *s = new QLabel(subtitle, parent);
+        s->setObjectName(u"mutedCaption"_s);
+        row->addWidget(back);
+        row->addSpacing(8);
+        row->addWidget(t);
+        row->addWidget(s);
+        row->addStretch(1);
+        return row;
+    };
+
+    // Page 1: CHARACTER drawer (Personas, Avatar Looks + Custom Avatar Import, 4 Mission Control Themes)
+    auto *charCard = new QFrame(centerViewStack_);
+    charCard->setObjectName(u"hudCard"_s);
+    auto *charLay = new QVBoxLayout(charCard);
+    charLay->setContentsMargins(16, 16, 16, 16);
+    charLay->setSpacing(12);
+    charLay->addLayout(makeDrawerHeader(charCard, tr("CHARACTER"), tr("Persona, Avatar & Mission Control Theme")));
+
+    auto *personaTag = new QLabel(tr("PERSONA"), charCard);
+    personaTag->setObjectName(u"sectionTag"_s);
+    charLay->addWidget(personaTag);
+    auto *personaRow = new QHBoxLayout;
+    for (const auto &[id, label] : std::initializer_list<std::pair<QString, QString>>{
+             {u"assistant"_s, tr("Assistant")},
+             {u"mentor"_s, tr("Mentor")},
+             {u"best_friend"_s, tr("Best Friend")},
+             {u"custom"_s, tr("Custom")},
+         }) {
+        auto *btn = new QPushButton(label, charCard);
+        btn->setObjectName(u"personaCard"_s);
+        btn->setCheckable(true);
+        btn->setAutoExclusive(true);
+        btn->setChecked(cfg.character.persona == id);
+        btn->setCursor(Qt::PointingHandCursor);
+        connect(btn, &QPushButton::clicked, this, [this, id] {
+            Config next = controller_->config();
+            next.character.persona = id;
+            controller_->updateConfig(next);
+        });
+        personaRow->addWidget(btn);
+    }
+    charLay->addLayout(personaRow);
+
+    auto *avatarTag = new QLabel(tr("AVATAR & CUSTOM PORTRAIT"), charCard);
+    avatarTag->setObjectName(u"sectionTag"_s);
+    charLay->addWidget(avatarTag);
+    auto *avatarRow = new QHBoxLayout;
+    for (const auto &[id, label] : std::initializer_list<std::pair<QString, QString>>{
+             {u"core"_s, tr("Orbital Core")},
+             {u"female_light"_s, tr("Female Light")},
+             {u"male_hologram"_s, tr("Male Hologram")},
+             {u"custom"_s, tr("Custom Image")},
+         }) {
+        auto *btn = new QPushButton(label, charCard);
+        btn->setObjectName(u"personaCard"_s);
+        btn->setCheckable(true);
+        btn->setAutoExclusive(true);
+        btn->setChecked(cfg.character.avatarLook == id);
+        btn->setCursor(Qt::PointingHandCursor);
+        connect(btn, &QPushButton::clicked, this, [this, id] {
+            if (id == u"custom"_s && controller_->config().character.customAvatarPath.isEmpty()) {
+                importCustomAvatar();
+                return;
+            }
+            Config next = controller_->config();
+            next.character.avatarLook = id;
+            controller_->updateConfig(next);
+        });
+        avatarRow->addWidget(btn);
+    }
+    charLay->addLayout(avatarRow);
+
+    auto *importRow = new QHBoxLayout;
+    auto *importBtn = new QPushButton(tr("Import Custom Avatar…"), charCard);
+    importBtn->setObjectName(u"topChip"_s);
+    importBtn->setCursor(Qt::PointingHandCursor);
+    connect(importBtn, &QPushButton::clicked, this, &MainWindow::importCustomAvatar);
+    auto *clearBtn = new QPushButton(tr("Clear Custom Avatar"), charCard);
+    clearBtn->setObjectName(u"topChip"_s);
+    clearBtn->setCursor(Qt::PointingHandCursor);
+    connect(clearBtn, &QPushButton::clicked, this, [this] {
+        Config next = controller_->config();
+        next.character.customAvatarPath.clear();
+        if (next.character.avatarLook == u"custom"_s) next.character.avatarLook = u"core"_s;
+        controller_->updateConfig(next);
+    });
+    charAvatarPathLabel_ = new QLabel(charCard);
+    charAvatarPathLabel_->setObjectName(u"mutedCaption"_s);
+    importRow->addWidget(importBtn);
+    importRow->addWidget(clearBtn);
+    importRow->addWidget(charAvatarPathLabel_, 1);
+    charLay->addLayout(importRow);
+
+    auto *themeTag = new QLabel(tr("MISSION CONTROL THEMES"), charCard);
+    themeTag->setObjectName(u"sectionTag"_s);
+    charLay->addWidget(themeTag);
+    auto *themeRow = new QHBoxLayout;
+    for (const ThemePack &pack : NexaThemes::all()) {
+        auto *sw = new QPushButton(pack.name, charCard);
+        sw->setObjectName(u"themeSwatch"_s);
+        sw->setCheckable(true);
+        sw->setAutoExclusive(true);
+        sw->setChecked(pack.id == pack_.id);
+        sw->setCursor(Qt::PointingHandCursor);
+        sw->setToolTip(pack.blurb);
+        connect(sw, &QPushButton::clicked, this, [this, id = pack.id] {
+            Config next = controller_->config();
+            next.ui.theme = id;
+            next.ui.design = id;
+            controller_->updateConfig(next);
+        });
+        themeRow->addWidget(sw);
+    }
+    charLay->addLayout(themeRow);
+    charLay->addStretch(1);
+    centerViewStack_->addWidget(charCard);
+
+    // Page 2: MEMORY drawer
+    auto *memCard = new QFrame(centerViewStack_);
+    memCard->setObjectName(u"hudCard"_s);
+    auto *memLay = new QVBoxLayout(memCard);
+    memLay->setContentsMargins(16, 16, 16, 16);
+    memLay->setSpacing(10);
+    memLay->addLayout(makeDrawerHeader(memCard, tr("MEMORY"), tr("Remembered facts & preferences")));
+
+    visualMemCount_ = new QLabel(memCard);
+    visualMemCount_->setObjectName(u"mutedCaption"_s);
+    memLay->addWidget(visualMemCount_);
+
+    memoryList_ = new QListWidget(memCard);
+    memoryList_->setObjectName(u"hudList"_s);
+    memLay->addWidget(memoryList_, 1);
+
+    auto *memAddRow = new QHBoxLayout;
+    memoryInput_ = new QLineEdit(memCard);
+    memoryInput_->setPlaceholderText(tr("Add a fact for Nexa to remember…"));
+    auto *memAddBtn = new QPushButton(tr("Remember"), memCard);
+    memAddBtn->setObjectName(u"topChip"_s);
+    auto *memDelBtn = new QPushButton(tr("Remove"), memCard);
+    memDelBtn->setObjectName(u"topChip"_s);
+    connect(memAddBtn, &QPushButton::clicked, this, [this] {
+        const QString fact = memoryInput_->text().trimmed();
+        if (fact.isEmpty() || !status_.memory) return;
+        if (const auto res = status_.memory->remember(fact, u"asked"_s); !res) {
+            showStatus(res.error().message, true);
+        }
+        memoryInput_->clear();
+        refreshMemoryDrawer();
+    });
+    connect(memDelBtn, &QPushButton::clicked, this, [this] {
+        if (!status_.memory || !memoryList_->currentItem()) return;
+        const QString id = memoryList_->currentItem()->data(Qt::UserRole).toString();
+        if (const auto res = status_.memory->forget(id.isEmpty() ? memoryList_->currentItem()->text() : id); !res) {
+            showStatus(res.error().message, true);
+        }
+        refreshMemoryDrawer();
+    });
+    memAddRow->addWidget(memoryInput_, 1);
+    memAddRow->addWidget(memAddBtn);
+    memAddRow->addWidget(memDelBtn);
+    memLay->addLayout(memAddRow);
+    centerViewStack_->addWidget(memCard);
+
+    // Page 3: SKILLS drawer
+    auto *skillsCard = new QFrame(centerViewStack_);
+    skillsCard->setObjectName(u"hudCard"_s);
+    auto *skLay = new QVBoxLayout(skillsCard);
+    skLay->setContentsMargins(16, 16, 16, 16);
+    skLay->setSpacing(10);
+    skLay->addLayout(makeDrawerHeader(skillsCard, tr("SKILLS"), tr("Everyday PC capabilities")));
+
+    auto *skGrid = new QGridLayout;
+    skGrid->setSpacing(8);
+    const struct SkillToggleSpec {
+        QString label;
+        bool SkillsConfig::*member;
+    } specs[] = {
+        {tr("Launch Apps"), &SkillsConfig::launchApps},
+        {tr("Media Control"), &SkillsConfig::mediaControl},
+        {tr("Quick Web Search"), &SkillsConfig::webSearch},
+        {tr("System Checks"), &SkillsConfig::systemChecks},
+        {tr("Phone && Calls"), &SkillsConfig::phoneCalls},
+        {tr("Screen Awareness"), &SkillsConfig::screenAwareness},
+        {tr("Files && Office"), &SkillsConfig::filesOffice},
+        {tr("Admin Commands"), &SkillsConfig::adminCommands},
+    };
+    int idx = 0;
+    for (const SkillToggleSpec &sp : specs) {
+        auto *cb = new QCheckBox(sp.label, skillsCard);
+        cb->setObjectName(u"skillToggle"_s);
+        cb->setChecked(cfg.skills.*(sp.member));
+        connect(cb, &QCheckBox::toggled, this, [this, member = sp.member](bool on) {
+            Config next = controller_->config();
+            next.skills.*member = on;
+            controller_->updateConfig(next);
+        });
+        skGrid->addWidget(cb, idx / 2, idx % 2);
+        ++idx;
+    }
+    skLay->addLayout(skGrid);
+    auto *openSkillsBtn = new QPushButton(tr("Manage All Skills & MCP Connectors…"), skillsCard);
+    openSkillsBtn->setObjectName(u"topChip"_s);
+    connect(openSkillsBtn, &QPushButton::clicked, this, [this] { openSettings(tr("Skills")); });
+    skLay->addWidget(openSkillsBtn, 0, Qt::AlignLeft);
+    skLay->addStretch(1);
+    centerViewStack_->addWidget(skillsCard);
+
+    // Page 4: SETTINGS Quick Hub (links straight to Account, Providers, Voice, Remote & Calls, General)
+    auto *setCard = new QFrame(centerViewStack_);
+    setCard->setObjectName(u"hudCard"_s);
+    auto *setLay = new QVBoxLayout(setCard);
+    setLay->setContentsMargins(16, 16, 16, 16);
+    setLay->setSpacing(10);
+    setLay->addLayout(makeDrawerHeader(setCard, tr("SETTINGS"), tr("Account, Providers, Voice & Phone Calls")));
+
+    settingsSummaryLabel_ = new QLabel(setCard);
+    settingsSummaryLabel_->setObjectName(u"hudTile"_s);
+    settingsSummaryLabel_->setWordWrap(true);
+    setLay->addWidget(settingsSummaryLabel_);
+
+    auto *setGrid = new QGridLayout;
+    setGrid->setSpacing(8);
+    const QList<std::pair<QString, QString>> shortcutsList = {
+        {tr("Account && Licence"), tr("Account")},
+        {tr("AI Providers (50+ && Sign-In)"), tr("Providers")},
+        {tr("Voice && Wake Word"), tr("Voice")},
+        {tr("Phone Remote && Calls"), tr("Remote")},
+        {tr("Mission Agents"), tr("Mission")},
+        {tr("General && Avatar"), tr("General")},
+    };
+    for (int i = 0; i < shortcutsList.size(); ++i) {
+        auto *b = new QPushButton(shortcutsList.at(i).first, setCard);
+        b->setObjectName(u"quickPrompt"_s);
+        b->setCursor(Qt::PointingHandCursor);
+        const QString tab = shortcutsList.at(i).second;
+        connect(b, &QPushButton::clicked, this, [this, tab] { openSettings(tab); });
+        setGrid->addWidget(b, i / 2, i % 2);
+    }
+    setLay->addLayout(setGrid);
+    setLay->addStretch(1);
+    centerViewStack_->addWidget(setCard);
+    refreshSettingsQuickHub();
+
+    // 4. Right Panel: VOICE | NOTES | HISTORY
+    rightHudCard_ = new QFrame(this);
+    rightHudCard_->setObjectName(u"hudCard"_s);
+    auto *rl = new QVBoxLayout(rightHudCard_);
+    rl->setContentsMargins(10, 10, 10, 10);
+    rl->setSpacing(8);
+
+    auto *tabRow = new QHBoxLayout;
+    tabRow->setSpacing(4);
+    rightTabStack_ = new QStackedWidget(rightHudCard_);
+    const QStringList tabs = {tr("VOICE"), tr("NOTES"), tr("HISTORY")};
+    for (int i = 0; i < tabs.size(); ++i) {
+        auto *tb = new QPushButton(tabs.at(i), rightHudCard_);
+        tb->setObjectName(u"panelTab"_s);
+        tb->setCheckable(true);
+        tb->setAutoExclusive(true);
+        tb->setChecked(i == 0);
+        tb->setCursor(Qt::PointingHandCursor);
+        connect(tb, &QPushButton::clicked, this, [this, i] {
+            rightTabStack_->setCurrentIndex(i);
+            if (i == 1) refreshNotesTab();
+            if (i == 2) refreshHistoryTab();
+        });
+        tabRow->addWidget(tb);
+    }
+    tabRow->addStretch(1);
+    rl->addLayout(tabRow);
+    rl->addWidget(rightTabStack_, 1);
+
+    // Tab 0: VOICE (chatView_ + inputBar_ reparented here in rebuildCentral)
+    voiceTabHost_ = new QWidget(rightTabStack_);
+    rightTabStack_->addWidget(voiceTabHost_);
+
+    // Tab 1: NOTES
+    auto *notesPage = new QWidget(rightTabStack_);
+    auto *nl = new QVBoxLayout(notesPage);
+    nl->setContentsMargins(0, 0, 0, 0);
+    nl->setSpacing(8);
+    notesList_ = new QListWidget(notesPage);
+    notesList_->setObjectName(u"hudList"_s);
+    nl->addWidget(notesList_, 1);
+    auto *nRow = new QHBoxLayout;
+    noteInput_ = new QLineEdit(notesPage);
+    noteInput_->setPlaceholderText(tr("Quick note…"));
+    auto *nAdd = new QPushButton(tr("Add"), notesPage);
+    nAdd->setObjectName(u"topChip"_s);
+    auto *nDel = new QPushButton(tr("Delete"), notesPage);
+    nDel->setObjectName(u"topChip"_s);
+    connect(nAdd, &QPushButton::clicked, this, [this] {
+        const QString body = noteInput_->text().trimmed();
+        if (body.isEmpty() || !status_.notes) return;
+        if (const auto res = status_.notes->add(body, true); !res) showStatus(res.error().message, true);
+        noteInput_->clear();
+        refreshNotesTab();
+    });
+    connect(nDel, &QPushButton::clicked, this, [this] {
+        if (!status_.notes || !notesList_->currentItem()) return;
+        if (const auto res = status_.notes->remove(notesList_->currentItem()->data(Qt::UserRole).toString()); !res) {
+            showStatus(res.error().message, true);
+        }
+        refreshNotesTab();
+    });
+    nRow->addWidget(noteInput_, 1);
+    nRow->addWidget(nAdd);
+    nRow->addWidget(nDel);
+    nl->addLayout(nRow);
+    rightTabStack_->addWidget(notesPage);
+
+    // Tab 2: HISTORY
+    auto *histPage = new QWidget(rightTabStack_);
+    auto *hl = new QVBoxLayout(histPage);
+    hl->setContentsMargins(0, 0, 0, 0);
+    hl->setSpacing(8);
+    historySearch_ = new QLineEdit(histPage);
+    historySearch_->setPlaceholderText(tr("Search history…"));
+    connect(historySearch_, &QLineEdit::textChanged, this, &MainWindow::refreshHistoryTab);
+    hl->addWidget(historySearch_);
+    historyList_ = new QListWidget(histPage);
+    historyList_->setObjectName(u"hudList"_s);
+    hl->addWidget(historyList_, 1);
+    rightTabStack_->addWidget(histPage);
+
+    // 5. Nebula Left Icon Rail & Pulse Bottom Dock (used in Nebula / Pulse layouts)
+    nebulaRail_ = new QFrame(this);
+    nebulaRail_->setObjectName(u"hudCard"_s);
+    nebulaRail_->setFixedWidth(74);
+    auto *nrl = new QVBoxLayout(nebulaRail_);
+    nrl->setContentsMargins(6, 10, 6, 10);
+    nrl->setSpacing(8);
+    for (const auto &[label, pageIdx] : std::initializer_list<std::pair<QString, int>>{
+             {tr("Core"), 0}, {tr("Char"), 1}, {tr("Mem"), 2}, {tr("Skill"), 3}, {tr("Set"), 4}}) {
+        auto *rb = new QPushButton(label, nebulaRail_);
+        rb->setObjectName(u"dockCard"_s);
+        rb->setCursor(Qt::PointingHandCursor);
+        connect(rb, &QPushButton::clicked, this, [this, pageIdx] { openHudSection(pageIdx); });
+        nrl->addWidget(rb);
+    }
+    nrl->addStretch(1);
+
+    pulseDock_ = new QWidget(this);
+    auto *pdl = new QHBoxLayout(pulseDock_);
+    pdl->setContentsMargins(0, 0, 0, 0);
+    pdl->setSpacing(8);
+    for (const auto &[label, pageIdx] : std::initializer_list<std::pair<QString, int>>{
+             {tr("CHARACTER"), 1}, {tr("MEMORY"), 2}, {tr("SKILLS"), 3}, {tr("SETTINGS"), 4}}) {
+        auto *db = new QPushButton(label, pulseDock_);
+        db->setObjectName(u"dockCard"_s);
+        db->setCursor(Qt::PointingHandCursor);
+        connect(db, &QPushButton::clicked, this, [this, pageIdx] { openHudSection(pageIdx); });
+        pdl->addWidget(db, 1);
+    }
+
+    // 6. Floating Frameless Mini-Overlay Window
+    miniOverlay_ = new MiniOverlayWindow(nullptr);
+    miniOverlay_->setHotkeyBadge(tr("Hold %1").arg(cfg.ui.pushToTalkKey));
+    miniOverlay_->setHandsFree(cfg.voice.wakeWord);
+    connect(miniOverlay_, &MiniOverlayWindow::talkPressed, this, [this] {
+        if (VoicePipeline *v = controller_->voice()) v->startListening(true);
+    });
+    connect(miniOverlay_, &MiniOverlayWindow::talkReleased, this, [this] {
+        if (VoicePipeline *v = controller_->voice()) v->releaseHold();
+    });
+    connect(miniOverlay_, &MiniOverlayWindow::handsFreeToggled, this, [this](bool on) {
+        Config next = controller_->config();
+        if (next.voice.wakeWord == on) return;
+        next.voice.wakeWord = on;
+        controller_->updateConfig(next);
+    });
+    connect(miniOverlay_, &MiniOverlayWindow::callPhoneClicked, this, [this] {
+        if (status_.callPhone) status_.callPhone();
+    });
+    connect(miniOverlay_, &MiniOverlayWindow::expandRequested, this, [this] { showFloating(false, true); });
+
+    refreshMemoryDrawer();
+    refreshNotesTab();
+    refreshHistoryTab();
+}
+
+void MainWindow::applyAvatarFromConfig() {
+    const CharacterConfig &ch = controller_->config().character;
+    const AvatarLook look = ch.avatarLook == u"female_light"_s  ? AvatarLook::FemaleLight
+                          : ch.avatarLook == u"male_hologram"_s ? AvatarLook::MaleHologram
+                          : ch.avatarLook == u"custom"_s        ? AvatarLook::CustomImage
+                                                                : AvatarLook::Core;
+    for (NexaCoreWidget *core : {presence_, hudCore_, coreCard_ ? coreCard_->core() : nullptr}) {
+        if (!core) continue;
+        core->setCustomAvatarPath(ch.customAvatarPath);
+        core->setAvatarLook(look);
+    }
+    if (miniOverlay_) {
+        miniOverlay_->setCustomAvatarPath(ch.customAvatarPath);
+        miniOverlay_->setAvatarLook(look);
+    }
+    if (charAvatarPathLabel_) {
+        charAvatarPathLabel_->setText(ch.customAvatarPath.isEmpty()
+                                          ? tr("No custom image imported")
+                                          : QFileInfo(ch.customAvatarPath).fileName());
+    }
+}
+
+void MainWindow::importCustomAvatar() {
+    const QString file = QFileDialog::getOpenFileName(
+        this, tr("Import Custom Avatar Image"), QDir::homePath(),
+        tr("Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"));
+    if (file.isEmpty()) return;
+    Config next = controller_->config();
+    next.character.customAvatarPath = file;
+    next.character.avatarLook = u"custom"_s;
+    controller_->updateConfig(next);
+    applyAvatarFromConfig();
+}
+
+void MainWindow::refreshBriefing() {
+    if (!briefingList_) return;
+    auto *lay = qobject_cast<QVBoxLayout *>(briefingList_->layout());
+    if (!lay) return;
+    while (QLayoutItem *item = lay->takeAt(0)) {
+        if (QWidget *w = item->widget()) w->deleteLater();
+        delete item;
+    }
+    QList<BriefingPick> picks;
+    if (status_.briefing) {
+        picks = status_.briefing->current().picks;
+    } else {
+        picks = BriefingStore::defaultBriefing().picks;
+    }
+    for (const BriefingPick &pick : picks) {
+        QString label = u"%1\n%2"_s.arg(pick.title, pick.summary);
+        label.replace(u'&', u"&&"_s);
+        auto *btn = new QPushButton(label, briefingList_);
+        btn->setObjectName(u"briefingPick"_s);
+        btn->setCursor(Qt::PointingHandCursor);
+        const QString prompt = pick.prompt.isEmpty() ? pick.title : pick.prompt;
+        connect(btn, &QPushButton::clicked, this, [this, prompt] { controller_->submit(prompt); });
+        lay->addWidget(btn);
+    }
+    lay->addStretch(1);
+}
+
+void MainWindow::refreshMemoryDrawer() {
+    if (!memoryList_) return;
+    memoryList_->clear();
+    if (status_.memory) {
+        for (const MemoryEntry &entry : status_.memory->entries()) {
+            auto *it = new QListWidgetItem(entry.text, memoryList_);
+            it->setData(Qt::UserRole, entry.id);
+        }
+    }
+    if (visualMemCount_) {
+        const int count = status_.visualMemory ? int(status_.visualMemory->items().size()) : 0;
+        visualMemCount_->setText(tr("Visual Memories captured: %1").arg(count));
+    }
+}
+
+void MainWindow::refreshNotesTab() {
+    if (!notesList_ || !status_.notes) return;
+    notesList_->clear();
+    for (const NoteItem &n : status_.notes->items()) {
+        auto *it = new QListWidgetItem(u"%1 %2"_s.arg(n.done ? u"☑"_s : u"☐"_s, n.text), notesList_);
+        it->setData(Qt::UserRole, n.id);
+    }
+}
+
+void MainWindow::refreshHistoryTab() {
+    if (!historyList_ || !status_.history) return;
+    historyList_->clear();
+    const QString query = historySearch_ ? historySearch_->text().trimmed().toLower() : QString();
+    for (const HistorySession &s : status_.history->sessions()) {
+        const QString preview = s.messages.isEmpty() ? s.title : s.messages.last().text.left(72);
+        if (!query.isEmpty() && !s.title.toLower().contains(query) && !preview.toLower().contains(query)) continue;
+        historyList_->addItem(u"[%1] %2 — %3"_s.arg(s.updatedAt.toLocalTime().toString(u"HH:mm"_s),
+                                                    s.title.left(40), preview));
+    }
+}
+
+void MainWindow::refreshSettingsQuickHub() {
+    if (!settingsSummaryLabel_) return;
+    const Config &c = controller_->config();
+    const QString plan = status_.account ? status_.account->plan().toUpper() : tr("FREE");
+    const QString prov = controller_->providerName().isEmpty() ? tr("None") : controller_->providerName();
+    const QString model = controller_->currentModel().isEmpty() ? tr("default") : controller_->currentModel();
+    settingsSummaryLabel_->setText(
+        tr("Account Plan: %1\nActive Provider: %2 (%3)\nTheme: %4 · Avatar: %5\nPhone Calling: %6")
+            .arg(plan, prov, model, pack_.name, c.character.avatarLook,
+                 c.calls.twilioEnabled ? tr("In-App + Twilio PSTN") : tr("In-App WebSocket/TLS")));
+}
+
+void MainWindow::openHudSection(int pageIndex) {
+    if (!centerViewStack_) return;
+    centerViewStack_->setCurrentIndex(std::clamp(pageIndex, 0, centerViewStack_->count() - 1));
+    if (pageIndex == 2) refreshMemoryDrawer();
+    if (pageIndex == 4) refreshSettingsQuickHub();
+}
+
+void MainWindow::showFloating(bool floating, bool persist) {
+    floating_ = floating;
+    if (persist) {
+        Config next = controller_->config();
+        if (next.ui.floating != floating) {
+            next.ui.floating = floating;
+            controller_->updateConfig(next);
+        }
+    }
+    if (!miniOverlay_) return;
+    if (floating) {
+        hide();
+        miniOverlay_->repositionDefault();
+        miniOverlay_->show();
+        miniOverlay_->raise();
+    } else {
+        miniOverlay_->hide();
+        show();
+        raise();
+        activateWindow();
+    }
+}
+
+bool MainWindow::isFloating() const {
+    return floating_;
+}
+
+void MainWindow::setCallActive(bool active, const QString &label) {
+    if (miniOverlay_) miniOverlay_->setCallActive(active, label);
+    if (hudCallBtn_) {
+        hudCallBtn_->setText(active ? tr("● In Call") : tr("Call Phone"));
+    }
 }
 
 } // namespace nexa

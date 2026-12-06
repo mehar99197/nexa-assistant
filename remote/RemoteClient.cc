@@ -499,6 +499,42 @@ bool RemoteClient::answer(quint64 id, bool allow) {
     return true;
 }
 
+bool RemoteClient::startCall() {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callStart()));
+    return true;
+}
+
+bool RemoteClient::acceptCall(const QString &callId) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callAccept(callId)));
+    return true;
+}
+
+bool RemoteClient::declineCall(const QString &callId) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callDecline(callId)));
+    return true;
+}
+
+bool RemoteClient::endCall(const QString &callId) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callEnd(callId)));
+    return true;
+}
+
+bool RemoteClient::sendCallAudioDone(const QString &callId) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callAudioDone(callId)));
+    return true;
+}
+
+bool RemoteClient::setCallMuted(const QString &callId, bool muted) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callMute(callId, muted)));
+    return true;
+}
+
 void RemoteClient::fetch(const QString &path, std::function<void(Result<QByteArray>)> done) {
     QNetworkRequest request{QUrl(current().url(path))};
     request.setRawHeader("ngrok-skip-browser-warning", "1");

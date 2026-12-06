@@ -72,6 +72,11 @@ add_library(nexa_core STATIC
     intent/PhoneIntents.h intent/PhoneIntents.cc
     memory/MemoryStore.h memory/MemoryStore.cc
     memory/MemoryTools.h memory/MemoryTools.cc
+    memory/VisualMemoryStore.h memory/VisualMemoryStore.cc
+    notes/NotesStore.h notes/NotesStore.cc
+    notes/NotesTools.h notes/NotesTools.cc
+    briefing/BriefingStore.h briefing/BriefingStore.cc
+    history/HistoryStore.h history/HistoryStore.cc
     mcp/McpClient.h mcp/McpClient.cc
     mcp/McpConnectors.h mcp/McpConnectors.cc
     mcp/McpTransport.h mcp/McpTransport.cc

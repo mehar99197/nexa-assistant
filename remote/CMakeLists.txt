@@ -13,6 +13,7 @@ add_library(nexa_remote STATIC
     RemoteServer.h RemoteServer.cc
     RemoteSession.h RemoteSession.cc
     TlsIdentity.h TlsIdentity.cc
+    TwilioCallService.h TwilioCallService.cc
 )
 
 # The page, built in: the server hands out these files and nothing from the disk. The icon is the

@@ -172,16 +172,50 @@ struct MissionConfig {
     bool operator==(const MissionConfig &) const = default;
 };
 
-// Settings → General → Appearance, and the toolbar's palette button. Every theme is dark; "system",
-// "dark" and "light" (from when there was a light look) mean Nexa's own.
+// Settings → General → Appearance, and the toolbar's palette button. Every theme is a dark
+// Mission Control look ("halo", "nebula", "pulse", "eclipse").
 struct UiConfig {
-    QString theme{QStringLiteral("system")};    // a theme pack's id, or system | dark | light = Nexa's own
-    QString design{QStringLiteral("mission")};  // one of ui/NexaDesigns: the shape of everything else
+    QString theme{QStringLiteral("halo")};       // Mission Control theme: halo | nebula | pulse | eclipse
+    QString design{QStringLiteral("halo")};      // Mission Control layout: halo | nebula | pulse | eclipse | agents
+    bool floating{false};                        // compact top-bar / mini-overlay mode
+    bool startWithWindows{false};                // launch automatically on Windows sign-in
+    QString pushToTalkKey{QStringLiteral("`")};  // push-to-talk badge label
 
     QJsonObject toJson() const;
     static UiConfig fromJson(const QJsonObject &json);
 
     bool operator==(const UiConfig &) const = default;
+};
+
+// Character & persona card (Assistant, Mentor, Best Friend, Custom) + avatar look / custom portrait import.
+struct CharacterConfig {
+    QString persona{QStringLiteral("assistant")};   // assistant | mentor | best_friend | custom
+    QString customName{QStringLiteral("Nexa")};
+    QString customPrompt;
+    QString avatarLook{QStringLiteral("core")};     // core | female_light | male_hologram | custom
+    QString customAvatarPath;                       // local image path (PNG/JPG/WebP) imported by user
+
+    QJsonObject toJson() const;
+    static CharacterConfig fromJson(const QJsonObject &json);
+
+    bool operator==(const CharacterConfig &) const = default;
+};
+
+// Bidirectional voice calling: In-App WebSocket/TLS calls (PC <-> Android/Web Remote) + optional Twilio PSTN.
+struct CallConfig {
+    bool inAppCallsEnabled{true};
+    bool autoRingPhone{true};
+    bool twilioEnabled{false};
+    QString twilioAccountSid;
+    QString twilioAuthToken;
+    QString twilioFromNumber;
+    QString userPhoneNumber;
+    QString publicWebhookUrl;
+
+    QJsonObject toJson() const;
+    static CallConfig fromJson(const QJsonObject &json);
+
+    bool operator==(const CallConfig &) const = default;
 };
 
 // Settings → Browser: Playwright, which Nexa installs and runs, works in the user's own Chrome (its
@@ -210,10 +244,18 @@ struct MemoryConfig {
     bool operator==(const MemoryConfig &) const = default;
 };
 
-// Settings → Skills: instructions for particular jobs, loaded by the model when one fits.
+// Settings → Skills: instructions for particular jobs, plus quick everyday PC capability toggles.
 struct SkillsConfig {
     bool enabled{true};
     QStringList disabled;   // skill names left out
+    bool launchApps{true};
+    bool mediaControl{true};
+    bool webSearch{true};
+    bool systemChecks{true};
+    bool phoneCalls{true};
+    bool screenAwareness{true};
+    bool filesOffice{true};
+    bool adminCommands{true};
 
     QJsonObject toJson() const;
     static SkillsConfig fromJson(const QJsonObject &json);
@@ -255,6 +297,8 @@ struct Config {
     RemoteConfig remote;
     AgentConfig agent;
     UiConfig ui;
+    CharacterConfig character;
+    CallConfig calls;
     McpConfig mcp;
     BrowserConfig browser;
     MemoryConfig memory;

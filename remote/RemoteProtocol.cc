@@ -111,6 +111,24 @@ std::optional<ClientMessage> decode(QByteArrayView frame) {
         parsed.type = ClientMessage::Type::Answer;
         parsed.id = quint64(number);
         parsed.allow = allow.toBool();
+    } else if (type == u"call_start") {
+        parsed.type = ClientMessage::Type::CallStart;
+    } else if (type == u"call_accept") {
+        parsed.type = ClientMessage::Type::CallAccept;
+        parsed.callId = object.value(u"callId"_s).toString();
+    } else if (type == u"call_decline") {
+        parsed.type = ClientMessage::Type::CallDecline;
+        parsed.callId = object.value(u"callId"_s).toString();
+    } else if (type == u"call_end") {
+        parsed.type = ClientMessage::Type::CallEnd;
+        parsed.callId = object.value(u"callId"_s).toString();
+    } else if (type == u"call_audio_done") {
+        parsed.type = ClientMessage::Type::CallAudioDone;
+        parsed.callId = object.value(u"callId"_s).toString();
+    } else if (type == u"call_mute") {
+        parsed.type = ClientMessage::Type::CallMute;
+        parsed.callId = object.value(u"callId"_s).toString();
+        parsed.muted = object.value(u"muted"_s).toBool();
     } else {
         return std::nullopt;
     }
@@ -194,6 +212,26 @@ QByteArray settled(quint64 id, bool allowed) {
     return message(u"settled"_s, {{u"id"_s, qint64(id)}, {u"allow"_s, allowed}});
 }
 
+QByteArray callIncoming(const QString &callId, const QString &caller, const QString &reason) {
+    QJsonObject fields{{u"callId"_s, callId}, {u"caller"_s, caller}};
+    if (!reason.isEmpty()) fields.insert(u"reason"_s, reason);
+    return message(u"call_incoming"_s, fields);
+}
+
+QByteArray callAccepted(const QString &callId) {
+    return message(u"call_accepted"_s, {{u"callId"_s, callId}});
+}
+
+QByteArray callEnded(const QString &callId, const QString &reason) {
+    QJsonObject fields{{u"callId"_s, callId}};
+    if (!reason.isEmpty()) fields.insert(u"reason"_s, reason);
+    return message(u"call_ended"_s, fields);
+}
+
+QByteArray callState(const QString &callId, const QString &state) {
+    return message(u"call_state"_s, {{u"callId"_s, callId}, {u"state"_s, state}});
+}
+
 std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     QJsonParseError error{};
     const QJsonDocument document = QJsonDocument::fromJson(frame.toByteArray(), &error);
@@ -208,6 +246,8 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
         {u"error"_s, Type::Error},       {u"pong"_s, Type::Pong},         {u"state"_s, Type::State},
         {u"lock"_s, Type::Lock},         {u"approval"_s, Type::Approval}, {u"settled"_s, Type::Settled},
         {u"routes"_s, Type::Routes},     {u"theme"_s, Type::Theme},
+        {u"call_incoming"_s, Type::CallIncoming}, {u"call_accepted"_s, Type::CallAccepted},
+        {u"call_ended"_s, Type::CallEnded},       {u"call_state"_s, Type::CallState},
     };
     const auto type = types.constFind(object.value(u"t"_s).toString());
     if (type == types.cend()) return std::nullopt;
@@ -219,6 +259,9 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     parsed.attachments = object.value(u"attachments"_s).toString();
     parsed.device = object.value(u"device"_s).toString();
     parsed.reason = object.value(u"reason"_s).toString();
+    parsed.callId = object.value(u"callId"_s).toString();
+    parsed.caller = object.value(u"caller"_s).toString();
+    parsed.callState = object.value(u"state"_s).toString();
     parsed.url = object.value(u"url"_s).toString();
     parsed.code = object.value(u"code"_s).toString();
     parsed.version = object.value(u"version"_s).toInt();
@@ -262,6 +305,30 @@ QByteArray unlock() {
 
 QByteArray answer(quint64 id, bool allow) {
     return message(u"answer"_s, {{u"id"_s, qint64(id)}, {u"allow"_s, allow}});
+}
+
+QByteArray callStart() {
+    return message(u"call_start"_s);
+}
+
+QByteArray callAccept(const QString &callId) {
+    return message(u"call_accept"_s, {{u"callId"_s, callId}});
+}
+
+QByteArray callDecline(const QString &callId) {
+    return message(u"call_decline"_s, {{u"callId"_s, callId}});
+}
+
+QByteArray callEnd(const QString &callId) {
+    return message(u"call_end"_s, {{u"callId"_s, callId}});
+}
+
+QByteArray callAudioDone(const QString &callId) {
+    return message(u"call_audio_done"_s, {{u"callId"_s, callId}});
+}
+
+QByteArray callMute(const QString &callId, bool muted) {
+    return message(u"call_mute"_s, {{u"callId"_s, callId}, {u"muted"_s, muted}});
 }
 
 } // namespace nexa::remote

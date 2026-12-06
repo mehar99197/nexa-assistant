@@ -14,10 +14,12 @@ class QStackedWidget;
 
 namespace nexa {
 
+class CallPage;
 class ChatPage;
 class PairPage;
 class PhoneSettings;
 class Recorder;
+class RingtonePlayer;
 class SpeechPlayer;
 
 // The app's one window (Mediator): it decides which page shows, turns what the client receives
@@ -70,6 +72,9 @@ private:
     QStackedWidget *pages_{nullptr};
     PairPage *pair_{nullptr};
     ChatPage *chat_{nullptr};
+    CallPage *call_{nullptr};
+    RingtonePlayer *ringtone_{nullptr};
+    QString activeCallId_;
     QString device_;
     bool wantTalk_{false};
     bool tapRecording_{false};          // a tap started it: it ends at the pause, or at the next tap

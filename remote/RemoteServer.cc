@@ -6,6 +6,7 @@
 #include "remote/RemoteProtocol.h"
 #include "remote/RemoteSession.h"
 #include "remote/TlsIdentity.h"
+#include "remote/TwilioCallService.h"
 
 #include <QDir>
 #include <QFile>
@@ -190,6 +191,11 @@ void RemoteServer::stop() {
     http_.reset();
     speeches_.clear();
     speaker_.clear();
+    if (!activeCallId_.isEmpty()) {
+        activeCallId_.clear();
+        callSession_.clear();
+        emit callStateChanged(false, {});
+    }
     const bool wasRunning = running_;
     running_ = false;
     tlsRunning_ = false;
@@ -271,6 +277,10 @@ void RemoteServer::setUpRoutes() {
                 [this](const QHttpServerRequest &request) { return uploadRoute(request); });
     http->route(u"/speech/<arg>"_s, QHttpServerRequest::Method::Get,
                 [this](const QString &file) { return speechRoute(file); });
+    http->route(u"/twilio/voice"_s, QHttpServerRequest::Method::Post,
+                [this](const QHttpServerRequest &request) { return twilioVoiceRoute(request); });
+    http->route(u"/twilio/turn"_s, QHttpServerRequest::Method::Post,
+                [this](const QHttpServerRequest &request) { return twilioTurnRoute(request); });
     http->route(u"/<arg>"_s, QHttpServerRequest::Method::Get, [this](const QString &name) { return staticFile(name); });
 
     http->addAfterRequestHandler(this, [](const QHttpServerRequest &, QHttpServerResponse &response) {
@@ -484,7 +494,25 @@ void RemoteServer::acceptSockets() {
         connect(session, &RemoteSession::cancelRequested, this, [this] { host_->cancel(); });
         connect(session, &RemoteSession::unlockRequested, this, [this] { host_->unlock(); });
         connect(session, &RemoteSession::answered, this, [this](quint64 id, bool allow) { host_->answer(id, allow); });
+        connect(session, &RemoteSession::callStartRequested, this, [this, session] { handleCallStart(session); });
+        connect(session, &RemoteSession::callAccepted, this,
+                [this, session](const QString &callId) { handleCallAccept(session, callId); });
+        connect(session, &RemoteSession::callDeclined, this,
+                [this, session](const QString &callId) { handleCallDecline(session, callId); });
+        connect(session, &RemoteSession::callEndRequested, this,
+                [this, session](const QString &callId) { handleCallEnd(session, callId); });
+        connect(session, &RemoteSession::callAudioDone, this, [this](const QString &callId) {
+            if (!activeCallId_.isEmpty() && callId == activeCallId_) {
+                broadcast(remote::callState(activeCallId_, u"listening"_s));
+            }
+        });
         connect(session, &RemoteSession::closed, this, [this, session] {
+            if (callSession_ == session && !activeCallId_.isEmpty()) {
+                const QString endedId = std::exchange(activeCallId_, {});
+                callSession_.clear();
+                broadcast(remote::callEnded(endedId, u"disconnected"_s));
+                emit callStateChanged(false, {});
+            }
             sessions_.removeOne(session);
             session->deleteLater();
             emit clientsChanged(clientCount());
@@ -580,7 +608,11 @@ void RemoteServer::onReplyFinished(const QString &reason) {
     // fast path answered with an action and no words — what it did.
     const QPointer<RemoteSession> to = std::exchange(speaker_, nullptr);
     const QString text = replyText_.trimmed().isEmpty() ? replyStep_ : replyText_.trimmed();
+    if (!text.isEmpty()) lastCallReply_ = text;
     if (replySource_ != u"phone-voice" || !to || text.isEmpty() || reason != u"stop") return;
+    if (!activeCallId_.isEmpty() && callSession_ == to) {
+        to->send(remote::callState(activeCallId_, u"speaking"_s));
+    }
     const QPointer<RemoteServer> self(this);
     host_->renderSpeech(text, [self, to](Result<QByteArray> wav) {
         if (!self || !to) return;
@@ -642,6 +674,111 @@ int RemoteServer::tunnelClientCount() const {
     return int(std::count_if(sessions_.cbegin(), sessions_.cend(), [](const RemoteSession *session) {
         return session->isAuthenticated() && session->viaTunnel();
     }));
+}
+
+Result<QString> RemoteServer::initiateCall(const QString &reason) {
+    if (!callConfig_.inAppCallsEnabled) {
+        return Error{ErrorCode::PermissionDenied, tr("In-App voice calls are disabled in Settings → Remote.")};
+    }
+    if (!running_ || clientCount() == 0) {
+        return Error{ErrorCode::NotFound, tr("No paired phone is currently connected to Nexa.")};
+    }
+    if (!activeCallId_.isEmpty()) return activeCallId_;
+    activeCallId_ = randomId();
+    callSession_.clear();
+    broadcast(remote::callIncoming(activeCallId_, tr("Nexa Assistant"), reason));
+    emit callStateChanged(true, tr("● RINGING PHONE"));
+    return activeCallId_;
+}
+
+void RemoteServer::endCall(const QString &reason) {
+    if (activeCallId_.isEmpty()) return;
+    const QString id = std::exchange(activeCallId_, {});
+    callSession_.clear();
+    broadcast(remote::callEnded(id, reason.isEmpty() ? u"ended"_s : reason));
+    emit callStateChanged(false, {});
+}
+
+void RemoteServer::handleCallStart(RemoteSession *session) {
+    if (!callConfig_.inAppCallsEnabled) {
+        session->send(remote::error(u"disabled"_s, tr("In-App voice calls are disabled in Settings → Remote.")));
+        return;
+    }
+    if (!activeCallId_.isEmpty()) endCall(u"replaced"_s);
+    activeCallId_ = randomId();
+    callSession_ = session;
+    session->send(remote::callAccepted(activeCallId_));
+    session->send(remote::callState(activeCallId_, u"listening"_s));
+    emit callStateChanged(true, tr("● IN CALL · %1").arg(session->deviceName()));
+}
+
+void RemoteServer::handleCallAccept(RemoteSession *session, const QString &callId) {
+    if (activeCallId_.isEmpty() || (!callId.isEmpty() && callId != activeCallId_)) return;
+    callSession_ = session;
+    session->send(remote::callAccepted(activeCallId_));
+    session->send(remote::callState(activeCallId_, u"listening"_s));
+    emit callStateChanged(true, tr("● IN CALL · %1").arg(session->deviceName()));
+}
+
+void RemoteServer::handleCallDecline(RemoteSession *, const QString &callId) {
+    if (activeCallId_.isEmpty() || (!callId.isEmpty() && callId != activeCallId_)) return;
+    endCall(u"declined"_s);
+}
+
+void RemoteServer::handleCallEnd(RemoteSession *, const QString &callId) {
+    if (activeCallId_.isEmpty() || (!callId.isEmpty() && callId != activeCallId_)) return;
+    endCall(u"hangup"_s);
+}
+
+QHttpServerResponse RemoteServer::twilioVoiceRoute(const QHttpServerRequest &request) {
+    if (!callConfig_.twilioEnabled || callConfig_.twilioAuthToken.isEmpty()) {
+        return QHttpServerResponse(QHttpServerResponse::StatusCode::Forbidden);
+    }
+    const QMap<QString, QString> params = TwilioCallService::parseFormBody(request.body());
+    const QByteArray sig = QByteArray(request.headers().value("X-Twilio-Signature"));
+    const QString baseUrl = callConfig_.publicWebhookUrl.trimmed().endsWith(u'/')
+                                ? callConfig_.publicWebhookUrl.trimmed().chopped(1)
+                                : callConfig_.publicWebhookUrl.trimmed();
+    const QString fullUrl = baseUrl + request.url().path()
+                            + (request.url().hasQuery() ? u"?"_s + request.url().query() : QString());
+    if (!TwilioCallService::verifySignature(callConfig_.twilioAuthToken, fullUrl, params, sig)) {
+        return QHttpServerResponse(QHttpServerResponse::StatusCode::Forbidden);
+    }
+    const QByteArray xml = TwilioCallService::twimlSpeakAndGather(
+        tr("Hi, this is Nexa. How can I help you?"), false, baseUrl + u"/twilio/turn"_s);
+    return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"), xml));
+}
+
+QHttpServerResponse RemoteServer::twilioTurnRoute(const QHttpServerRequest &request) {
+    if (!callConfig_.twilioEnabled || callConfig_.twilioAuthToken.isEmpty()) {
+        return QHttpServerResponse(QHttpServerResponse::StatusCode::Forbidden);
+    }
+    const QMap<QString, QString> params = TwilioCallService::parseFormBody(request.body());
+    const QByteArray sig = QByteArray(request.headers().value("X-Twilio-Signature"));
+    const QString baseUrl = callConfig_.publicWebhookUrl.trimmed().endsWith(u'/')
+                                ? callConfig_.publicWebhookUrl.trimmed().chopped(1)
+                                : callConfig_.publicWebhookUrl.trimmed();
+    const QString fullUrl = baseUrl + request.url().path()
+                            + (request.url().hasQuery() ? u"?"_s + request.url().query() : QString());
+    if (!TwilioCallService::verifySignature(callConfig_.twilioAuthToken, fullUrl, params, sig)) {
+        return QHttpServerResponse(QHttpServerResponse::StatusCode::Forbidden);
+    }
+    const QString spoken = params.value(u"SpeechResult"_s).trimmed();
+    if (spoken.isEmpty()) {
+        const QByteArray xml = TwilioCallService::twimlSpeakAndGather(
+            tr("I did not catch that. Please say that again."), false, baseUrl + u"/twilio/turn"_s);
+        return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"), xml));
+    }
+    if (TwilioCallService::isHangupPhrase(spoken)) {
+        return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"),
+                                           TwilioCallService::twimlHangup(tr("Goodbye! Talk soon."))));
+    }
+    host_->submit(spoken, u"phone-voice"_s);
+    const QString reply = lastCallReply_.isEmpty()
+                              ? tr("I received your request: %1. Anything else?").arg(spoken)
+                              : lastCallReply_;
+    const QByteArray xml = TwilioCallService::twimlSpeakAndGather(reply, false, baseUrl + u"/twilio/turn"_s);
+    return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"), xml));
 }
 
 } // namespace nexa

@@ -447,3 +447,30 @@ button.danger { background: var(--nx-error); color: var(--ground); border-color:
 @media (prefers-reduced-motion: reduce) {
   .core *, .core { animation-duration: 0.001s !important; animation-iteration-count: 1 !important; }
 }
+
+.header-actions { display: flex; align-items: center; gap: 8px; }
+.call-chip {
+  background: var(--panel); color: var(--nx-idle); border: 1px solid var(--nx-idle);
+  border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+#call-overlay {
+  position: fixed; inset: 0; background: rgba(7, 10, 15, 0.92);
+  display: flex; align-items: center; justify-content: center; z-index: 40; padding: 20px;
+}
+#call-overlay[hidden] { display: none; }
+.call-card {
+  width: min(360px, 100%); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 18px; padding: 28px 22px; text-align: center;
+}
+.call-tag { color: var(--nx-idle); font-size: 11px; letter-spacing: 1.5px; font-weight: 700; margin: 0 0 8px; }
+.call-card h2 { margin: 0 0 6px; font-size: 22px; }
+.call-card p { margin: 0 0 22px; color: var(--muted); }
+.call-actions { display: flex; gap: 12px; justify-content: center; }
+.call-answer {
+  background: var(--nx-act); color: var(--ground); border: 0; border-radius: 999px;
+  padding: 12px 24px; font-weight: 700; cursor: pointer;
+}
+.call-end {
+  background: var(--nx-error); color: var(--ground); border: 0; border-radius: 999px;
+  padding: 12px 24px; font-weight: 700; cursor: pointer;
+}

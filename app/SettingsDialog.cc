@@ -11,6 +11,7 @@
 #include "app/SkillsSettingsPage.h"
 #include "app/VoiceEnrolmentDialog.h"
 #include "app/VoiceSampleDialog.h"
+#include "app/WindowsStartup.h"
 
 #include "core/account/AccountManager.h"
 #include "core/ai/IAiProvider.h"
@@ -47,6 +48,9 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QUrl>
 #include <QGroupBox>
 #include <QDesktopServices>
@@ -300,6 +304,21 @@ void SettingsDialog::accept() {
     config_.policyMode = policyCombo_->currentData().toString();
     if (!themeChoice_.isEmpty()) config_.ui.theme = themeChoice_;
     if (const QListWidgetItem *design = designGallery_->currentItem()) config_.ui.design = design->data(Qt::UserRole).toString();
+    if (pttKeyEdit_) {
+        const QString key = pttKeyEdit_->text().trimmed();
+        if (!key.isEmpty()) config_.ui.pushToTalkKey = key;
+    }
+    if (startWithWindowsCheck_) {
+        config_.ui.startWithWindows = startWithWindowsCheck_->isChecked();
+        WindowsStartup::setEnabled(config_.ui.startWithWindows);
+    }
+    if (personaCombo_) config_.character.persona = personaCombo_->currentData().toString();
+    if (characterNameEdit_) {
+        const QString nm = characterNameEdit_->text().trimmed();
+        if (!nm.isEmpty()) config_.character.customName = nm;
+    }
+    if (avatarLookCombo_) config_.character.avatarLook = avatarLookCombo_->currentData().toString();
+    config_.character.customAvatarPath = customAvatarPath_;
     storeConnector();
     if (const QString name = wakeNameEdit_->text().trimmed(); !name.isEmpty()) {
         if (const Result<void> checked = WakePhrases::check(name); !checked) {
@@ -328,6 +347,14 @@ void SettingsDialog::accept() {
     config_.remote.cloudflareHostname = cloudflareHostname_->text().trimmed().toLower();
     config_.remote.ngrok = ngrokCheck_->isChecked();
     config_.remote.ngrokDomain = ngrokDomain_->text().trimmed().toLower();
+    if (inAppCallsCheck_) config_.calls.inAppCallsEnabled = inAppCallsCheck_->isChecked();
+    if (autoRingPhoneCheck_) config_.calls.autoRingPhone = autoRingPhoneCheck_->isChecked();
+    if (twilioEnabledCheck_) config_.calls.twilioEnabled = twilioEnabledCheck_->isChecked();
+    if (twilioSidEdit_) config_.calls.twilioAccountSid = twilioSidEdit_->text().trimmed();
+    if (twilioTokenEdit_) config_.calls.twilioAuthToken = twilioTokenEdit_->text().trimmed();
+    if (twilioFromEdit_) config_.calls.twilioFromNumber = twilioFromEdit_->text().trimmed();
+    if (userPhoneEdit_) config_.calls.userPhoneNumber = userPhoneEdit_->text().trimmed();
+    if (twilioWebhookEdit_) config_.calls.publicWebhookUrl = twilioWebhookEdit_->text().trimmed();
     browserPage_->store(config_.browser);
     memoryPage_->store(config_.memory);
     missionPage_->store(config_.mission);
@@ -1751,6 +1778,42 @@ QWidget *SettingsDialog::buildRemoteTab() {
     awayForm->addRow(awayNote);
     if (status_.remoteAccess) connect(status_.remoteAccess, &RemoteAccess::changed, this, &SettingsDialog::showAwayFromHome);
 
+    auto *callsBox = new QGroupBox(tr("Bidirectional Phone Calls (In-App && Real Phone Number)"), page);
+    auto *callsForm = new QFormLayout(callsBox);
+    inAppCallsCheck_ = new QCheckBox(tr("Enable In-App voice calls (PC <-> Nexa Phone / Web Remote)"), callsBox);
+    inAppCallsCheck_->setChecked(config_.calls.inAppCallsEnabled);
+    autoRingPhoneCheck_ = new QCheckBox(tr("Ring paired phones when Nexa initiates a call"), callsBox);
+    autoRingPhoneCheck_->setChecked(config_.calls.autoRingPhone);
+    twilioEnabledCheck_ = new QCheckBox(tr("Enable real phone-number calling via Twilio PSTN"), callsBox);
+    twilioEnabledCheck_->setChecked(config_.calls.twilioEnabled);
+    twilioSidEdit_ = new QLineEdit(config_.calls.twilioAccountSid, callsBox);
+    twilioSidEdit_->setPlaceholderText(u"ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"_s);
+    twilioTokenEdit_ = new QLineEdit(config_.calls.twilioAuthToken, callsBox);
+    twilioTokenEdit_->setEchoMode(QLineEdit::Password);
+    twilioTokenEdit_->setPlaceholderText(tr("Twilio Auth Token (stored locally)"));
+    twilioFromEdit_ = new QLineEdit(config_.calls.twilioFromNumber, callsBox);
+    twilioFromEdit_->setPlaceholderText(u"+15551234567"_s);
+    userPhoneEdit_ = new QLineEdit(config_.calls.userPhoneNumber, callsBox);
+    userPhoneEdit_->setPlaceholderText(u"+923001234567"_s);
+    twilioWebhookEdit_ = new QLineEdit(config_.calls.publicWebhookUrl, callsBox);
+    twilioWebhookEdit_->setPlaceholderText(u"https://your-domain-or-tunnel.example.com"_s);
+    callsForm->addRow(QString(), inAppCallsCheck_);
+    callsForm->addRow(QString(), autoRingPhoneCheck_);
+    callsForm->addRow(QString(), twilioEnabledCheck_);
+    callsForm->addRow(tr("Twilio Account SID:"), twilioSidEdit_);
+    callsForm->addRow(tr("Twilio Auth Token:"), twilioTokenEdit_);
+    callsForm->addRow(tr("Twilio From Number:"), twilioFromEdit_);
+    callsForm->addRow(tr("Your Phone Number:"), userPhoneEdit_);
+    callsForm->addRow(tr("Public Webhook URL:"), twilioWebhookEdit_);
+    if (status_.callPhone) {
+        auto *callNowBtn = new QPushButton(tr("Call My Phone Now"), callsBox);
+        callNowBtn->setAutoDefault(false);
+        connect(callNowBtn, &QPushButton::clicked, this, [this] {
+            if (status_.callPhone) status_.callPhone();
+        });
+        callsForm->addRow(QString(), callNowBtn);
+    }
+
     auto *layout = new QVBoxLayout(page);
     layout->addLayout(enableRow);
     layout->addWidget(remoteAnnounce_);
@@ -1758,6 +1821,7 @@ QWidget *SettingsDialog::buildRemoteTab() {
     layout->addWidget(pairButton_, 0, Qt::AlignLeft);
     layout->addLayout(pairRow);
     layout->addWidget(away);
+    layout->addWidget(callsBox);
     layout->addSpacing(8);
     layout->addWidget(help);
     layout->addStretch();
@@ -2060,12 +2124,98 @@ QWidget *SettingsDialog::buildGeneralTab() {
         showTheme(NexaDesigns::resolve(current->data(Qt::UserRole).toString()).palette);
     });
 
+    // Character persona & Custom Avatar import.
+    auto *avatarBox = new QGroupBox(tr("Character && Custom Avatar"), page);
+    auto *avatarForm = new QFormLayout(avatarBox);
+    personaCombo_ = new QComboBox(avatarBox);
+    personaCombo_->addItem(tr("Assistant — Clear & dependable"), u"assistant"_s);
+    personaCombo_->addItem(tr("Mentor — Thoughtful coach"), u"mentor"_s);
+    personaCombo_->addItem(tr("Best Friend — Warm & relaxed"), u"best_friend"_s);
+    personaCombo_->addItem(tr("Custom persona"), u"custom"_s);
+    selectData(personaCombo_, config_.character.persona);
+    characterNameEdit_ = new QLineEdit(config_.character.customName, avatarBox);
+    characterNameEdit_->setPlaceholderText(tr("Nexa"));
+    avatarLookCombo_ = new QComboBox(avatarBox);
+    avatarLookCombo_->addItem(tr("Orbital Core (Sci-Fi Ring)"), u"core"_s);
+    avatarLookCombo_->addItem(tr("Female Light-Form"), u"female_light"_s);
+    avatarLookCombo_->addItem(tr("Male Hologram"), u"male_hologram"_s);
+    avatarLookCombo_->addItem(tr("Custom Imported Avatar"), u"custom"_s);
+    selectData(avatarLookCombo_, config_.character.avatarLook);
+    customAvatarPath_ = config_.character.customAvatarPath;
+
+    auto *avatarPreview = new NexaCoreWidget(avatarBox);
+    avatarPreview->setDiameter(64);
+    avatarPreview->setShowNodes(false);
+    avatarPreview->setAnimated(false);
+    const auto syncPreview = [this, avatarPreview] {
+        const QString look = avatarLookCombo_->currentData().toString();
+        const AvatarLook av = look == u"female_light"_s  ? AvatarLook::FemaleLight
+                            : look == u"male_hologram"_s ? AvatarLook::MaleHologram
+                            : look == u"custom"_s        ? AvatarLook::CustomImage
+                                                         : AvatarLook::Core;
+        avatarPreview->setCustomAvatarPath(customAvatarPath_);
+        avatarPreview->setAvatarLook(av);
+        avatarPathLabel_->setText(customAvatarPath_.isEmpty()
+                                      ? tr("No custom image selected (PNG / JPG / WebP)")
+                                      : QFileInfo(customAvatarPath_).fileName());
+    };
+    avatarPathLabel_ = new QLabel(avatarBox);
+    avatarPathLabel_->setObjectName(u"sectionNote"_s);
+    avatarPathLabel_->setWordWrap(true);
+    auto *importAvatarBtn = new QPushButton(tr("Import Custom Avatar…"), avatarBox);
+    importAvatarBtn->setAutoDefault(false);
+    auto *clearAvatarBtn = new QPushButton(tr("Clear"), avatarBox);
+    clearAvatarBtn->setAutoDefault(false);
+    connect(importAvatarBtn, &QPushButton::clicked, this, [this, syncPreview] {
+        const QString file = QFileDialog::getOpenFileName(
+            this, tr("Import Custom Avatar Image"), QDir::homePath(),
+            tr("Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"));
+        if (file.isEmpty()) return;
+        customAvatarPath_ = file;
+        selectData(avatarLookCombo_, u"custom"_s);
+        syncPreview();
+    });
+    connect(clearAvatarBtn, &QPushButton::clicked, this, [this, syncPreview] {
+        customAvatarPath_.clear();
+        if (avatarLookCombo_->currentData().toString() == u"custom"_s) selectData(avatarLookCombo_, u"core"_s);
+        syncPreview();
+    });
+    connect(avatarLookCombo_, &QComboBox::currentIndexChanged, this, syncPreview);
+    syncPreview();
+
+    auto *avatarRow = new QHBoxLayout;
+    avatarRow->addWidget(avatarPreview);
+    auto *avatarBtns = new QVBoxLayout;
+    auto *btnLine = new QHBoxLayout;
+    btnLine->addWidget(importAvatarBtn);
+    btnLine->addWidget(clearAvatarBtn);
+    btnLine->addStretch();
+    avatarBtns->addLayout(btnLine);
+    avatarBtns->addWidget(avatarPathLabel_);
+    avatarRow->addLayout(avatarBtns, 1);
+
+    pttKeyEdit_ = new QLineEdit(config_.ui.pushToTalkKey, avatarBox);
+    pttKeyEdit_->setMaximumWidth(120);
+    pttKeyEdit_->setPlaceholderText(u"`"_s);
+    avatarForm->addRow(tr("Persona:"), personaCombo_);
+    avatarForm->addRow(tr("Assistant name:"), characterNameEdit_);
+    avatarForm->addRow(tr("Avatar style:"), avatarLookCombo_);
+    avatarForm->addRow(tr("Custom avatar:"), avatarRow);
+    avatarForm->addRow(tr("Push-to-talk badge:"), pttKeyEdit_);
+#ifdef Q_OS_WIN
+    startWithWindowsCheck_ = new QCheckBox(tr("Start Nexa automatically when I sign in to Windows"), avatarBox);
+    startWithWindowsCheck_->setChecked(config_.ui.startWithWindows || WindowsStartup::isEnabled());
+    avatarForm->addRow(QString(), startWithWindowsCheck_);
+#endif
+
     auto *layout = new QVBoxLayout(page);
-    layout->addWidget(new QLabel(tr("Design (%n, each its own arrangement and core):", nullptr, int(NexaDesigns::all().size())), page));
+    layout->addWidget(avatarBox);
+    layout->addSpacing(6);
+    layout->addWidget(new QLabel(tr("Mission Control Layout (%n):", nullptr, int(NexaDesigns::all().size())), page));
     layout->addWidget(designGallery_);
     layout->addSpacing(6);
-    layout->addWidget(new QLabel(tr("Theme (%n of them, all dark, in %1 categories, each with its own motion):", nullptr,
-                                    int(NexaThemes::all().size())).arg(NexaThemes::categories().size()), page));
+    layout->addWidget(new QLabel(tr("Mission Control Themes (%n dark sci-fi packs):", nullptr,
+                                    int(NexaThemes::all().size())), page));
     layout->addWidget(chipRow);
     layout->addWidget(themeGallery_, 2);
     layout->addSpacing(8);
@@ -2444,59 +2594,50 @@ QPixmap designSwatch(const DesignSpec &design) {
     QPointF corePlace(16, 18);
     double coreSize = 22;
     switch (design.layout) {
-    case WindowLayout::Studio:
-        panel(QRectF(4, 4, 104, 8));
-        panel(QRectF(4, 16, 74, 52));
-        lines(QRectF(4, 30, 74, 36), 5);
-        panel(QRectF(82, 16, 26, 52));
-        corePlace = QPointF(16, 24);
-        coreSize = 16;
+    case WindowLayout::Halo:
+        // Left Your World + Globe, center wired PCB Core Stage, right Voice/Notes/History.
+        panel(QRectF(4, 12, 24, 56));
+        lines(QRectF(4, 34, 24, 32), 4);
+        panel(QRectF(32, 12, 48, 56));
+        panel(QRectF(84, 12, 24, 56));
+        lines(QRectF(84, 16, 24, 50), 6);
+        panel(QRectF(4, 3, 104, 6));
+        corePlace = QPointF(56, 36);
+        coreSize = 24;
         break;
-    case WindowLayout::Focus:
-        panel(QRectF(30, 34, 52, 34));
-        lines(QRectF(30, 34, 52, 34), 4);
-        corePlace = QPointF(56, 18);
-        coreSize = 26;
+    case WindowLayout::Nebula:
+        // Compact left icon rail, ambient plasma core stage, right panel.
+        panel(QRectF(4, 12, 10, 56));
+        panel(QRectF(18, 12, 60, 56));
+        panel(QRectF(82, 12, 26, 56));
+        lines(QRectF(82, 16, 26, 50), 6);
+        panel(QRectF(4, 3, 104, 6));
+        corePlace = QPointF(48, 36);
+        coreSize = 28;
         break;
-    case WindowLayout::Console:
-        panel(QRectF(4, 4, 104, 46));
-        lines(QRectF(4, 4, 104, 46), 7);
-        panel(QRectF(4, 54, 104, 14));
-        corePlace = QPointF(12, 61);
-        coreSize = 10;
+    case WindowLayout::Pulse:
+        // Spacious calm voice stage + 4-card bottom dock.
+        panel(QRectF(4, 3, 104, 6));
+        panel(QRectF(4, 52, 24, 16));
+        panel(QRectF(30, 52, 24, 16));
+        panel(QRectF(56, 52, 24, 16));
+        panel(QRectF(82, 52, 26, 16));
+        corePlace = QPointF(56, 30);
+        coreSize = 32;
         break;
-    case WindowLayout::Sidebar:
-        panel(QRectF(4, 4, 30, 64));
-        panel(QRectF(38, 4, 70, 64));
-        lines(QRectF(38, 4, 70, 64), 7);
-        corePlace = QPointF(19, 18);
-        coreSize = 22;
-        break;
-    case WindowLayout::Orb:
-        panel(QRectF(34, 56, 44, 10));
-        corePlace = QPointF(56, 28);
-        coreSize = 44;
-        break;
-    case WindowLayout::Dashboard:
-        panel(QRectF(4, 4, 50, 30));
-        panel(QRectF(58, 4, 50, 30));
-        panel(QRectF(4, 38, 50, 30));
-        panel(QRectF(58, 38, 50, 30));
-        lines(QRectF(58, 4, 50, 30), 4);
-        lines(QRectF(4, 38, 50, 30), 4);
-        corePlace = QPointF(29, 19);
-        coreSize = 22;
-        break;
-    case WindowLayout::Bottom:
-        panel(QRectF(4, 4, 104, 14));
-        panel(QRectF(4, 22, 104, 30));
-        lines(QRectF(4, 22, 104, 30), 4);
-        panel(QRectF(4, 56, 104, 12));
-        corePlace = QPointF(14, 11);
-        coreSize = 12;
+    case WindowLayout::Eclipse:
+        // Mirrored: Voice/History left, wired core stage center, Your World right.
+        panel(QRectF(4, 3, 104, 6));
+        panel(QRectF(4, 12, 26, 56));
+        lines(QRectF(4, 16, 26, 50), 6);
+        panel(QRectF(34, 12, 46, 56));
+        panel(QRectF(84, 12, 24, 56));
+        lines(QRectF(84, 34, 24, 32), 4);
+        corePlace = QPointF(57, 36);
+        coreSize = 24;
         break;
     case WindowLayout::MissionControl:
-        // The agents' rail, the core and the board in the middle, the live activity on the right.
+        // Multi-agent control room: Agents rail, core card & mission board, live activity.
         panel(QRectF(4, 4, 24, 64));
         lines(QRectF(4, 6, 24, 60), 6);
         panel(QRectF(32, 4, 48, 20));

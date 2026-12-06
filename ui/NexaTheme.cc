@@ -111,7 +111,7 @@ QString NexaTheme::styleSheet(ThemeScheme scheme) {
 }
 
 QString NexaTheme::styleSheet(const ThemeTokens &t, CoreStyle style) {
-    return styleSheet(t, style, NexaDesigns::resolve(u"studio"_s));
+    return styleSheet(t, style, NexaDesigns::resolve(u"halo"_s));
 }
 
 QString NexaTheme::styleSheet(const ThemeTokens &t, CoreStyle style, const DesignSpec &design,
@@ -153,8 +153,13 @@ QString NexaTheme::styleSheet(const ThemeTokens &t, CoreStyle style, const Desig
         {u"fast"_s, css(t.fast)},
         {u"error"_s, css(t.error)},
         {u"onAccent"_s, css(t.onAccent)},
+        {u"glass"_s, css(withAlpha(t.panel, 0.86))},
         {u"accentSoft"_s, css(withAlpha(t.idle, 0.18))},
         {u"accentLine"_s, css(withAlpha(t.idle, 0.55))},
+        {u"thinkSoft"_s, css(withAlpha(t.think, 0.16))},
+        {u"thinkLine"_s, css(withAlpha(t.think, 0.45))},
+        {u"actSoft"_s, css(withAlpha(t.act, 0.16))},
+        {u"actLine"_s, css(withAlpha(t.act, 0.45))},
         {u"errorSoft"_s, css(withAlpha(t.error, 0.16))},
         {u"errorSoft2"_s, css(withAlpha(t.error, 0.28))},
         {u"errorLine"_s, css(withAlpha(t.error, 0.5))},
@@ -201,7 +206,7 @@ void NexaTheme::apply(QApplication *app, ThemeScheme scheme) {
 }
 
 void NexaTheme::apply(QApplication *app, const ThemeTokens &tokens, CoreStyle style) {
-    apply(app, tokens, style, NexaDesigns::resolve(u"studio"_s));
+    apply(app, tokens, style, NexaDesigns::resolve(u"halo"_s));
 }
 
 void NexaTheme::apply(QApplication *app, const ThemeTokens &tokens, CoreStyle style, const DesignSpec &design,

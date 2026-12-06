@@ -286,18 +286,73 @@ McpConfig McpConfig::fromJson(const QJsonObject &json) {
 }
 
 QJsonObject UiConfig::toJson() const {
-    return QJsonObject{{u"theme"_s, theme}, {u"design"_s, design}};
+    return QJsonObject{{u"theme"_s, theme},
+                       {u"design"_s, design},
+                       {u"floating"_s, floating},
+                       {u"startWithWindows"_s, startWithWindows},
+                       {u"pushToTalkKey"_s, pushToTalkKey}};
 }
 
 UiConfig UiConfig::fromJson(const QJsonObject &json) {
     UiConfig config;
-    // A theme pack's id ("neon-cyan"; system, dark, light and the old "ocean-dark" too), and a design's id
-    // ("console"); the catalogues decide what they mean.
     static const QRegularExpression id(u"^[a-z0-9-]{1,40}$"_s);
     const QString theme = json.value(u"theme"_s).toString(config.theme);
     if (id.match(theme).hasMatch()) config.theme = theme;
     const QString design = json.value(u"design"_s).toString(config.design);
     if (id.match(design).hasMatch()) config.design = design;
+    config.floating = json.value(u"floating"_s).toBool(false);
+    config.startWithWindows = json.value(u"startWithWindows"_s).toBool(false);
+    const QString ptt = json.value(u"pushToTalkKey"_s).toString(config.pushToTalkKey).trimmed();
+    if (!ptt.isEmpty() && ptt.size() <= 24) config.pushToTalkKey = ptt;
+    return config;
+}
+
+QJsonObject CharacterConfig::toJson() const {
+    return QJsonObject{{u"persona"_s, persona},
+                       {u"customName"_s, customName},
+                       {u"customPrompt"_s, customPrompt},
+                       {u"avatarLook"_s, avatarLook},
+                       {u"customAvatarPath"_s, customAvatarPath}};
+}
+
+CharacterConfig CharacterConfig::fromJson(const QJsonObject &json) {
+    CharacterConfig config;
+    const QString persona = json.value(u"persona"_s).toString(config.persona);
+    if (QStringList{u"assistant"_s, u"mentor"_s, u"best_friend"_s, u"custom"_s}.contains(persona)) {
+        config.persona = persona;
+    }
+    const QString customName = json.value(u"customName"_s).toString(config.customName).trimmed();
+    if (!customName.isEmpty() && customName.size() <= 40) config.customName = customName;
+    config.customPrompt = json.value(u"customPrompt"_s).toString().left(2000);
+    const QString look = json.value(u"avatarLook"_s).toString(config.avatarLook);
+    if (QStringList{u"core"_s, u"female_light"_s, u"male_hologram"_s, u"custom"_s}.contains(look)) {
+        config.avatarLook = look;
+    }
+    config.customAvatarPath = json.value(u"customAvatarPath"_s).toString().trimmed();
+    return config;
+}
+
+QJsonObject CallConfig::toJson() const {
+    return QJsonObject{{u"inAppCallsEnabled"_s, inAppCallsEnabled},
+                       {u"autoRingPhone"_s, autoRingPhone},
+                       {u"twilioEnabled"_s, twilioEnabled},
+                       {u"twilioAccountSid"_s, twilioAccountSid},
+                       {u"twilioAuthToken"_s, twilioAuthToken},
+                       {u"twilioFromNumber"_s, twilioFromNumber},
+                       {u"userPhoneNumber"_s, userPhoneNumber},
+                       {u"publicWebhookUrl"_s, publicWebhookUrl}};
+}
+
+CallConfig CallConfig::fromJson(const QJsonObject &json) {
+    CallConfig config;
+    config.inAppCallsEnabled = json.value(u"inAppCallsEnabled"_s).toBool(true);
+    config.autoRingPhone = json.value(u"autoRingPhone"_s).toBool(true);
+    config.twilioEnabled = json.value(u"twilioEnabled"_s).toBool(false);
+    config.twilioAccountSid = json.value(u"twilioAccountSid"_s).toString().trimmed();
+    config.twilioAuthToken = json.value(u"twilioAuthToken"_s).toString().trimmed();
+    config.twilioFromNumber = json.value(u"twilioFromNumber"_s).toString().trimmed();
+    config.userPhoneNumber = json.value(u"userPhoneNumber"_s).toString().trimmed();
+    config.publicWebhookUrl = json.value(u"publicWebhookUrl"_s).toString().trimmed();
     return config;
 }
 
@@ -337,7 +392,16 @@ MemoryConfig MemoryConfig::fromJson(const QJsonObject &json) {
 }
 
 QJsonObject SkillsConfig::toJson() const {
-    return QJsonObject{{u"enabled"_s, enabled}, {u"disabled"_s, QJsonArray::fromStringList(disabled)}};
+    return QJsonObject{{u"enabled"_s, enabled},
+                       {u"disabled"_s, QJsonArray::fromStringList(disabled)},
+                       {u"launchApps"_s, launchApps},
+                       {u"mediaControl"_s, mediaControl},
+                       {u"webSearch"_s, webSearch},
+                       {u"systemChecks"_s, systemChecks},
+                       {u"phoneCalls"_s, phoneCalls},
+                       {u"screenAwareness"_s, screenAwareness},
+                       {u"filesOffice"_s, filesOffice},
+                       {u"adminCommands"_s, adminCommands}};
 }
 
 SkillsConfig SkillsConfig::fromJson(const QJsonObject &json) {
@@ -348,6 +412,14 @@ SkillsConfig SkillsConfig::fromJson(const QJsonObject &json) {
         const QString skill = value.toString();
         if (name.match(skill).hasMatch() && !config.disabled.contains(skill)) config.disabled.append(skill);
     }
+    config.launchApps = json.value(u"launchApps"_s).toBool(true);
+    config.mediaControl = json.value(u"mediaControl"_s).toBool(true);
+    config.webSearch = json.value(u"webSearch"_s).toBool(true);
+    config.systemChecks = json.value(u"systemChecks"_s).toBool(true);
+    config.phoneCalls = json.value(u"phoneCalls"_s).toBool(true);
+    config.screenAwareness = json.value(u"screenAwareness"_s).toBool(true);
+    config.filesOffice = json.value(u"filesOffice"_s).toBool(true);
+    config.adminCommands = json.value(u"adminCommands"_s).toBool(true);
     return config;
 }
 
@@ -410,6 +482,8 @@ QJsonObject Config::toJson() const {
     json.insert(u"remote"_s, remote.toJson());
     json.insert(u"agent"_s, agent.toJson());
     json.insert(u"ui"_s, ui.toJson());
+    json.insert(u"character"_s, character.toJson());
+    json.insert(u"calls"_s, calls.toJson());
     json.insert(u"mcp"_s, mcp.toJson());
     json.insert(u"browser"_s, browser.toJson());
     json.insert(u"memory"_s, memory.toJson());
@@ -437,6 +511,8 @@ Config Config::fromJson(const QJsonObject &json) {
     config.remote = RemoteConfig::fromJson(json.value(u"remote"_s).toObject());
     config.agent = AgentConfig::fromJson(json.value(u"agent"_s).toObject());
     config.ui = UiConfig::fromJson(json.value(u"ui"_s).toObject());
+    config.character = CharacterConfig::fromJson(json.value(u"character"_s).toObject());
+    config.calls = CallConfig::fromJson(json.value(u"calls"_s).toObject());
     config.mcp = McpConfig::fromJson(json.value(u"mcp"_s).toObject());
     config.browser = BrowserConfig::fromJson(json.value(u"browser"_s).toObject());
     config.memory = MemoryConfig::fromJson(json.value(u"memory"_s).toObject());
@@ -447,7 +523,8 @@ Config Config::fromJson(const QJsonObject &json) {
     config.extra = json;
     for (const QString &key :
          {u"version"_s, u"providers"_s, u"activeProvider"_s, u"systemPrompt"_s, u"policy"_s, u"voice"_s, u"android"_s,
-          u"remote"_s, u"agent"_s, u"ui"_s, u"mcp"_s, u"browser"_s, u"memory"_s, u"skills"_s, u"mission"_s, u"localApi"_s}) {
+          u"remote"_s, u"agent"_s, u"ui"_s, u"character"_s, u"calls"_s, u"mcp"_s, u"browser"_s, u"memory"_s,
+          u"skills"_s, u"mission"_s, u"localApi"_s}) {
         config.extra.remove(key);
     }
     return config;

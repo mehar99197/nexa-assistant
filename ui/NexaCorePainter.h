@@ -3,6 +3,7 @@
 #include "ui/NexaCoreSpec.h"
 
 #include <QColor>
+#include <QPixmap>
 #include <QPointF>
 #include <QRectF>
 
@@ -25,10 +26,14 @@ struct CorePaint {
     QColor glyph;       // the N on the core
 };
 
+enum class AvatarLook { Core, FemaleLight, MaleHologram, CustomImage };
+
 struct CoreGeometry {
     bool nodes{true};       // the four satellites on the dotted ring
     bool labels{false};     // their names (the presence has room for them, the button does not)
     CoreShape shape{CoreShape::Ring};
+    AvatarLook avatar{AvatarLook::Core};
+    const QPixmap *customAvatar{nullptr};  // optional user-imported portrait when avatar == CustomImage
 };
 
 // One state's moving parts at some opacity; two of them overlap during a cross-fade.
@@ -56,6 +61,10 @@ public:
     static void paintNodeIcon(QPainter &p, CoreNode node, const QPointF &centre, double size, const QColor &colour);
     // A colour turned around the hue circle (the Aurora style), saturation and lightness kept.
     static QColor shiftedHue(const QColor &colour, double degrees);
+    // Procedural character avatars (FemaleLight, MaleHologram) or a user-imported circular portrait (CustomImage).
+    static void paintAvatar(QPainter &p, const QRectF &rect, AvatarLook look, const QColor &primary,
+                            const QColor &secondary, double level, double seconds, bool active,
+                            const QPixmap &customAvatar = {});
 };
 
 } // namespace nexa

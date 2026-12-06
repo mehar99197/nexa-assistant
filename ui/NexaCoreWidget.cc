@@ -38,6 +38,8 @@ NexaCoreWidget::NexaCoreWidget(QWidget *parent)
     restartTimer();
 }
 
+NexaCoreWidget::~NexaCoreWidget() = default;
+
 void NexaCoreWidget::setMode(CoreMode mode) {
     pending_.reset();
     if (mode == mode_) return;
@@ -85,6 +87,29 @@ void NexaCoreWidget::setShape(CoreShape shape) {
 
 void NexaCoreWidget::setCoreShapeIndex(int index) {
     if (index >= 0 && index < kCoreShapeCount) setShape(static_cast<CoreShape>(index));
+}
+
+void NexaCoreWidget::setAvatarLook(AvatarLook look) {
+    if (avatar_ == look) return;
+    avatar_ = look;
+    update();
+}
+
+void NexaCoreWidget::setCustomAvatarPath(const QString &path) {
+    const QString trimmed = path.trimmed();
+    if (customAvatarPath_ == trimmed && !trimmed.isEmpty() && !customAvatarPixmap_.isNull()) return;
+    customAvatarPath_ = trimmed;
+    customAvatarPixmap_ = QPixmap{};
+    if (!customAvatarPath_.isEmpty()) {
+        QPixmap loaded(customAvatarPath_);
+        if (!loaded.isNull()) {
+            if (loaded.width() > 512 || loaded.height() > 512) {
+                loaded = loaded.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+            customAvatarPixmap_ = std::move(loaded);
+        }
+    }
+    update();
 }
 
 void NexaCoreWidget::setLitNodes(CoreNodes nodes) {
@@ -232,7 +257,14 @@ void NexaCoreWidget::paintFrame(QPainter &painter, const QRectF &rect) const {
         paint.act = actColor();
         break;
     }
-    NexaCorePainter::paint(painter, rect, paint, CoreGeometry{nodes_, labels_, shape_}, lit, coreScale, layers);
+    if (avatar_ != AvatarLook::Core) {
+        const bool active = mode_ != CoreMode::Idle && mode_ != CoreMode::Offline;
+        NexaCorePainter::paintAvatar(painter, rect, avatar_, paint.accent, paint.act, shownLevel_, t, active,
+                                     customAvatarPixmap_);
+        return;
+    }
+    NexaCorePainter::paint(painter, rect, paint, CoreGeometry{nodes_, labels_, shape_, avatar_, &customAvatarPixmap_},
+                           lit, coreScale, layers);
 }
 
 void NexaCoreWidget::paintEvent(QPaintEvent *) {
@@ -260,8 +292,15 @@ QPixmap NexaCoreWidget::snapshot(CoreMode mode, int size, bool nodes, qreal devi
     const CoreFrame frame = coreFrame(mode, 0.0, 0.0, 10.0, style_);
     const CoreLayer layer{mode, frame, paint.accent, 1.0};
     const std::array<CoreLayer, 1> layers{layer};
-    NexaCorePainter::paint(painter, QRectF(0, 0, size, size).adjusted(0.5, 0.5, -0.5, -0.5), paint,
-                           CoreGeometry{nodes, false, shape_}, litFor(mode), 1.0, layers);
+    const QRectF bounds = QRectF(0, 0, size, size).adjusted(0.5, 0.5, -0.5, -0.5);
+    if (avatar_ != AvatarLook::Core) {
+        const bool active = mode != CoreMode::Idle && mode != CoreMode::Offline;
+        NexaCorePainter::paintAvatar(painter, bounds, avatar_, paint.accent, paint.act, 0.0, 0.0, active,
+                                     customAvatarPixmap_);
+        return pixmap;
+    }
+    NexaCorePainter::paint(painter, bounds, paint,
+                           CoreGeometry{nodes, false, shape_, avatar_, &customAvatarPixmap_}, litFor(mode), 1.0, layers);
     return pixmap;
 }
 

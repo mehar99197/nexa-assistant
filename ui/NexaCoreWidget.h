@@ -41,6 +41,7 @@ class NexaCoreWidget : public QWidget {
     Q_PROPERTY(int coreShape READ coreShapeIndex WRITE setCoreShapeIndex)     // CoreShape, from the design
 public:
     explicit NexaCoreWidget(QWidget *parent = nullptr);
+    ~NexaCoreWidget() override;
 
     CoreMode mode() const { return mode_; }
     void setMode(CoreMode mode);
@@ -52,6 +53,10 @@ public:
     void setShape(CoreShape shape);
     int coreShapeIndex() const { return static_cast<int>(shape_); }
     void setCoreShapeIndex(int index);
+    AvatarLook avatarLook() const { return avatar_; }
+    void setAvatarLook(AvatarLook look);
+    QString customAvatarPath() const { return customAvatarPath_; }
+    void setCustomAvatarPath(const QString &path);
     void setLevel(double level);                // the microphone, 0 … 1
     void setLitNodes(CoreNodes nodes);          // satellites an action lights, besides the state's own
     void setShowNodes(bool show);
@@ -123,6 +128,9 @@ private:
     CoreMode previous_{CoreMode::Idle};
     CoreStyle style_{CoreStyle::Classic};
     CoreShape shape_{CoreShape::Ring};
+    AvatarLook avatar_{AvatarLook::Core};
+    QString customAvatarPath_;
+    QPixmap customAvatarPixmap_;
     std::optional<CoreMode> pending_;       // waits until the fast-path snap has shown
     QElapsedTimer clock_;
     qint64 modeStartMs_{0};

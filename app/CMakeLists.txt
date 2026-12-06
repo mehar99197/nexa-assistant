@@ -35,6 +35,11 @@ qt_add_executable(nexa_assistant
     TaskTranscriptDrawer.h TaskTranscriptDrawer.cc
     VoiceEnrolmentDialog.h VoiceEnrolmentDialog.cc
     VoiceSampleDialog.h VoiceSampleDialog.cc
+    WorldGlobeWidget.h WorldGlobeWidget.cc
+    WaveformWidget.h WaveformWidget.cc
+    CircuitTracesWidget.h CircuitTracesWidget.cc
+    MiniOverlayWindow.h MiniOverlayWindow.cc
+    WindowsStartup.h WindowsStartup.cc
 )
 
 set_target_properties(nexa_assistant PROPERTIES OUTPUT_NAME nexa-assistant)

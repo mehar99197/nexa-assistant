@@ -484,3 +484,324 @@ QFrame#lockBar { background: @errorSoft@; border: 1px solid @errorLine@; border-
 QLabel#lockText { color: @text@; font-weight: 600; background: transparent; }
 QPushButton#unlockButton { background: @error@; color: @ground@; border: 0; padding: 8px 14px; font-weight: 700; }
 QPushButton#unlockButton:disabled { background: @errorSoft2@; color: @muted@; }
+
+/* ---- Mission Control sci-fi HUD (Halo, Nebula, Pulse, Eclipse) */
+QFrame#topCompactBar {
+    background: @glass@;
+    border: 0;
+    border-bottom: 1px solid @line@;
+}
+QLabel#brandBadge {
+    background: @accentSoft@;
+    color: @idle@;
+    border: 1px solid @accentLine@;
+    border-radius: 7px;
+    font-weight: 700;
+    font-size: 13px;
+}
+QLabel#appTitle { font-size: 14px; font-weight: 600; color: @text@; }
+QLabel#voiceStatusPill {
+    background: @accentSoft@;
+    color: @idle@;
+    border: 1px solid @accentLine@;
+    border-radius: 12px;
+    padding: 3px 11px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#voiceStatusPill[mode="idle"] {
+    background: @panel@;
+    color: @muted@;
+    border: 1px solid @line@;
+}
+QLabel#voiceStatusPill[mode="think"] {
+    background: @thinkSoft@;
+    color: @think@;
+    border: 1px solid @thinkLine@;
+}
+QLabel#voiceStatusPill[mode="error"] {
+    background: @errorSoft@;
+    color: @error@;
+    border: 1px solid @errorLine@;
+}
+QFrame#hotkeyBadge {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: 8px;
+}
+QLabel#hotkeyKey {
+    background: @panel2@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-family: "@mono@";
+    font-weight: 600;
+}
+QPushButton#topChip, QToolButton#topChip {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 9px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+QPushButton#topChip:hover, QToolButton#topChip:hover {
+    background: @panel2@;
+    border-color: @accentLine@;
+}
+QPushButton#topChip:checked, QToolButton#topChip:checked {
+    background: @accentSoft@;
+    border-color: @idle@;
+    color: @idle@;
+}
+QFrame#hudCard {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: @radius@px;
+}
+QFrame#coreChamber {
+    background: @ground@;
+    border: 1px solid @accentLine@;
+    border-radius: @radius@px;
+}
+QPushButton#circuitNode {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 10px 14px;
+    text-align: left;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+QPushButton#circuitNode:hover { background: @panel2@; border-color: @accentLine@; }
+QPushButton#circuitNode:checked, QPushButton#circuitNode[active="true"] {
+    background: @accentSoft@;
+    border: 1px solid @idle@;
+    color: @idle@;
+}
+QPushButton#circuitNode[kind="skills"]:checked {
+    background: @actSoft@;
+    border-color: @act@;
+    color: @act@;
+}
+QPushButton#circuitNode[kind="character"]:checked {
+    background: @thinkSoft@;
+    border-color: @think@;
+    color: @think@;
+}
+QPushButton#circuitNode[kind="settings"]:checked {
+    background: @panel2@;
+    border-color: @text@;
+    color: @text@;
+}
+QPushButton#briefingPick {
+    background: @panel2@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 10px 12px;
+    text-align: left;
+}
+QPushButton#briefingPick:hover {
+    background: @accentSoft@;
+    border-color: @accentLine@;
+}
+QLabel#sectionTag {
+    color: @idle@;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+}
+QLabel#mutedCaption { color: @muted@; font-size: 11px; }
+QLabel#stageStateLabel {
+    color: @idle@;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+QLabel#stageTranscript {
+    color: @text@;
+    font-size: 13px;
+}
+QPushButton#talkPill {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @accentLine@;
+    border-radius: 18px;
+    padding: 7px 18px;
+    font-weight: 700;
+}
+QPushButton#talkPill:hover { background: @panel2@; border-color: @idle@; }
+QPushButton#talkPill[active="true"] { background: @idle@; color: @onAccent@; }
+QPushButton#personaCard {
+    background: @panel2@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 10px;
+    text-align: left;
+}
+QPushButton#personaCard:hover { border-color: @accentLine@; }
+QPushButton#personaCard:checked {
+    background: @accentSoft@;
+    border: 1px solid @idle@;
+}
+QPushButton#themeSwatch {
+    background: @ground@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 6px;
+}
+QPushButton#themeSwatch:checked { border: 2px solid @idle@; background: @accentSoft@; }
+QPushButton#panelTab {
+    background: transparent;
+    color: @muted@;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 6px 10px;
+    font-weight: 600;
+}
+QPushButton#panelTab:checked {
+    color: @idle@;
+    border-bottom: 2px solid @idle@;
+}
+QPushButton#dockCard {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: 12px;
+    padding: 10px 14px;
+    text-align: left;
+}
+QPushButton#dockCard:hover, QPushButton#dockCard:checked {
+    background: @accentSoft@;
+    border-color: @idle@;
+}
+QPushButton#callAnswer {
+    background: @act@;
+    color: @onAccent@;
+    border: 0;
+    border-radius: 28px;
+    font-weight: 700;
+}
+QPushButton#callDecline, QPushButton#callEnd {
+    background: @error@;
+    color: @ground@;
+    border: 0;
+    border-radius: 28px;
+    font-weight: 700;
+}
+QFrame#miniOverlayPill {
+    background: @panel@;
+    border: 1px solid @accentLine@;
+    border-radius: 26px;
+}
+QFrame#miniReplyCard {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: 14px;
+}
+QFrame#miniOrbFrame {
+    background: @panel@;
+    border: 1px solid @accentLine@;
+    border-radius: 32px;
+}
+QLabel#miniStatus { color: @text@; font-size: 12px; font-weight: 600; }
+QLabel#miniCallBadge {
+    background: @actSoft@;
+    color: @act@;
+    border: 1px solid @actLine@;
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+QLabel#miniReplyTitle { color: @idle@; font-size: 11px; font-weight: 700; letter-spacing: 0.8px; }
+QLabel#miniReplyBody { color: @text@; font-size: 13px; }
+QPushButton#miniActionBtn, QPushButton#miniToggleBtn {
+    background: @panel2@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#miniIconBtn {
+    background: @panel2@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 0px;
+    font-size: 13px;
+    font-weight: 700;
+}
+QPushButton#miniActionBtn:hover, QPushButton#miniToggleBtn:hover, QPushButton#miniIconBtn:hover {
+    border-color: @accentLine@;
+    background: @accentSoft@;
+}
+QPushButton#miniToggleBtn:checked {
+    background: @accentSoft@;
+    border-color: @idle@;
+    color: @idle@;
+}
+QPushButton#stopChip {
+    background: @errorSoft@;
+    color: @error@;
+    border: 1px solid @errorLine@;
+    border-radius: 9px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#hudTile {
+    background: @panel2@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 10px 12px;
+    color: @text@;
+    font-size: 12px;
+}
+QLabel#pickTitle {
+    color: @text@;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#quickPrompt {
+    background: @panel2@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 9px 12px;
+    text-align: left;
+    font-weight: 600;
+}
+QPushButton#quickPrompt:hover {
+    background: @accentSoft@;
+    border-color: @accentLine@;
+}
+QListWidget#hudList {
+    background: @ground@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 4px;
+}
+QPlainTextEdit#voiceInput {
+    background: @ground@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 6px 10px;
+}
+QPlainTextEdit#voiceInput:focus {
+    border-color: @accentLine@;
+}
+QCheckBox#skillToggle {
+    background: @panel2@;
+    border: 1px solid @line@;
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-weight: 500;
+}
+QCheckBox#skillToggle:checked {
+    border-color: @accentLine@;
+}

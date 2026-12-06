@@ -71,6 +71,7 @@ signals:
     void talkPressed();
     void talkReleased();
     void forgetRequested();
+    void callRequested();
     void unlockRequested();
     void approvalAnswered(quint64 id, bool allow);
 

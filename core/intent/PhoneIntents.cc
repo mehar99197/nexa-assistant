@@ -103,6 +103,10 @@ std::optional<IntentMatch> media(const IntentInput &input) {
 
 std::optional<IntentMatch> call(const IntentInput &input) {
     const QString &text = input.normalized;
+    // "call me", "call my phone", "ring my phone" -> Nexa calls the user's phone (In-App or Twilio PSTN).
+    if (whole(u"(?:call|ring|phone)\\s+(?:me|my\\s+(?:phone|mobile|android|cell))"_s, text).hasMatch()) {
+        return tool(u"call_my_phone"_s, {{u"reason"_s, u"Requested by user"_s}});
+    }
     // A number needs no "on my phone": nobody chats about calling 0300 1234567.
     static const QString number = u"(\\+?\\d[\\d\\s\\-().]{1,20}\\d)"_s;
     if (QRegularExpressionMatch m = whole(u"(?:call|dial|ring|phone)\\s+"_s + number + u"(?:"_s + kOnPhone + u")?"_s, text);

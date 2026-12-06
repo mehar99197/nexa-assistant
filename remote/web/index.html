@@ -14,7 +14,10 @@
 <body>
 <header>
   <span class="brand"><span id="brand-core" class="core core-mark" aria-hidden="true"></span>Nexa</span>
-  <span id="status" class="pill"><span class="dot" aria-hidden="true"></span><span id="status-text">connecting…</span></span>
+  <div class="header-actions">
+    <button id="call-btn" type="button" class="call-chip" hidden>Call Nexa</button>
+    <span id="status" class="pill"><span class="dot" aria-hidden="true"></span><span id="status-text">connecting…</span></span>
+  </div>
 </header>
 
 <section id="pair" hidden>
@@ -60,5 +63,21 @@
     <p id="talk-hint">Tap to talk. Hold for push-to-talk.</p>
   </div>
 </main>
+
+<section id="call-overlay" hidden role="dialog" aria-label="Nexa Voice Call">
+  <div class="call-card">
+    <p class="call-tag">PC LINK · VOICE CALL</p>
+    <h2 id="call-title">Nexa Assistant</h2>
+    <p id="call-sub">Calling…</p>
+    <div id="call-incoming-actions" class="call-actions" hidden>
+      <button id="call-answer" type="button" class="call-answer">Answer</button>
+      <button id="call-decline" type="button" class="call-end">Decline</button>
+    </div>
+    <div id="call-active-actions" class="call-actions" hidden>
+      <button id="call-mute" type="button" class="call-chip">Mute</button>
+      <button id="call-end" type="button" class="call-end">End Call</button>
+    </div>
+  </div>
+</section>
 </body>
 </html>

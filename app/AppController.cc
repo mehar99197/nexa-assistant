@@ -1104,6 +1104,15 @@ ProviderConfig *AppController::activeProviderConfig() {
 
 QString AppController::basePrompt(const QString &source) const {
     QString prompt = config_.systemPrompt;
+    if (config_.character.persona == u"mentor"_s) {
+        prompt += u"\n\nPersona: Act as a calm, insightful mentor who explains reasoning clearly and asks thoughtful "
+                  "guiding questions when helpful."_s;
+    } else if (config_.character.persona == u"best_friend"_s) {
+        prompt += u"\n\nPersona: Act as a warm, relaxed, encouraging best friend while staying genuinely helpful and "
+                  "concise."_s;
+    } else if (config_.character.persona == u"custom"_s && !config_.character.customPrompt.trimmed().isEmpty()) {
+        prompt += u"\n\nPersona (%1): %2"_s.arg(config_.character.customName, config_.character.customPrompt.trimmed());
+    }
     if (services_.voice) prompt += u"\n\n"_s + voicePromptParagraph(config_.voice.wakeName);
     if (!screenShared_) {
         prompt += u"\n\nThe user is not sharing their screen, so you cannot see it: take_screenshot and the screen_* tools "

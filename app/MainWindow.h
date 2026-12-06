@@ -22,7 +22,10 @@ class QBoxLayout;
 class QComboBox;
 class QDragEnterEvent;
 class QDropEvent;
+class QFrame;
 class QHBoxLayout;
+class QLineEdit;
+class QListWidget;
 class QMimeData;
 class QLabel;
 class QPlainTextEdit;
@@ -37,12 +40,16 @@ class ActivityStream;
 class AgentsRail;
 class AppController;
 class AttachmentLoader;
+class CircuitTracesWidget;
 class CoreCard;
+class MiniOverlayWindow;
 class MissionBoard;
 class ProcessStats;
 class TaskListModel;
 class TaskStrip;
 class TaskTranscriptDrawer;
+class WaveformWidget;
+class WorldGlobeWidget;
 class ChatView;
 class GlobalShortcuts;
 class HttpClient;
@@ -73,6 +80,11 @@ public:
     void snapshotSettings(const QString &directory, std::function<void()> done = {});
     // Wears a palette and a design for this run, without touching the settings (--theme, --design).
     void wear(const QString &palette, const QString &design);
+    // Floating mini-overlay mode (compact top bar / corner orb).
+    void showFloating(bool floating, bool persist = true);
+    bool isFloating() const;
+    MiniOverlayWindow *miniOverlay() const { return miniOverlay_; }
+    void setCallActive(bool active, const QString &label = {});
     // The Hardcore switch: on asks first (and names the ways out), unless `ask` is false (--hardcore).
     void setHardcore(bool on, bool ask = true);
     // Asked when the window is closed: true means "hidden to the tray, keep running".
@@ -143,7 +155,17 @@ private:
     void refreshAttachmentStrip();
     void askApproval(quint64 task, quint64 actionId);
     void buildMission();                // the Mission Control pieces, built once
+    void buildHud();                    // the Stonic-inspired Mission Control HUD pieces, built once
+    void applyAvatarFromConfig();       // syncs Orbital Core / Light-Form / Hologram / Custom Avatar image
+    void importCustomAvatar();          // file picker to import PNG/JPG/WebP avatar image
+    void refreshBriefing();
+    void refreshMemoryDrawer();
+    void refreshNotesTab();
+    void refreshHistoryTab();
+    void refreshSettingsQuickHub();
+    void openHudSection(int pageIndex); // 0=Core Stage, 1=Character, 2=Memory, 3=Skills, 4=Settings
     bool inMission() const { return design_.layout == WindowLayout::MissionControl; }
+    bool inHud() const { return design_.layout != WindowLayout::MissionControl; }
     void submitInput();                 // the input box's words as a task (in Mission Control, opened)
     void openTask(quint64 id);          // its transcript: in the board's place, or a window of its own
     void openAddTasks();
@@ -239,6 +261,44 @@ private:
     std::unique_ptr<ProcessStats> processStats_;
     int processTick_{0};
     double micLevel_{0};
+
+    // Stonic-inspired Mission Control HUD (Halo, Nebula, Pulse, Eclipse).
+    QWidget *hudTopBar_{nullptr};
+    QLabel *hudVoicePill_{nullptr};
+    QLabel *hudHotkeyKey_{nullptr};
+    QPushButton *hudHandsFreeBtn_{nullptr};
+    QPushButton *hudCallBtn_{nullptr};
+    QPushButton *hudFloatBtn_{nullptr};
+    QPushButton *hudMissionsBtn_{nullptr};
+    QFrame *worldCard_{nullptr};
+    WorldGlobeWidget *globe_{nullptr};
+    QWidget *briefingList_{nullptr};
+    QWidget *stageContainer_{nullptr};
+    QStackedWidget *centerViewStack_{nullptr};
+    CircuitTracesWidget *circuitStage_{nullptr};
+    NexaCoreWidget *hudCore_{nullptr};
+    WaveformWidget *waveform_{nullptr};
+    QLabel *stageStateLabel_{nullptr};
+    QLabel *stageTranscript_{nullptr};
+    QPushButton *talkPill_{nullptr};
+    QLabel *charAvatarPathLabel_{nullptr};
+    QListWidget *memoryList_{nullptr};
+    QLineEdit *memoryInput_{nullptr};
+    QLabel *visualMemCount_{nullptr};
+    QLabel *settingsSummaryLabel_{nullptr};
+    QFrame *rightHudCard_{nullptr};
+    QStackedWidget *rightTabStack_{nullptr};
+    QWidget *voiceTabHost_{nullptr};
+    QListWidget *notesList_{nullptr};
+    QLineEdit *noteInput_{nullptr};
+    QListWidget *historyList_{nullptr};
+    QLineEdit *historySearch_{nullptr};
+    QWidget *nebulaRail_{nullptr};
+    QWidget *pulseDock_{nullptr};
+    MiniOverlayWindow *miniOverlay_{nullptr};
+    QString currentReplyBuffer_;
+    QString lastUserPrompt_;
+    bool floating_{false};
 };
 
 } // namespace nexa

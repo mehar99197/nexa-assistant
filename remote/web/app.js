@@ -375,6 +375,26 @@ function showLock(locked, text) {
 $('unlock').addEventListener('click', () => {
   if (send({ t: 'unlock' })) $('unlock').disabled = true;
 });
+$('call-btn').addEventListener('click', () => send({ t: 'call_start' }));
+$('call-answer').addEventListener('click', () => {
+  if (state.callId) send({ t: 'call_accept', callId: state.callId });
+});
+$('call-decline').addEventListener('click', () => {
+  if (state.callId) send({ t: 'call_decline', callId: state.callId });
+  state.callId = null;
+  $('call-overlay').hidden = true;
+});
+$('call-end').addEventListener('click', () => {
+  if (state.callId) send({ t: 'call_end', callId: state.callId });
+  state.callId = null;
+  $('call-overlay').hidden = true;
+});
+$('call-mute').addEventListener('click', () => {
+  if (!state.callId) return;
+  state.callMuted = !state.callMuted;
+  $('call-mute').textContent = state.callMuted ? 'Unmute' : 'Mute';
+  send({ t: 'call_mute', callId: state.callId, muted: state.callMuted });
+});
 
 // One card per question, answered once; the PC says when it was settled (here, on the PC, or on another phone).
 function addApproval(message) {
@@ -422,6 +442,7 @@ function handle(message) {
       state.retry = 0;
       state.voice = Boolean(message.voice) && Boolean(navigator.mediaDevices && window.AudioWorkletNode);
       $('talk-row').hidden = !state.voice;
+      $('call-btn').hidden = !state.voice;
       setBusy(Boolean(message.busy));
       setStatus('Your PC · connected', 'ok');
       $('status').title = message.device;
@@ -442,6 +463,31 @@ function handle(message) {
       break;
     case 'settled':
       settleApproval(message.id);
+      break;
+    case 'call_incoming':
+      state.callId = message.callId || '';
+      $('call-title').textContent = message.caller || 'Nexa Assistant';
+      $('call-sub').textContent = message.reason || 'Incoming voice call…';
+      $('call-incoming-actions').hidden = false;
+      $('call-active-actions').hidden = true;
+      $('call-overlay').hidden = false;
+      break;
+    case 'call_accepted':
+      state.callId = message.callId || state.callId || '';
+      state.callMuted = false;
+      $('call-sub').textContent = 'Connected · Listening…';
+      $('call-incoming-actions').hidden = true;
+      $('call-active-actions').hidden = false;
+      $('call-overlay').hidden = false;
+      break;
+    case 'call_state':
+      if (!$('call-overlay').hidden && message.state) {
+        $('call-sub').textContent = message.state.charAt(0).toUpperCase() + message.state.slice(1) + '…';
+      }
+      break;
+    case 'call_ended':
+      state.callId = null;
+      $('call-overlay').hidden = true;
       break;
     case 'state':
       setPcMode(message.mode, Array.isArray(message.nodes) ? message.nodes : []);
@@ -506,6 +552,7 @@ function playSpeech(url) {
     if (state.speaking !== audio) return;
     state.speaking = null;
     if (state.localMode === 'speak') setLocalMode(null);
+    if (state.callId) send({ t: 'call_audio_done', callId: state.callId });
   };
   audio.onended = done;
   audio.onerror = done;

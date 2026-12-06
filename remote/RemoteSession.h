@@ -44,6 +44,12 @@ signals:
     void cancelRequested();
     void unlockRequested();
     void answered(quint64 id, bool allow);
+    void callStartRequested();
+    void callAccepted(const QString &callId);
+    void callDeclined(const QString &callId);
+    void callEndRequested(const QString &callId);
+    void callAudioDone(const QString &callId);
+    void callMuteChanged(const QString &callId, bool muted);
     void closed();
 
 private:

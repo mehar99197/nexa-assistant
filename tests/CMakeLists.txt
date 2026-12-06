@@ -53,6 +53,7 @@ add_executable(nexa_tests
     AgyProviderTest.cc
     AppContextTest.cc
     BrowserServiceTest.cc
+    BriefingStoreTest.cc
     ChromeProfilesTest.cc
     AnthropicProviderTest.cc
     ChatTestUtil.h
@@ -83,6 +84,7 @@ add_executable(nexa_tests
     NexaCoreSpecTest.cc
     NexaDesignsTest.cc
     NexaThemesTest.cc
+    NotesStoreTest.cc
     PhoneIntentTest.cc
     PhoneLookupTest.cc
     # The window's Phone panel, built from app/ like the helper's record below.
@@ -102,7 +104,7 @@ add_executable(nexa_tests
     SettingsDialogProvidersTest.cc SettingsDialogThemesTest.cc
         ../app/SettingsDialog.cc ../app/AccountSettingsPage.cc ../app/BrowserSettingsPage.cc ../app/RemoteAccess.cc
         ../app/MemorySettingsPage.cc ../app/MissionSettingsPage.cc ../app/SkillsSettingsPage.cc ../app/PhoneLink.cc
-        ../app/GlobalShortcuts.cc ../app/VoiceEnrolmentDialog.cc ../app/VoiceSampleDialog.cc
+        ../app/GlobalShortcuts.cc ../app/VoiceEnrolmentDialog.cc ../app/VoiceSampleDialog.cc ../app/WindowsStartup.cc
     SkillCatalogTest.cc
     SkillParserTest.cc
     PortalInputBackendTest.cc
@@ -130,6 +132,7 @@ add_executable(nexa_tests
     ToolCallAccumulatorTest.cc
     TtsFileRendererTest.cc
     TurnLedgerTest.cc
+    TwilioCallServiceTest.cc
     VoiceBackendsTest.cc
     VoiceSampleTest.cc
     PhonemizerTest.cc

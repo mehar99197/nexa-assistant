@@ -100,6 +100,24 @@ void RemoteSession::onText(const QString &frame) {
         }
         emit textRequest(message->text);
         return;
+    case remote::ClientMessage::Type::CallStart:
+        emit callStartRequested();
+        return;
+    case remote::ClientMessage::Type::CallAccept:
+        emit callAccepted(message->callId);
+        return;
+    case remote::ClientMessage::Type::CallDecline:
+        emit callDeclined(message->callId);
+        return;
+    case remote::ClientMessage::Type::CallEnd:
+        emit callEndRequested(message->callId);
+        return;
+    case remote::ClientMessage::Type::CallAudioDone:
+        emit callAudioDone(message->callId);
+        return;
+    case remote::ClientMessage::Type::CallMute:
+        emit callMuteChanged(message->callId, message->muted);
+        return;
     }
 }
 

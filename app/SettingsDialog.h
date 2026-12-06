@@ -231,6 +231,15 @@ private:
     QCheckBox *ngrokCheck_{nullptr};
     QLineEdit *ngrokDomain_{nullptr};
     QLabel *ngrokState_{nullptr};
+    // Bidirectional phone calling (In-App WebSocket/TLS + Twilio PSTN).
+    QCheckBox *inAppCallsCheck_{nullptr};
+    QCheckBox *autoRingPhoneCheck_{nullptr};
+    QCheckBox *twilioEnabledCheck_{nullptr};
+    QLineEdit *twilioSidEdit_{nullptr};
+    QLineEdit *twilioTokenEdit_{nullptr};
+    QLineEdit *twilioFromEdit_{nullptr};
+    QLineEdit *userPhoneEdit_{nullptr};
+    QLineEdit *twilioWebhookEdit_{nullptr};
     QSpinBox *remotePort_{nullptr};
     QLabel *remoteState_{nullptr};
     QLabel *remoteFingerprint_{nullptr};
@@ -246,6 +255,13 @@ private:
     QString themeCategory_;                     // the chip pressed
     QString themeChoice_;                       // the pack chosen, kept while a chip hides its tile
     QListWidget *designGallery_{nullptr};
+    QComboBox *personaCombo_{nullptr};
+    QLineEdit *characterNameEdit_{nullptr};
+    QComboBox *avatarLookCombo_{nullptr};
+    QLabel *avatarPathLabel_{nullptr};
+    QString customAvatarPath_;
+    QLineEdit *pttKeyEdit_{nullptr};
+    QCheckBox *startWithWindowsCheck_{nullptr};
     QPlainTextEdit *systemPromptEdit_{nullptr};
     QListWidget *mcpList_{nullptr};
     QWidget *mcpForm_{nullptr};

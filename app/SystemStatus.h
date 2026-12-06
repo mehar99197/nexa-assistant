@@ -12,18 +12,23 @@ class AdbDiscovery;
 class AndroidDevice;
 class AssetDownloader;
 class AtspiBus;
+class BriefingStore;
 class BrowserService;
 class GlobalShortcuts;
 class HelperClient;
+class HistoryStore;
 class McpConnectors;
 class MemoryStore;
+class NotesStore;
 class PairingManager;
 class PhoneLink;
 class RemoteAccess;
 class RemoteServer;
 class SherpaRuntime;
 class SpeakerGate;
+class TwilioCallService;
 class UpdateChecker;
+class VisualMemoryStore;
 class VoicePipeline;
 class SkillCatalog;
 
@@ -59,6 +64,12 @@ struct SystemStatus {
     std::function<void()> providersChanged;
     AccountManager *account{nullptr};
     UpdateChecker *updater{nullptr};
+    NotesStore *notes{nullptr};
+    BriefingStore *briefing{nullptr};
+    HistoryStore *history{nullptr};
+    VisualMemoryStore *visualMemory{nullptr};
+    TwilioCallService *twilio{nullptr};
+    std::function<void()> callPhone;
 };
 
 } // namespace nexa

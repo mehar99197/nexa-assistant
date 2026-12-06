@@ -440,7 +440,7 @@ TEST_CASE("Upgrading a version 4 config moves the old default design to Mission 
     old.version = 4;
     old.ui.design = u"studio"_s;
     ProviderRegistry::upgrade(old, installedOnly({}));
-    CHECK(old.ui.design == u"mission"_s);
+    CHECK(old.ui.design == u"halo"_s);
     CHECK(old.version == 5);
 
     Config chosen;
@@ -449,5 +449,5 @@ TEST_CASE("Upgrading a version 4 config moves the old default design to Mission 
     ProviderRegistry::upgrade(chosen, installedOnly({}));
     CHECK(chosen.ui.design == u"focus"_s);
 
-    CHECK(Config{}.ui.design == u"mission"_s);
+    CHECK(Config{}.ui.design == u"halo"_s);
 }

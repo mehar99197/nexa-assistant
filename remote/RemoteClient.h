@@ -105,6 +105,12 @@ public:
     void cancel();
     bool unlock();                                      // Unlock PC (hardcore mode); false when not online
     bool answer(quint64 id, bool allow);                // a question a task waits on
+    bool startCall();
+    bool acceptCall(const QString &callId);
+    bool declineCall(const QString &callId);
+    bool endCall(const QString &callId);
+    bool sendCallAudioDone(const QString &callId);
+    bool setCallMuted(const QString &callId, bool muted);
 
     // GET a path on the server — the spoken reply — under the same trust rules.
     void fetch(const QString &path, std::function<void(Result<QByteArray>)> done);

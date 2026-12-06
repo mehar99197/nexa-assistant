@@ -1,9 +1,11 @@
 #include "PhoneWindow.h"
 
+#include "CallPage.h"
 #include "ChatPage.h"
 #include "PairPage.h"
 #include "PhoneSettings.h"
 #include "Recorder.h"
+#include "RingtonePlayer.h"
 #include "SpeechPlayer.h"
 #include "core/Logging.h"
 
@@ -38,8 +40,11 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     pages_ = new QStackedWidget(this);
     pair_ = new PairPage(pages_);
     chat_ = new ChatPage(pages_);
+    call_ = new CallPage(pages_);
+    ringtone_ = new RingtonePlayer(this);
     pages_->addWidget(pair_);
     pages_->addWidget(chat_);
+    pages_->addWidget(call_);
     setCentralWidget(pages_);
 
     connect(pair_, &PairPage::pairRequested, this, &PhoneWindow::onPairRequested);
@@ -51,6 +56,32 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(chat_, &ChatPage::talkPressed, this, &PhoneWindow::onTalkPressed);
     connect(chat_, &ChatPage::talkReleased, this, &PhoneWindow::onTalkReleased);
     connect(chat_, &ChatPage::forgetRequested, this, &PhoneWindow::forget);
+    connect(chat_, &ChatPage::callRequested, this, [this] {
+        if (!client_->isOnline()) return;
+        client_->startCall();
+    });
+    connect(call_, &CallPage::answerClicked, this, [this] {
+        ringtone_->stop();
+        if (!activeCallId_.isEmpty()) client_->acceptCall(activeCallId_);
+    });
+    connect(call_, &CallPage::declineClicked, this, [this] {
+        ringtone_->stop();
+        if (!activeCallId_.isEmpty()) client_->declineCall(activeCallId_);
+        activeCallId_.clear();
+        pages_->setCurrentWidget(chat_);
+    });
+    connect(call_, &CallPage::endClicked, this, [this] {
+        ringtone_->stop();
+        recorder_->stop();
+        player_->stop();
+        if (!activeCallId_.isEmpty()) client_->endCall(activeCallId_);
+        activeCallId_.clear();
+        pages_->setCurrentWidget(chat_);
+    });
+    connect(call_, &CallPage::muteToggled, this, [this](bool muted) {
+        if (!activeCallId_.isEmpty()) client_->setCallMuted(activeCallId_, muted);
+        if (muted) recorder_->stop();
+    });
 
     connect(client_, &RemoteClient::stateChanged, this, &PhoneWindow::onStateChanged);
     connect(client_, &RemoteClient::welcomed, this, &PhoneWindow::onWelcomed);
@@ -67,7 +98,10 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
 
     connect(recorder_, &Recorder::recorded, this, &PhoneWindow::onRecorded);
     connect(recorder_, &Recorder::stopped, this, &PhoneWindow::onRecordingStopped);
-    connect(recorder_, &Recorder::level, chat_, &ChatPage::setLevel);
+    connect(recorder_, &Recorder::level, this, [this](double lvl) {
+        chat_->setLevel(lvl);
+        if (call_) call_->setLevel(lvl);
+    });
     connect(recorder_, &Recorder::failed, this, [this](const QString &reason) {
         tapRecording_ = false;
         chat_->setRecording(false);
@@ -77,6 +111,11 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(player_, &SpeechPlayer::started, this, [this] { setLocalMode(CoreMode::Speaking); });
     connect(player_, &SpeechPlayer::finished, this, [this] {
         if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
+        if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_) {
+            client_->sendCallAudioDone(activeCallId_);
+            call_->setCallState(tr("Listening…"), CoreMode::Listening);
+            if (!call_->isMuted()) beginRecording();
+        }
     });
     connect(player_, &SpeechPlayer::failed, this, [this](const QString &reason) {
         chat_->addMessage(ChatPage::Kind::Error, reason);
@@ -288,6 +327,39 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         break;
     case Type::Settled:
         chat_->settleApproval(message.id);
+        break;
+    case Type::CallIncoming:
+        activeCallId_ = message.callId;
+        call_->showIncoming(message.caller.isEmpty() ? tr("Nexa") : message.caller, message.reason);
+        pages_->setCurrentWidget(call_);
+        ringtone_->start();
+        break;
+    case Type::CallAccepted:
+        ringtone_->stop();
+        activeCallId_ = message.callId;
+        call_->showActive(tr("Nexa"));
+        pages_->setCurrentWidget(call_);
+        if (!call_->isMuted()) {
+            call_->setCallState(tr("Listening…"), CoreMode::Listening);
+            beginRecording();
+        }
+        break;
+    case Type::CallEnded:
+        ringtone_->stop();
+        recorder_->stop();
+        player_->stop();
+        activeCallId_.clear();
+        pages_->setCurrentWidget(chat_);
+        break;
+    case Type::CallState:
+        if (pages_->currentWidget() == call_) {
+            const QString s = message.callState;
+            const CoreMode m = s == u"speaking"_s  ? CoreMode::Speaking
+                             : s == u"thinking"_s  ? CoreMode::Thinking
+                             : s == u"listening"_s ? CoreMode::Listening
+                                                   : CoreMode::Idle;
+            call_->setCallState(s.isEmpty() ? tr("Connected") : s, m);
+        }
         break;
     case Type::Welcome:
     case Type::Pong:

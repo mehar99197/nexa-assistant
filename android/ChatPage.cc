@@ -63,6 +63,12 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     status_ = new ElidedLabel(this);
     status_->setObjectName(u"statusPill"_s);
     header->addWidget(status_);
+    auto *callBtn = new QPushButton(tr("Call"), this);
+    callBtn->setObjectName(u"topChip"_s);
+    callBtn->setToolTip(tr("Start a live voice call with Nexa on your PC"));
+    callBtn->setCursor(Qt::PointingHandCursor);
+    connect(callBtn, &QPushButton::clicked, this, &ChatPage::callRequested);
+    header->addWidget(callBtn);
     more_ = new QToolButton(this);
     more_->setObjectName(u"moreButton"_s);
     more_->setPopupMode(QToolButton::InstantPopup);
