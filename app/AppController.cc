@@ -20,6 +20,7 @@
 #include "voice/listen/SpeakerGate.h"
 #include "voice/pipeline/VoicePipeline.h"
 #include "voice/stt/ISpeechRecognizer.h"
+#include "voice/tts/CloudVoices.h"
 #include "voice/tts/ITextToSpeech.h"
 
 #include <QElapsedTimer>
@@ -82,6 +83,9 @@ AppController::AppController(AppServices services, Config config, QString enviro
         if (shown_ == id) {
             setReplying(true);
             emit replyStarted(source);
+            if (const Task *task = mission_->task(id); task && !task->fastPath && !task->providerName.isEmpty()) {
+                emit statusChanged(tr("Running on %1…").arg(task->providerName), false);
+            }
         }
     });
     connect(mission_.get(), &MissionControl::taskReplyRoute, this, [this](quint64 id, const QString &route) {
@@ -318,6 +322,14 @@ void AppController::refreshModels() {
         setOffline(false);
         models_ = result.value();
         if (currentModel().isEmpty() && !models_.isEmpty()) setCurrentModel(pickDefaultModel(models_));
+        if (const ProviderConfig *active = config_.active();
+            active && ProviderRegistry::isNexaManaged(*active)
+            && ((active->ttsModel.trimmed().isEmpty()
+                 && std::any_of(models_.cbegin(), models_.cend(), CloudVoices::isSpeechModel))
+                || (active->sttModel.trimmed().isEmpty()
+                    && std::any_of(models_.cbegin(), models_.cend(), CloudVoices::isRecognitionModel)))) {
+            applyVoiceConfig();
+        }
         emit modelsChanged(models_, currentModel());
         emit statusChanged(tr("%1: %2 models available").arg(providerName()).arg(models_.size()), false);
     });
@@ -728,6 +740,13 @@ void AppController::setScreenShared(bool shared) {
     emit screenSharingChanged(shared);
 }
 
+void AppController::setAutoShareScreen(bool shared) {
+    setScreenShared(shared);
+    if (config_.ui.autoShareScreen == shared) return;
+    config_.ui.autoShareScreen = shared;
+    persist();
+}
+
 QString AppController::appContextName() const {
     return services_.context && services_.context->isActive() ? services_.context->app().name : QString();
 }
@@ -979,8 +998,18 @@ Result<std::shared_ptr<IAiProvider>> AppController::createProvider(const ModelCh
 
 QString AppController::modelFor(const ModelChoice &choice) {
     if (choice.isAuto()) return currentModel();
-    if (!choice.model.isEmpty()) return choice.model;
     const ProviderConfig *chosen = config_.provider(choice.provider);
+    if (!choice.model.isEmpty()) {
+        // When routing nexa-smart / nexa-fast on the managed Nexa AI relay, fall back gracefully to the
+        // loaded active model if this relay's /models response does not expose the requested alias yet.
+        const ProviderConfig *active = config_.active();
+        if (chosen && ProviderRegistry::isNexaManaged(*chosen) && active && active->id == chosen->id
+            && !models_.isEmpty() && !models_.contains(choice.model)
+            && (choice.model == u"nexa-smart"_s || choice.model == u"nexa-fast"_s)) {
+            return currentModel();
+        }
+        return choice.model;
+    }
     return chosen ? chosen->defaultModel : QString();
 }
 
@@ -1071,6 +1100,40 @@ ProviderConfig AppController::runtimeProvider(const ProviderConfig &provider) co
         copy.apiKey = services_.account->licenseToken();
         if (copy.baseUrl.isEmpty() || copy.baseUrl == u"https://nexadownloadmanager.com/api/assistant/v1"_s) {
             copy.baseUrl = services_.account->nexaAiBaseUrl();
+        }
+        // Enable cloud-first speech through Nexa AI automatically when signed in
+        // (falls back to other cloud voice providers and then local whisper.cpp / Piper / OS speech).
+        if (!copy.apiKey.isEmpty() && services_.account->verifiedFeatures().nexaAi) {
+            if (copy.sttModel.trimmed().isEmpty()) {
+                QString sttModel;
+                if (const ProviderConfig *active = config_.active(); active && active->id == copy.id) {
+                    for (const QString &m : models_) {
+                        if (m.startsWith(u"nexa-stt"_s, Qt::CaseInsensitive)) {
+                            sttModel = m;
+                            break;
+                        }
+                        if (sttModel.isEmpty() && CloudVoices::isRecognitionModel(m)) sttModel = m;
+                    }
+                }
+                copy.sttModel = sttModel.isEmpty() ? u"nexa-fast"_s : sttModel;
+            }
+            if (copy.ttsModel.trimmed().isEmpty() && !models_.isEmpty()) {
+                const ProviderConfig *active = config_.active();
+                if (active && active->id == copy.id) {
+                    QString voiceModel;
+                    for (const QString &m : models_) {
+                        if (m.startsWith(u"nexa-voice"_s, Qt::CaseInsensitive)) {
+                            voiceModel = m;
+                            break;
+                        }
+                        if (voiceModel.isEmpty() && CloudVoices::isSpeechModel(m)) voiceModel = m;
+                    }
+                    if (!voiceModel.isEmpty()) {
+                        copy.ttsModel = voiceModel;
+                        if (copy.ttsVoice.trimmed().isEmpty()) copy.ttsVoice = u"nova"_s;
+                    }
+                }
+            }
         }
     }
     return copy;

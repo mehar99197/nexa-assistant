@@ -1,5 +1,7 @@
 #include "core/mission/ModelFit.h"
 
+#include "core/mission/RoleClassifier.h"
+
 #include <algorithm>
 
 using namespace Qt::StringLiterals;
@@ -7,6 +9,10 @@ using namespace Qt::StringLiterals;
 namespace nexa {
 
 namespace {
+
+bool isNexaAiId(const QString &id) {
+    return id == u"nexa-ai"_s || id.startsWith(u"nexa-ai-"_s);
+}
 
 bool sees(const ProviderFacts &provider) {
     return provider.vision || !provider.imageModels.isEmpty();
@@ -21,11 +27,22 @@ QString seeingModel(const ProviderFacts &provider) {
 } // namespace
 
 ModelChoice ModelFit::resolve(AgentRole role, const MissionConfig &mission, const QList<ProviderFacts> &providers) {
+    return resolve(role, {}, mission, providers);
+}
+
+ModelChoice ModelFit::resolve(AgentRole role, const QString &taskText, const MissionConfig &mission,
+                              const QList<ProviderFacts> &providers) {
     const auto chosen = mission.roleModels.constFind(roleKey(role));
     if (chosen != mission.roleModels.cend() && !chosen->isAuto()) {
         const bool present = std::any_of(providers.cbegin(), providers.cend(),
                                          [&chosen](const ProviderFacts &p) { return p.id == chosen->provider; });
         if (present) return *chosen;
+    }
+    const auto first = std::find_if(providers.cbegin(), providers.cend(),
+                                    [](const ProviderFacts &p) { return p.isFirstChoice; });
+    if (first != providers.cend() && isNexaAiId(first->id)) {
+        const QString model = RoleClassifier::isSmartTask(taskText, role) ? u"nexa-smart"_s : u"nexa-fast"_s;
+        return ModelChoice{first->id, model};
     }
     return defaultFor(role, providers);
 }

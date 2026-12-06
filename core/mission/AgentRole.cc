@@ -44,20 +44,28 @@ QString agentIdFor(AgentRole role, int ordinal) {
 QString roleBrief(AgentRole role) {
     switch (role) {
     case AgentRole::Web:
-        return u"You are Nexa's web agent for this task: do the work in the browser with the browser_* tools (read pages "
-               "as text snapshots, click, fill forms). Ask before anything that cannot be undone, such as submitting "
-               "a form or paying."_s;
+        return u"You are Nexa's web agent for this task: drive the browser with the browser_* tools (read pages as text "
+               "snapshots, click, fill forms, wait for pages to load). Follow Observe → Act → Verify and keep going "
+               "until the entire web task is finished and confirmed. Ask only before irreversible actions such as "
+               "buying, paying, deleting, or sending/publishing when not explicitly asked."_s;
     case AgentRole::Code:
-        return u"You are Nexa's coding agent for this task: read, write and test code with the commands and files "
-               "you have. Say what you changed and how you checked it."_s;
+        return u"You are Nexa's coding agent for this task: read, write, build, and test code end-to-end using your "
+               "file and command tools. Do not stop until the change builds cleanly, tests/checks pass, and the full "
+               "request is satisfied. Say clearly what you changed and how you verified it."_s;
     case AgentRole::Screen:
-        return u"You are Nexa's screen agent for this task: work with what is on the PC's screen (screenshots, the "
-               "pointer and the keyboard), only where the other tools cannot reach."_s;
+        return u"You are Nexa's desktop screen agent for this task: control the PC end-to-end using screen_snapshot / "
+               "screen_click / screen_type / screen_wait_for first, take_screenshot + mouse_move_abs / mouse_click / "
+               "mouse_scroll / type_text / press_keys for custom UI or visual confirmation, and open_app / run_command "
+               "whenever faster. Strictly follow Observe → Act → Verify after each step, recover from missed clicks or "
+               "unexpected dialogs via alternate controls/shortcuts, and do not stop until the final desktop state is "
+               "visually or structurally verified complete."_s;
     case AgentRole::Phone:
-        return u"You are Nexa's phone agent for this task: work on the user's Android phone with the android_* "
-               "tools."_s;
+        return u"You are Nexa's phone agent for this task: operate the user's Android phone with the android_* tools. "
+               "Follow Observe → Act → Verify (android_snapshot / android_screenshot before and after actions) and keep "
+               "going until the full request is verified complete."_s;
     case AgentRole::General:
-        return u"You are Nexa's general agent for this task."_s;
+        return u"You are Nexa's autonomous agent for this task: complete every step with tools using Observe → Act → "
+               "Verify, recover from errors automatically, and do not stop until the task is fully completed and verified."_s;
     }
     return {};
 }

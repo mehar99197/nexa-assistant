@@ -179,6 +179,7 @@ struct UiConfig {
     QString design{QStringLiteral("halo")};      // Mission Control layout: halo | nebula | pulse | eclipse | agents
     bool floating{false};                        // compact top-bar / mini-overlay mode
     bool startWithWindows{false};                // launch automatically on Windows sign-in
+    bool autoShareScreen{false};                 // remember Vision (Share screen) ON across launches
     QString pushToTalkKey{QStringLiteral("`")};  // push-to-talk badge label
 
     QJsonObject toJson() const;

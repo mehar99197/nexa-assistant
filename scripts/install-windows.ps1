@@ -24,9 +24,16 @@ if (!(Test-Path $exeSrc)) {
     throw "Built binary not found at $exeSrc — run cmake --build build first."
 }
 
-Write-Host "==> Staging executables and OpenSSL runtime into $stage..."
+Write-Host "==> Staging executables, built shared libraries, and OpenSSL runtime into $stage..."
 Copy-Item $exeSrc -Destination $stage -Force
 if (Test-Path $phoneSrc) { Copy-Item $phoneSrc -Destination $stage -Force }
+
+Get-ChildItem -Path $BuildDir -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -notlike "*\tests\*" -and $_.FullName -notlike "*\CMakeFiles\*" } |
+    ForEach-Object {
+        $dest = Join-Path $stage $_.Name
+        if (!(Test-Path $dest)) { Copy-Item $_.FullName -Destination $dest -Force }
+    }
 
 foreach ($extra in @("openssl.exe", "libssl-3-x64.dll", "libcrypto-3-x64.dll", "Qt6Svg.dll")) {
     $p = Join-Path $ucrtBin $extra

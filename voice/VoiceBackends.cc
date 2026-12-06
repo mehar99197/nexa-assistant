@@ -41,14 +41,23 @@ QString cannotSpeak(const ProviderConfig &provider) {
     }
     if (provider.kind != kKindOpenAiCompatible) return u"no speech models"_s;
     if (provider.baseUrl.trimmed().isEmpty()) return u"no address"_s;
+    const bool nexaManaged = provider.id == u"nexa-ai"_s || provider.id.startsWith(u"nexa-ai-"_s);
+    if (nexaManaged && provider.apiKey.isEmpty()) return u"sign in to Nexa account"_s;
     if (provider.requiresKey && provider.apiKey.isEmpty()) return u"no API key"_s;
     return {};
 }
 
-// The first choice, then the others in the list's order.
+// Priority order for automatic cloud voice: Nexa AI (managed cloud relay) first when signed in,
+// then the active provider, then the remaining providers in list order.
 QList<const ProviderConfig *> inChainOrder(const Config &config) {
     QList<const ProviderConfig *> order;
-    if (const ProviderConfig *first = config.active()) order.append(first);
+    for (const ProviderConfig &provider : config.providers) {
+        const bool nexaManaged = provider.id == u"nexa-ai"_s || provider.id.startsWith(u"nexa-ai-"_s);
+        if (nexaManaged && cannotSpeak(provider).isEmpty() && !order.contains(&provider)) {
+            order.append(&provider);
+        }
+    }
+    if (const ProviderConfig *first = config.active(); first && !order.contains(first)) order.append(first);
     for (const ProviderConfig &provider : config.providers) {
         if (!order.contains(&provider)) order.append(&provider);
     }
@@ -139,7 +148,22 @@ bool VoiceBackends::whisperBuilt() {
 
 Result<std::unique_ptr<ISpeechRecognizer>> VoiceBackends::createLocalRecognizer(const VoiceConfig &voice) {
 #ifdef NEXA_HAVE_WHISPER
-    const QString path = whisperModelPath(voice.whisperModel);
+    QString path = whisperModelPath(voice.whisperModel);
+    if (!QFileInfo::exists(path)) {
+        // Fall back to any installed whisper.cpp ggml model so local STT never stays dead after switching sizes.
+        for (const QString &candidate : {u"small.en"_s, u"base.en"_s, u"tiny.en"_s, u"medium.en"_s, u"small"_s, u"base"_s, u"tiny"_s}) {
+            const QString alt = whisperModelPath(candidate);
+            if (QFileInfo::exists(alt)) {
+                path = alt;
+                break;
+            }
+        }
+        if (!QFileInfo::exists(path)) {
+            const QDir modelsDir(dataDir() + u"/models"_s);
+            const QFileInfoList found = modelsDir.entryInfoList({u"ggml-*.bin"_s}, QDir::Files, QDir::Name);
+            if (!found.isEmpty()) path = found.first().filePath();
+        }
+    }
     if (!QFileInfo::exists(path)) {
         return Error{ErrorCode::NotFound,
                      u"the whisper model is not installed (run scripts/download-whisper-model.sh %1)"_s.arg(
@@ -156,8 +180,12 @@ QList<const ProviderConfig *> VoiceBackends::recognitionProviders(const Config &
     return speechLinks(config, config.voice.sttProvider, &ProviderConfig::sttModel);
 }
 
+QList<const ProviderConfig *> VoiceBackends::speechProviders(const Config &config) {
+    return speechLinks(config, config.voice.ttsProvider, &ProviderConfig::ttsModel);
+}
+
 const ProviderConfig *VoiceBackends::speechProvider(const Config &config) {
-    const QList<const ProviderConfig *> links = speechLinks(config, config.voice.ttsProvider, &ProviderConfig::ttsModel);
+    const QList<const ProviderConfig *> links = speechProviders(config);
     return links.isEmpty() ? nullptr : links.first();
 }
 
@@ -235,8 +263,15 @@ Result<std::unique_ptr<ITextToSpeech>> VoiceBackends::createTextToSpeech(const C
 
     QStringList problems;
     std::vector<std::unique_ptr<ISpeechSynthesizer>> chain = createSynthesizers(config, http, &problems, sherpa);
-    if (!chain.empty()) return std::unique_ptr<ITextToSpeech>(std::make_unique<SynthesizedSpeech>(std::move(chain)));
-    if (backend != u"cloud"_s && backend != u"piper"_s) {
+    const bool automatic = backend != u"cloud"_s && backend != u"piper"_s;
+    if (!chain.empty()) {
+        auto synth = std::make_unique<SynthesizedSpeech>(std::move(chain));
+        if (automatic) {
+            synth->setFallback(std::make_unique<SpeechdTtsBackend>(voice.speechdVoice, voice.ttsRate));
+        }
+        return std::unique_ptr<ITextToSpeech>(std::move(synth));
+    }
+    if (automatic) {
         return std::unique_ptr<ITextToSpeech>(std::make_unique<SpeechdTtsBackend>(voice.speechdVoice, voice.ttsRate));
     }
     return Error{ErrorCode::NotFound, u"No speech output: %1."_s.arg(problems.join(u"; "_s))};
@@ -262,7 +297,8 @@ std::vector<std::unique_ptr<ISpeechSynthesizer>> VoiceBackends::createSynthesize
     }
 
     if (automatic || backend == u"cloud"_s) {
-        if (const ProviderConfig *provider = speechProvider(config)) {
+        const QList<const ProviderConfig *> providers = speechProviders(config);
+        for (const ProviderConfig *provider : providers) {
             chain.push_back(std::make_unique<CloudSynthesizer>(
                 http, CloudSynthesizer::Settings{.providerName = provider->name,
                                                  .baseUrl = baseUrl(*provider),
@@ -270,7 +306,8 @@ std::vector<std::unique_ptr<ISpeechSynthesizer>> VoiceBackends::createSynthesize
                                                  .model = provider->ttsModel,
                                                  .voice = provider->ttsVoice,
                                                  .rate = voice.ttsRate}));
-        } else {
+        }
+        if (providers.isEmpty()) {
             problems.append(u"no provider has a speech model"_s);
         }
     }

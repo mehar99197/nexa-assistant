@@ -98,6 +98,8 @@ signals:
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void keyReleaseEvent(QKeyEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;   // files dropped anywhere on the window are attached
@@ -267,6 +269,7 @@ private:
     QLabel *hudVoicePill_{nullptr};
     QLabel *hudHotkeyKey_{nullptr};
     QPushButton *hudHandsFreeBtn_{nullptr};
+    QPushButton *hudVisionBtn_{nullptr};
     QPushButton *hudCallBtn_{nullptr};
     QPushButton *hudFloatBtn_{nullptr};
     QPushButton *hudMissionsBtn_{nullptr};
@@ -299,6 +302,7 @@ private:
     QString currentReplyBuffer_;
     QString lastUserPrompt_;
     bool floating_{false};
+    bool pttKeyHeld_{false};
 };
 
 } // namespace nexa

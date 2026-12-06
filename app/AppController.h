@@ -131,6 +131,7 @@ public:
     // own "what's on my screen?" takes one picture either way — you asked for it.
     bool isScreenShared() const { return screenShared_; }
     void setScreenShared(bool shared);
+    void setAutoShareScreen(bool shared);
     // The app Nexa opened last for the user, if it still counts as in front (AppContext).
     QString appContextName() const;
     QString appContextHint() const;

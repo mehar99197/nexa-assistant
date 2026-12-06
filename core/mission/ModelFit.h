@@ -28,6 +28,10 @@ struct ProviderFacts {
 class ModelFit {
 public:
     static ModelChoice resolve(AgentRole role, const MissionConfig &mission, const QList<ProviderFacts> &providers);
+    // Task-aware resolution: when Nexa AI is the first choice and no explicit per-role override exists, routes
+    // coding, document creation, and exploring/research to nexa-smart, and desktop/screen/phone control to nexa-fast.
+    static ModelChoice resolve(AgentRole role, const QString &taskText, const MissionConfig &mission,
+                               const QList<ProviderFacts> &providers);
     static ModelChoice defaultFor(AgentRole role, const QList<ProviderFacts> &providers);
     // A program (agy, opencode, Codex, Claude Code) answers one conversation at a time per instance: a task on one
     // needs its own.

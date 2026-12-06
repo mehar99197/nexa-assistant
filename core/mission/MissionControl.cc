@@ -93,7 +93,8 @@ TaskId MissionControl::add(const TaskRequest &request) {
             task.hardcore = task.hardcore || lead->hardcore;
         }
     }
-    task.model = request.model ? *request.model : ModelFit::resolve(task.role, config_, environment_->providerFacts());
+    task.model = request.model ? *request.model
+                               : ModelFit::resolve(task.role, task.text, config_, environment_->providerFacts());
     task.providerName = environment_->describeChoice(task.model);
     task.fastPath = request.fastPath.has_value();
     task.created = QDateTime::currentDateTime();

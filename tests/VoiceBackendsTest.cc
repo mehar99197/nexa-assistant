@@ -7,6 +7,9 @@
 #include "voice/listen/ListeningFront.h"
 #include "voice/stt/ISpeechRecognizer.h"
 #include "voice/tts/CloudVoices.h"
+#include "voice/tts/ISpeechSynthesizer.h"
+#include "voice/tts/ITextToSpeech.h"
+#include "voice/tts/SynthesizedSpeech.h"
 #include "voice/wake/SherpaRuntime.h"
 
 #include "QtStringMakers.h"
@@ -132,4 +135,69 @@ TEST_CASE("Codex has no speech models either") {
     CHECK_FALSE(choices.first().usable);
     CHECK(choices.first().reason == u"no speech models"_s);
     CHECK(VoiceBackends::recognitionProviders(config).isEmpty());
+}
+
+TEST_CASE("Signed-in Nexa AI takes top priority for automatic cloud STT and TTS") {
+    Config config = ownersConfig();
+    config.providers[3].ttsModel = u"canopylabs/orpheus-v1-english"_s;
+    config.providers.append(ProviderConfig{.id = u"nexa-ai"_s, .kind = QString(kKindOpenAiCompatible),
+                                           .name = u"Nexa AI"_s,
+                                           .baseUrl = u"https://nexadownloadmanager.com/api/assistant/v1"_s,
+                                           .apiKey = {}, .requiresKey = false,
+                                           .sttModel = u"nexa-fast"_s, .ttsModel = u"nexa-voice"_s});
+    config.activeProvider = u"groq"_s;
+
+    // Without a runtime license token, Nexa AI is skipped and explains why.
+    QHash<QString, VoiceProviderChoice> signedOut;
+    for (const VoiceProviderChoice &c : VoiceBackends::recognitionChoices(config)) signedOut.insert(c.id, c);
+    CHECK_FALSE(signedOut[u"nexa-ai"_s].usable);
+    CHECK(signedOut[u"nexa-ai"_s].reason == u"sign in to Nexa account"_s);
+    CHECK(ids(VoiceBackends::recognitionProviders(config)) == QStringList{u"groq"_s});
+    CHECK(ids(VoiceBackends::speechProviders(config)) == QStringList{u"groq"_s});
+
+    // Once signed in, Nexa AI moves ahead of every other cloud provider in Auto order.
+    config.providers.last().apiKey = u"jwt-pro-token"_s;
+    CHECK(ids(VoiceBackends::recognitionProviders(config)) == QStringList{u"nexa-ai"_s, u"groq"_s});
+    CHECK(ids(VoiceBackends::speechProviders(config)) == QStringList{u"nexa-ai"_s, u"groq"_s});
+
+    CHECK(CloudVoices::isRecognitionModel(u"nexa-stt"_s));
+    CHECK(CloudVoices::isSpeechModel(u"nexa-voice"_s));
+    CHECK(CloudVoices::voicesFor(u"nexa-voice"_s).contains(u"nova"_s));
+}
+
+TEST_CASE("SynthesizedSpeech falls back to the direct TTS backend when every synthesizer fails") {
+    class FailingSynth final : public ISpeechSynthesizer {
+    public:
+        QString name() const override { return u"cloud-fail"_s; }
+        void synthesize(const QString &, Done done) override {
+            done(Error{ErrorCode::Network, u"cloud offline"_s});
+        }
+        void cancel() override {}
+    };
+    class DirectFallback final : public ITextToSpeech {
+    public:
+        QString name() const override { return u"os-speech"_s; }
+        void speak(const QString &text) override {
+            spoken.append(text);
+            active = true;
+            emit started();
+            active = false;
+            emit finished();
+        }
+        void stop() override { active = false; }
+        bool isSpeaking() const override { return active; }
+        QStringList spoken;
+        bool active{false};
+    };
+
+    std::vector<std::unique_ptr<ISpeechSynthesizer>> chain;
+    chain.push_back(std::make_unique<FailingSynth>());
+    SynthesizedSpeech speech(std::move(chain));
+    auto fallback = std::make_unique<DirectFallback>();
+    DirectFallback *rawFallback = fallback.get();
+    speech.setFallback(std::move(fallback));
+
+    CHECK(speech.name() == u"cloud-fail → os-speech"_s);
+    speech.speak(u"Hello from fallback."_s);
+    CHECK(rawFallback->spoken == QStringList{u"Hello from fallback."_s});
 }

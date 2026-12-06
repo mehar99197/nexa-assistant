@@ -44,7 +44,9 @@ public:
 
     // Which providers recognise requests, in order (none for an explicit choice that cannot).
     static QList<const ProviderConfig *> recognitionProviders(const Config &config);
-    // Whose voice speaks; null for none.
+    // Cloud providers with a speech (TTS) model, in priority order (Nexa AI first when automatic).
+    static QList<const ProviderConfig *> speechProviders(const Config &config);
+    // Whose voice speaks first; null for none.
     static const ProviderConfig *speechProvider(const Config &config);
     // Every provider, for Settings' lists.
     static QList<VoiceProviderChoice> recognitionChoices(const Config &config);

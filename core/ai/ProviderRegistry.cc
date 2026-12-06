@@ -217,6 +217,7 @@ ProviderPreset ProviderRegistry::nexaAiPreset() {
         .baseUrl = u"https://nexadownloadmanager.com/api/assistant/v1"_s,
         .requiresKey = false,
         .defaultModel = u"nexa-fast"_s,
+        .sttModel = u"nexa-fast"_s,
         .category = u"Cloud"_s,
         .website = u"https://nexadownloadmanager.com/assistant"_s,
         .hint = u"Managed Nexa AI relay (Pro & Team plans, 1,000 requests/month via your Nexa account)."_s,

@@ -54,3 +54,21 @@ TEST_CASE("A tool says whose work it is") {
     CHECK(RoleClassifier::forTool(u"screen_click"_s) == AgentRole::Screen);
     CHECK(RoleClassifier::forTool(u"open_app"_s) == AgentRole::General);
 }
+
+TEST_CASE("Smart-task detection selects code, documents, and exploring — leaving control fast") {
+    CHECK(RoleClassifier::isSmartTask(u"fix the bug in my python script"_s, AgentRole::Code));
+    CHECK(RoleClassifier::isSmartTask(u"anything"_s, AgentRole::Code));
+    CHECK(RoleClassifier::isSmartTask(u"make a detailed PDF report on Q4 revenue"_s, AgentRole::General));
+    CHECK(RoleClassifier::isSmartTask(u"create a Word document resume for me"_s, AgentRole::General));
+    CHECK(RoleClassifier::isSmartTask(u"build an excel spreadsheet for monthly expenses"_s, AgentRole::General));
+    CHECK(RoleClassifier::isSmartTask(u"explore https://stonicai.com and compare its features"_s, AgentRole::Web));
+    CHECK(RoleClassifier::isSmartTask(u"research and analyze the repository architecture"_s, AgentRole::General));
+    CHECK(RoleClassifier::isSmartTask(u"find the python code on github.com"_s, AgentRole::Web));
+
+    CHECK_FALSE(RoleClassifier::isSmartTask(u"click the submit button"_s, AgentRole::Screen));
+    CHECK_FALSE(RoleClassifier::isSmartTask(u"take a screenshot of this window"_s, AgentRole::Screen));
+    CHECK_FALSE(RoleClassifier::isSmartTask(u"on my phone open whatsapp"_s, AgentRole::Phone));
+    CHECK_FALSE(RoleClassifier::isSmartTask(u"open notepad"_s, AgentRole::General));
+    CHECK_FALSE(RoleClassifier::isSmartTask(u"set volume to 50"_s, AgentRole::General));
+    CHECK_FALSE(RoleClassifier::isSmartTask(u"open youtube.com"_s, AgentRole::Web));
+}

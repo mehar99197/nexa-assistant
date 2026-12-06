@@ -23,6 +23,10 @@ public:
     explicit SynthesizedSpeech(std::vector<std::unique_ptr<ISpeechSynthesizer>> chain, QObject *parent = nullptr);
     ~SynthesizedSpeech() override;
 
+    // Last-resort direct player backend (Windows Speech / Speech Dispatcher) used if every
+    // synthesizer in `chain` fails at runtime (e.g., cloud TTS unavailable and Piper absent).
+    void setFallback(std::unique_ptr<ITextToSpeech> fallback);
+
     QString name() const override;
     void speak(const QString &text) override;
     void stop() override;
@@ -48,11 +52,13 @@ private:
 
     std::vector<std::unique_ptr<ISpeechSynthesizer>> chain_;
     std::vector<QDeadlineTimer> skipUntil_;
+    std::unique_ptr<ITextToSpeech> fallback_;
     std::deque<Sentence> sentences_;    // not yet handed to the player
     PcmPlayer player_;
     quint64 nextId_{0};
     quint64 generation_{0};
     bool speaking_{false};
+    bool fallbackActive_{false};
 };
 
 } // namespace nexa

@@ -100,6 +100,8 @@ qt_add_resources(nexa_core "nexa_skills"
     BASE skills/builtin
     FILES
         skills/builtin/web-browsing/SKILL.md
+        skills/builtin/desktop-control/SKILL.md
+        skills/builtin/documents-and-research/SKILL.md
 )
 
 # Includes are rooted at the project directory: #include "core/ai/IAiProvider.h"

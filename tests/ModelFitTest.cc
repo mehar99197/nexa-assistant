@@ -67,3 +67,33 @@ TEST_CASE("A program provider answers one conversation at a time, so a task need
     CHECK_FALSE(ModelFit::needsOwnInstance(u"openai-compatible"_s));
     CHECK_FALSE(ModelFit::needsOwnInstance(u"anthropic"_s));
 }
+
+TEST_CASE("When Nexa AI is active, coding/documents/exploring route to nexa-smart and control to nexa-fast") {
+    const QList<ProviderFacts> all{
+        facts(u"nexa-ai"_s, u"openai-compatible"_s, u"nexa-smart"_s, true, {}, true),
+        facts(u"codex"_s, u"codex"_s),
+        facts(u"opencode"_s, u"opencode"_s, u"oc/fast"_s),
+    };
+    MissionConfig mission;
+
+    CHECK(ModelFit::resolve(AgentRole::Code, u"refactor auth module"_s, mission, all)
+          == ModelChoice{u"nexa-ai"_s, u"nexa-smart"_s});
+    CHECK(ModelFit::resolve(AgentRole::General, u"create a pdf proposal for the client"_s, mission, all)
+          == ModelChoice{u"nexa-ai"_s, u"nexa-smart"_s});
+    CHECK(ModelFit::resolve(AgentRole::Web, u"explore stonicai.com and analyze features"_s, mission, all)
+          == ModelChoice{u"nexa-ai"_s, u"nexa-smart"_s});
+
+    CHECK(ModelFit::resolve(AgentRole::Screen, u"click the OK button on my screen"_s, mission, all)
+          == ModelChoice{u"nexa-ai"_s, u"nexa-fast"_s});
+    CHECK(ModelFit::resolve(AgentRole::Phone, u"on my phone open settings"_s, mission, all)
+          == ModelChoice{u"nexa-ai"_s, u"nexa-fast"_s});
+    CHECK(ModelFit::resolve(AgentRole::General, u"open calculator"_s, mission, all)
+          == ModelChoice{u"nexa-ai"_s, u"nexa-fast"_s});
+    CHECK(ModelFit::resolve(AgentRole::Web, u"open youtube.com"_s, mission, all)
+          == ModelChoice{u"nexa-ai"_s, u"nexa-fast"_s});
+
+    // Explicit per-role override in Settings → Mission still wins.
+    mission.roleModels.insert(u"code"_s, ModelChoice{u"codex"_s, {}});
+    CHECK(ModelFit::resolve(AgentRole::Code, u"refactor auth module"_s, mission, all)
+          == ModelChoice{u"codex"_s, {}});
+}

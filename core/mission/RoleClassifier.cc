@@ -59,4 +59,37 @@ AgentRole RoleClassifier::forTool(QStringView toolName) {
     return AgentRole::General;
 }
 
+bool RoleClassifier::isSmartTask(const QString &text, AgentRole role) {
+    // Coding always uses the smart model; screen and phone control always use the fast model for responsiveness.
+    if (role == AgentRole::Code) return true;
+    if (role == AgentRole::Screen || role == AgentRole::Phone) return false;
+
+    constexpr auto options = QRegularExpression::CaseInsensitiveOption;
+    static const QRegularExpression codeWork(
+        uR"(\b(?:code|coding|program(?:ming)?|script(?:s|ing)?|debug(?:ging)?|bugs?|refactor(?:ing)?|)"
+        uR"(compil(?:e|er|ing)|cmake|git|repo(?:sitory)?|unit tests?|test suite|functions?|class(?:es)?|)"
+        uR"(apis?|sql|regex|algorithms?|python|c\+\+|rust|javascript|typescript|golang|java|c#|)"
+        uR"(implement(?:ation)?|pull request|stack ?trace|fix (?:the |this |an? )?(?:error|crash|build|issue|bug))\b)"_s,
+        options);
+    static const QRegularExpression documentWork(
+        uR"(\b(?:create_document|docx|odt|pptx|odp|xlsx|ods|whitepaper|cover letter|business plan|)"
+        uR"(documentation|readme)\b|)"
+        uR"(\b(?:make|create|write|draft|generate|build|prepare|format|export|compile|compose|produce)\s+)"
+        uR"((?:me\s+)?(?:a|an|the|my|our|this|some)?\s*(?:[\w-]+\s+){0,3})"
+        uR"((?:documents?|docs?|pdfs?|reports?|essays?|proposals?|resumes?|cvs?|presentations?|slides?|)"
+        uR"(decks?|spreadsheets?|sheets?|excel|articles?|blog posts?|manuals?|contracts?|invoices?|)"
+        uR"(plans?|guides?|summaries|summary|letters?|e-?mails?|memos?|outlines?|briefs?)\b)"_s,
+        options);
+    static const QRegularExpression exploreWork(
+        uR"(\b(?:explor(?:e|ing|ation)|research(?:ing)?|investigat(?:e|ing|ion)|analy[sz](?:e|ing|is)|)"
+        uR"(deep[- ]dive|compar(?:e|ing|ison)|architect(?:ure|ural)|explain in detail|audit(?:ing)?|)"
+        uR"(code review|review (?:the |this |my )?(?:code|project|repo|file|document|report)|)"
+        uR"(study(?:ing)?|brainstorm(?:ing)?|strateg(?:y|ic)|summari[sz]e in detail|in[- ]depth|)"
+        uR"(comprehensive|detailed analysis|walk me through)\b)"_s,
+        options);
+
+    return codeWork.match(text).hasMatch() || documentWork.match(text).hasMatch()
+           || exploreWork.match(text).hasMatch();
+}
+
 } // namespace nexa

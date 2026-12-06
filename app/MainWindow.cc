@@ -126,6 +126,24 @@ QString shortEngineNames(const QString &chain, const QString &provider) {
     return links.join(u", then "_s);
 }
 
+QString formatHotkeyLabel(const QString &raw) {
+    const QString key = raw.trimmed();
+    if (key.isEmpty() || key.compare(u"grave"_s, Qt::CaseInsensitive) == 0
+        || key.compare(u"backtick"_s, Qt::CaseInsensitive) == 0
+        || key.compare(u"quoteleft"_s, Qt::CaseInsensitive) == 0) {
+        return u"`"_s;
+    }
+    return key;
+}
+
+bool matchesPushToTalkKey(const QKeyEvent *event, const QString &configured) {
+    if (!event || event->modifiers() != Qt::NoModifier) return false;
+    const QString label = formatHotkeyLabel(configured);
+    if (label == u"`"_s) return event->key() == Qt::Key_QuoteLeft || event->text() == u"`"_s;
+    if (label.compare(u"space"_s, Qt::CaseInsensitive) == 0) return event->key() == Qt::Key_Space;
+    return label.size() == 1 && event->text().compare(label, Qt::CaseInsensitive) == 0;
+}
+
 } // namespace
 
 MainWindow::MainWindow(AppController *controller, ProviderRegistry *registry, ToolExecutor *executor,
@@ -163,6 +181,9 @@ MainWindow::MainWindow(AppController *controller, ProviderRegistry *registry, To
     applyAvatarFromConfig();
     connectController();
     connectVoice();
+    if (controller_->config().ui.autoShareScreen && !controller_->isScreenShared()) {
+        controller_->setScreenShared(true);
+    }
     refreshTheme();
     showPolicy();
 }
@@ -352,7 +373,7 @@ void MainWindow::buildCentral() {
     shareScreenAction_->setShortcut(QKeySequence(u"Ctrl+Shift+S"_s));
     connect(shareScreenAction_, &QAction::toggled, this, [this](bool on) {
         if (controller_->isScreenShared() == on) return;
-        controller_->setScreenShared(on);
+        controller_->setAutoShareScreen(on);
         chatView_->addNotice(on ? tr("Screen shared — Nexa may look at it while this is on.")
                                 : tr("Screen sharing stopped — Nexa works without looking at the screen."));
     });
@@ -951,13 +972,14 @@ void MainWindow::connectController() {
             emit visualChanged();
         }
         applyAvatarFromConfig();
-        if (hudHotkeyKey_) hudHotkeyKey_->setText(updated.ui.pushToTalkKey);
+        const QString hkLabel = formatHotkeyLabel(updated.ui.pushToTalkKey);
+        if (hudHotkeyKey_) hudHotkeyKey_->setText(hkLabel);
         if (hudHandsFreeBtn_) {
             const QSignalBlocker b(hudHandsFreeBtn_);
             hudHandsFreeBtn_->setChecked(updated.voice.wakeWord);
         }
         if (miniOverlay_) {
-            miniOverlay_->setHotkeyBadge(tr("Hold %1").arg(updated.ui.pushToTalkKey));
+            miniOverlay_->setHotkeyBadge(tr("Hold %1").arg(hkLabel));
             miniOverlay_->setHandsFree(updated.voice.wakeWord);
         }
         refreshSettingsQuickHub();
@@ -1045,6 +1067,10 @@ void MainWindow::showCoreMode(CoreMode mode) {
     }
     if (talkPill_) {
         const bool active = mode == CoreMode::Listening || mode == CoreMode::Speaking;
+        talkPill_->setText(mode == CoreMode::Listening    ? tr("Listening… (release)")
+                         : mode == CoreMode::Transcribing ? tr("Transcribing…")
+                         : mode == CoreMode::Speaking     ? tr("Speaking…")
+                                                          : tr("Hold to Talk"));
         talkPill_->setProperty("active", active);
         repolish(talkPill_);
     }
@@ -1172,6 +1198,33 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         }
     }
     return QMainWindow::eventFilter(watched, event);
+}
+
+void MainWindow::keyPressEvent(QKeyEvent *event) {
+    QWidget *focused = QApplication::focusWidget();
+    const bool typing = qobject_cast<QPlainTextEdit *>(focused) != nullptr
+                     || qobject_cast<QLineEdit *>(focused) != nullptr;
+    if (!typing && !event->isAutoRepeat()
+        && matchesPushToTalkKey(event, controller_->config().ui.pushToTalkKey)) {
+        if (VoicePipeline *voice = controller_->voice()) {
+            pttKeyHeld_ = true;
+            voice->startListening(true);
+            event->accept();
+            return;
+        }
+    }
+    QMainWindow::keyPressEvent(event);
+}
+
+void MainWindow::keyReleaseEvent(QKeyEvent *event) {
+    if (pttKeyHeld_ && !event->isAutoRepeat()
+        && matchesPushToTalkKey(event, controller_->config().ui.pushToTalkKey)) {
+        pttKeyHeld_ = false;
+        if (VoicePipeline *voice = controller_->voice()) voice->releaseHold();
+        event->accept();
+        return;
+    }
+    QMainWindow::keyReleaseEvent(event);
 }
 
 void MainWindow::sendOrStop() {
@@ -1478,6 +1531,11 @@ void MainWindow::showScreenSharing(bool shared) {
     {
         const QSignalBlocker blocker(shareScreenAction_);
         shareScreenAction_->setChecked(shared);
+    }
+    if (hudVisionBtn_) {
+        const QSignalBlocker blocker(hudVisionBtn_);
+        hudVisionBtn_->setChecked(shared);
+        hudVisionBtn_->setText(shared ? tr("Vision ON") : tr("Vision"));
     }
     screenLabel_->setText(shared ? tr("Screen: shared") : tr("Screen: not shared"));
     screenLabel_->setToolTip(shared ? tr("Nexa may take screenshots to see what you see. Share screen (Ctrl+Shift+S) "
@@ -1867,7 +1925,7 @@ void MainWindow::buildHud() {
     hkl->setSpacing(6);
     auto *holdLbl = new QLabel(tr("Hold"), hkFrame);
     holdLbl->setObjectName(u"mutedCaption"_s);
-    hudHotkeyKey_ = new QLabel(cfg.ui.pushToTalkKey, hkFrame);
+    hudHotkeyKey_ = new QLabel(formatHotkeyLabel(cfg.ui.pushToTalkKey), hkFrame);
     hudHotkeyKey_->setObjectName(u"hotkeyKey"_s);
     auto *speakLbl = new QLabel(tr("to speak"), hkFrame);
     speakLbl->setObjectName(u"mutedCaption"_s);
@@ -1890,6 +1948,15 @@ void MainWindow::buildHud() {
         controller_->updateConfig(next);
     });
     bl->addWidget(hudHandsFreeBtn_);
+
+    hudVisionBtn_ = new QPushButton(controller_->isScreenShared() ? tr("Vision ON") : tr("Vision"), bar);
+    hudVisionBtn_->setObjectName(u"topChip"_s);
+    hudVisionBtn_->setCheckable(true);
+    hudVisionBtn_->setChecked(controller_->isScreenShared());
+    hudVisionBtn_->setCursor(Qt::PointingHandCursor);
+    hudVisionBtn_->setToolTip(tr("Allow Nexa to see your screen (screenshots & UI control · Ctrl+Shift+S)"));
+    connect(hudVisionBtn_, &QPushButton::toggled, controller_, &AppController::setAutoShareScreen);
+    bl->addWidget(hudVisionBtn_);
 
     hudCallBtn_ = new QPushButton(tr("Call Phone"), bar);
     hudCallBtn_->setObjectName(u"topChip"_s);
@@ -1996,7 +2063,7 @@ void MainWindow::buildHud() {
     chl->addWidget(stageStateLabel_);
 
     stageTranscript_ = new QLabel(tr("Hold %1 or tap Talk to speak with %2.")
-                                      .arg(cfg.ui.pushToTalkKey, cfg.character.customName),
+                                      .arg(formatHotkeyLabel(cfg.ui.pushToTalkKey), cfg.character.customName),
                                   chamber);
     stageTranscript_->setObjectName(u"stageTranscript"_s);
     stageTranscript_->setAlignment(Qt::AlignCenter);
@@ -2006,6 +2073,7 @@ void MainWindow::buildHud() {
     talkPill_ = new QPushButton(tr("Hold to Talk"), chamber);
     talkPill_->setObjectName(u"talkPill"_s);
     talkPill_->setCursor(Qt::PointingHandCursor);
+    talkPill_->setToolTip(tr("Hold to speak and release when done — or tap once to listen until you pause (also Ctrl+M)"));
     connect(talkPill_, &QPushButton::pressed, this, [this] {
         if (VoicePipeline *v = controller_->voice()) v->startListening(true);
     });
@@ -2393,7 +2461,7 @@ void MainWindow::buildHud() {
 
     // 6. Floating Frameless Mini-Overlay Window
     miniOverlay_ = new MiniOverlayWindow(nullptr);
-    miniOverlay_->setHotkeyBadge(tr("Hold %1").arg(cfg.ui.pushToTalkKey));
+    miniOverlay_->setHotkeyBadge(tr("Hold %1").arg(formatHotkeyLabel(cfg.ui.pushToTalkKey)));
     miniOverlay_->setHandsFree(cfg.voice.wakeWord);
     connect(miniOverlay_, &MiniOverlayWindow::talkPressed, this, [this] {
         if (VoicePipeline *v = controller_->voice()) v->startListening(true);
