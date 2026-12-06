@@ -111,6 +111,12 @@ public:
     bool endCall(const QString &callId);
     bool sendCallAudioDone(const QString &callId);
     bool setCallMuted(const QString &callId, bool muted);
+    bool requestCallSummary(const QString &callId = {});
+    bool requestPstnCall(const QString &reason = {});
+    bool sendCallMode(bool parallelWork, bool autoSummary);
+    // Selects the preferred connection route ("auto", "adb", "lan", "tailscale", "cloudflare", "ngrok").
+    void setPreferredRoute(const QString &routeKey);
+    QString preferredRoute() const { return preferredRoute_; }
 
     // GET a path on the server — the spoken reply — under the same trust rules.
     void fetch(const QString &path, std::function<void(Result<QByteArray>)> done);
@@ -142,6 +148,7 @@ private:
 
     RemoteEndpoint endpoint_;
     QList<RemoteEndpoint> alternates_;
+    QString preferredRoute_{QStringLiteral("auto")};
     int current_{0};                                // into ways()
     int triedThisRound_{0};
     QSet<QString> warned_;                          // certificates already reported as not the trusted one

@@ -33,6 +33,7 @@ public:
     // It came through a tunnel (Cloudflare, ngrok): from the internet, not this network or adb.
     bool viaTunnel() const { return viaTunnel_; }
     void setViaTunnel(bool viaTunnel) { viaTunnel_ = viaTunnel; }
+    void setInCall(bool inCall) { inCall_ = inCall; }
 
     void send(const QByteArray &message);
     void close(const QString &reason);
@@ -50,6 +51,9 @@ signals:
     void callEndRequested(const QString &callId);
     void callAudioDone(const QString &callId);
     void callMuteChanged(const QString &callId, bool muted);
+    void callSummaryRequested(const QString &callId);
+    void callPstnRequested(const QString &reason);
+    void callModeChanged(bool parallelWork, bool autoSummary);
     void closed();
 
 private:
@@ -63,6 +67,7 @@ private:
     QString deviceId_;
     QString deviceName_;
     bool viaTunnel_{false};
+    bool inCall_{false};
     QElapsedTimer clock_;
     QList<qint64> recent_;          // when the requests of the last minute arrived
     bool closing_{false};

@@ -43,6 +43,14 @@ public:
     void unlock() override;
     QList<RemoteApproval> approvals() const override;
     void answer(quint64 id, bool allow) override;
+    quint64 submitBackgroundTask(const QString &text, const QString &source) override;
+    void requestPstnCall(const QString &reason, std::function<void(Result<QString>)> done) override;
+    void onCallSummaryReady(const QString &title, const QString &summary, const QString &transcript) override;
+
+    using PstnCaller = std::function<void(const QString &reason, std::function<void(Result<QString>)>)>;
+    using SummaryHandler = std::function<void(const QString &title, const QString &summary, const QString &transcript)>;
+    void setPstnCaller(PstnCaller fn) { pstnCaller_ = std::move(fn); }
+    void setCallSummaryHandler(SummaryHandler fn) { summaryHandler_ = std::move(fn); }
 
 private:
     void build() const;
@@ -56,6 +64,8 @@ private:
     mutable std::unique_ptr<TtsFileRenderer> renderer_;
     bool transcribing_{false};
     AttachmentLoader loader_;
+    PstnCaller pstnCaller_;
+    SummaryHandler summaryHandler_;
 };
 
 } // namespace nexa

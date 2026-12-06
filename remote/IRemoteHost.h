@@ -48,6 +48,25 @@ public:
     // The questions tasks wait on, and the phone's answer to one.
     virtual QList<RemoteApproval> approvals() const { return {}; }
     virtual void answer(quint64 id, bool allow) { (void)id, (void)allow; }
+
+    // Live voice call side-by-side work: spawns a concurrent background task on MissionControl without
+    // hijacking or blocking the active voice call conversation. Returns the new task ID (0 if unavailable).
+    virtual quint64 submitBackgroundTask(const QString &text, const QString &source) {
+        submit(text, source);
+        return 0;
+    }
+    // Mobile app requested a real Twilio PSTN callback to the owner's configured phone number.
+    virtual void requestPstnCall(const QString &reason, std::function<void(Result<QString>)> done) {
+        (void)reason;
+        done(Error{ErrorCode::NotSupported,
+                   QStringLiteral("Direct phone call (Twilio) is not configured on this PC (Settings → Remote).")});
+    }
+    // Persists a call summary into the desktop's history/notes and notifies the chat.
+    virtual void onCallSummaryReady(const QString &title, const QString &summary, const QString &transcript) {
+        (void)title;
+        (void)summary;
+        (void)transcript;
+    }
 };
 
 } // namespace nexa

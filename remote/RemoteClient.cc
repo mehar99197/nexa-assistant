@@ -206,10 +206,33 @@ void RemoteClient::setAlternates(const QList<RemoteEndpoint> &alternates) {
     if (current_ >= int(ways().size())) current_ = 0;
 }
 
+void RemoteClient::setPreferredRoute(const QString &routeKey) {
+    preferredRoute_ = routeKey.trimmed().isEmpty() ? u"auto"_s : routeKey.trimmed().toLower();
+    current_ = 0;
+}
+
 QList<RemoteEndpoint> RemoteClient::ways() const {
     QList<RemoteEndpoint> all{endpoint_};
     all.append(alternates_);
-    return all;
+    if (preferredRoute_.isEmpty() || preferredRoute_ == u"auto"_s) return all;
+
+    const auto matches = [this](const RemoteEndpoint &ep) {
+        const QString v = ep.via.toLower();
+        if (preferredRoute_ == u"adb"_s) return v == u"adb"_s || (!ep.tls && isLoopback(ep.host));
+        if (preferredRoute_ == u"lan"_s) return v == u"wi-fi"_s || v == u"lan"_s || (v.isEmpty() && ep.tls && !ep.tunnel);
+        if (preferredRoute_ == u"tailscale"_s) return v == u"tailscale"_s || ep.host.startsWith(u"100."_s) || ep.host.endsWith(u".ts.net"_s, Qt::CaseInsensitive);
+        if (preferredRoute_ == u"cloudflare"_s || preferredRoute_ == u"domain"_s) return v == u"cloudflare"_s || v == u"domain"_s || (ep.tunnel && !ep.host.contains(u"ngrok"_s, Qt::CaseInsensitive));
+        if (preferredRoute_ == u"ngrok"_s) return v == u"ngrok"_s || ep.host.contains(u"ngrok"_s, Qt::CaseInsensitive);
+        return false;
+    };
+    QList<RemoteEndpoint> ordered;
+    for (const RemoteEndpoint &ep : all) {
+        if (matches(ep)) ordered.append(ep);
+    }
+    for (const RemoteEndpoint &ep : all) {
+        if (!matches(ep)) ordered.append(ep);
+    }
+    return ordered;
 }
 
 RemoteEndpoint RemoteClient::current() const {
@@ -532,6 +555,24 @@ bool RemoteClient::sendCallAudioDone(const QString &callId) {
 bool RemoteClient::setCallMuted(const QString &callId, bool muted) {
     if (!welcomed_) return false;
     socket_->sendTextMessage(QString::fromUtf8(remote::callMute(callId, muted)));
+    return true;
+}
+
+bool RemoteClient::requestCallSummary(const QString &callId) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callSummaryRequest(callId)));
+    return true;
+}
+
+bool RemoteClient::requestPstnCall(const QString &reason) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callPstn(reason)));
+    return true;
+}
+
+bool RemoteClient::sendCallMode(bool parallelWork, bool autoSummary) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::callMode(parallelWork, autoSummary)));
     return true;
 }
 

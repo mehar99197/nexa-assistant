@@ -550,8 +550,40 @@ int main(int argc, char *argv[]) {
     controller.setPhonePaired([&pairing] { return !pairing.devices().isEmpty(); });
     RemoteServer remote(&pairing, &remoteBridge, &tlsIdentity);
     TwilioCallService twilio;
-    const auto initiatePhoneCall = [&remote, &twilio, &controller](const QString &reason,
-                                                                   std::function<void(Result<QString>)> done) {
+    const auto placePstnCall = [&twilio, &controller](const QString &reason,
+                                                      std::function<void(Result<QString>)> done) {
+        (void)reason;
+        const CallConfig &calls = controller.config().calls;
+        if (!calls.twilioEnabled || calls.userPhoneNumber.isEmpty()) {
+            done(Error{ErrorCode::NotFound,
+                       QObject::tr("Twilio phone calling is not configured yet. Open Settings → Remote → Phone Calling.")});
+            return;
+        }
+        const QString token = QString::number(QDateTime::currentMSecsSinceEpoch());
+        twilio.placeCall(calls, calls.userPhoneNumber, token, [done = std::move(done)](Result<QString> sid) {
+            if (!sid) {
+                done(sid.error());
+            } else {
+                done(QObject::tr("Calling your phone number via Twilio (SID %1).").arg(sid.value()));
+            }
+        });
+    };
+    remoteBridge.setPstnCaller(placePstnCall);
+    remoteBridge.setCallSummaryHandler([&notes, &history, &controller](const QString &title, const QString &summary,
+                                                                       const QString &transcript) {
+        if (const auto added = notes.add(u"[%1]\n%2"_s.arg(title, summary), false); !added) {
+            qCWarning(lcApp).noquote() << "call summary note save failed:" << added.error().message;
+        }
+        QList<HistoryMessage> msgs;
+        msgs.append(HistoryMessage{u"assistant"_s, summary, u"phone-call"_s});
+        if (!transcript.trimmed().isEmpty()) {
+            msgs.append(HistoryMessage{u"step"_s, transcript, u"phone-call"_s});
+        }
+        history.saveSession(title, msgs);
+        controller.notify(title + u"\n"_s + summary);
+    });
+    const auto initiatePhoneCall = [&remote, &controller, placePstnCall](const QString &reason,
+                                                                         std::function<void(Result<QString>)> done) {
         const CallConfig &calls = controller.config().calls;
         if (calls.inAppCallsEnabled && remote.isRunning() && remote.clientCount() > 0) {
             const Result<QString> started = remote.initiateCall(reason);
@@ -561,14 +593,7 @@ int main(int argc, char *argv[]) {
             }
         }
         if (calls.twilioEnabled && !calls.userPhoneNumber.isEmpty()) {
-            const QString token = QString::number(QDateTime::currentMSecsSinceEpoch());
-            twilio.placeCall(calls, calls.userPhoneNumber, token, [done = std::move(done)](Result<QString> sid) {
-                if (!sid) {
-                    done(sid.error());
-                } else {
-                    done(QObject::tr("Calling your phone number via Twilio (SID %1).").arg(sid.value()));
-                }
-            });
+            placePstnCall(reason, std::move(done));
             return;
         }
         done(Error{ErrorCode::NotFound,
@@ -621,6 +646,28 @@ int main(int argc, char *argv[]) {
     });
     QObject::connect(controller.mission(), &MissionControl::approvalSettled, &remote,
                      [&remote](quint64, quint64 actionId, bool allowed) { remote.onApprovalSettled(actionId, allowed); });
+    // Live side-by-side task completion/failure notifications pushed back into any active phone call.
+    QObject::connect(controller.mission(), &MissionControl::taskReplyFinished, &remote,
+                     [&remote, &controller](quint64 id, FinishReason reason, bool) {
+        const Task *task = controller.mission()->task(id);
+        if (!task) return;
+        const QString status = (task->state == TaskState::Done && reason == FinishReason::Stop) ? u"done"_s : u"failed"_s;
+        QString detail;
+        if (const TaskTranscript *tr = controller.mission()->transcript(id)) {
+            for (auto it = tr->events().crbegin(); it != tr->events().crend(); ++it) {
+                if (it->kind == TranscriptEvent::Kind::Delta && !it->text.trimmed().isEmpty()) {
+                    detail.prepend(it->text);
+                    if (detail.size() > 160) break;
+                }
+            }
+        }
+        remote.onBackgroundTaskUpdate(id, task->title, status, detail.trimmed());
+    });
+    QObject::connect(controller.mission(), &MissionControl::taskReplyFailed, &remote,
+                     [&remote, &controller](quint64 id, const Error &error) {
+        const Task *task = controller.mission()->task(id);
+        remote.onBackgroundTaskUpdate(id, task ? task->title : QString(), u"failed"_s, error.message);
+    });
     QObject::connect(&controller, &AppController::replyStarted, &remote, &RemoteServer::onReplyStarted);
     QObject::connect(&controller, &AppController::replyDelta, &remote, &RemoteServer::onReplyDelta);
     QObject::connect(&controller, &AppController::replyStep, &remote, &RemoteServer::onReplyStep);
@@ -764,6 +811,13 @@ int main(int argc, char *argv[]) {
                                                              controller.report(res ? res.value() : res.error().message,
                                                                                !res.isOk());
                                                          });
+                                   },
+                                   .callPhonePstn = [&controller, placePstnCall] {
+                                       placePstnCall(QObject::tr("Direct phone call from Nexa PC"),
+                                                     [&controller](Result<QString> res) {
+                                                         controller.report(res ? res.value() : res.error().message,
+                                                                           !res.isOk());
+                                                     });
                                    }},
                       AuditLog::defaultPath());
     QObject::connect(&remote, &RemoteServer::callStateChanged, &window, &MainWindow::setCallActive);

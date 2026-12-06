@@ -20,6 +20,15 @@ const QString kToken = QStringLiteral("nexa/token");
 const QString kFingerprint = QStringLiteral("nexa/fingerprint");
 const QString kName = QStringLiteral("nexa/name");
 const QString kRoutes = QStringLiteral("nexa/routes");
+const QString kPreferredRoute = QStringLiteral("nexa/preferredRoute");
+const QString kTailscaleUrl = QStringLiteral("nexa/customTailscaleUrl");
+const QString kDomainUrl = QStringLiteral("nexa/customDomainUrl");
+const QString kNgrokUrl = QStringLiteral("nexa/customNgrokUrl");
+const QString kCallNumber = QStringLiteral("nexa/callPhoneNumber");
+const QString kCallContinuous = QStringLiteral("nexa/callContinuousListen");
+const QString kCallParallel = QStringLiteral("nexa/callParallelWork");
+const QString kCallAutoSummary = QStringLiteral("nexa/callAutoSummary");
+const QString kLastSummary = QStringLiteral("nexa/lastCallSummary");
 
 QString modelName() {
 #ifdef Q_OS_ANDROID
@@ -84,6 +93,65 @@ void PhoneSettings::setDeviceName(const QString &name) {
 
 void PhoneSettings::forgetToken() {
     settings_.remove(kToken);
+    settings_.sync();
+}
+
+QString PhoneSettings::preferredRoute() const {
+    const QString v = settings_.value(kPreferredRoute, u"auto"_s).toString().trimmed().toLower();
+    static const QStringList valid{u"auto"_s, u"lan"_s, u"adb"_s, u"tailscale"_s, u"cloudflare"_s, u"ngrok"_s};
+    return valid.contains(v) ? v : u"auto"_s;
+}
+
+void PhoneSettings::setPreferredRoute(const QString &route) {
+    settings_.setValue(kPreferredRoute, route.trimmed().toLower());
+    settings_.sync();
+}
+
+QString PhoneSettings::customTailscaleUrl() const { return settings_.value(kTailscaleUrl).toString().trimmed(); }
+void PhoneSettings::setCustomTailscaleUrl(const QString &url) {
+    settings_.setValue(kTailscaleUrl, url.trimmed());
+    settings_.sync();
+}
+
+QString PhoneSettings::customDomainUrl() const { return settings_.value(kDomainUrl).toString().trimmed(); }
+void PhoneSettings::setCustomDomainUrl(const QString &url) {
+    settings_.setValue(kDomainUrl, url.trimmed());
+    settings_.sync();
+}
+
+QString PhoneSettings::customNgrokUrl() const { return settings_.value(kNgrokUrl).toString().trimmed(); }
+void PhoneSettings::setCustomNgrokUrl(const QString &url) {
+    settings_.setValue(kNgrokUrl, url.trimmed());
+    settings_.sync();
+}
+
+QString PhoneSettings::callPhoneNumber() const { return settings_.value(kCallNumber).toString().trimmed(); }
+void PhoneSettings::setCallPhoneNumber(const QString &number) {
+    settings_.setValue(kCallNumber, number.trimmed());
+    settings_.sync();
+}
+
+bool PhoneSettings::callContinuousListen() const { return settings_.value(kCallContinuous, true).toBool(); }
+void PhoneSettings::setCallContinuousListen(bool on) {
+    settings_.setValue(kCallContinuous, on);
+    settings_.sync();
+}
+
+bool PhoneSettings::callParallelWork() const { return settings_.value(kCallParallel, true).toBool(); }
+void PhoneSettings::setCallParallelWork(bool on) {
+    settings_.setValue(kCallParallel, on);
+    settings_.sync();
+}
+
+bool PhoneSettings::callAutoSummary() const { return settings_.value(kCallAutoSummary, true).toBool(); }
+void PhoneSettings::setCallAutoSummary(bool on) {
+    settings_.setValue(kCallAutoSummary, on);
+    settings_.sync();
+}
+
+QString PhoneSettings::lastCallSummary() const { return settings_.value(kLastSummary).toString(); }
+void PhoneSettings::setLastCallSummary(const QString &summary) {
+    settings_.setValue(kLastSummary, summary);
     settings_.sync();
 }
 

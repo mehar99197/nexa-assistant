@@ -31,6 +31,32 @@ public:
     // Unpaired: the token goes, the address stays for the next time.
     void forgetToken();
 
+    // Preferred transport route: "auto" | "lan" | "adb" | "tailscale" | "cloudflare" | "ngrok".
+    QString preferredRoute() const;
+    void setPreferredRoute(const QString &route);
+
+    // Optional user-entered route URLs saved directly on the phone so switching never requires re-pairing.
+    QString customTailscaleUrl() const;
+    void setCustomTailscaleUrl(const QString &url);
+    QString customDomainUrl() const;
+    void setCustomDomainUrl(const QString &url);
+    QString customNgrokUrl() const;
+    void setCustomNgrokUrl(const QString &url);
+    QString callPhoneNumber() const;
+    void setCallPhoneNumber(const QString &number);
+
+    // Live call behavior toggles.
+    bool callContinuousListen() const;
+    void setCallContinuousListen(bool on);
+    bool callParallelWork() const;
+    void setCallParallelWork(bool on);
+    bool callAutoSummary() const;
+    void setCallAutoSummary(bool on);
+
+    // Most recent structured call summary kept locally for offline viewing.
+    QString lastCallSummary() const;
+    void setLastCallSummary(const QString &summary);
+
 private:
     QSettings settings_;
 };

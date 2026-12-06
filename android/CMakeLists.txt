@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.22)
 #   on the same machine (`./build/android/nexa-phone`);
 # - on its own with the Qt for Android kit, for the APK (README → "The phone app"):
 #     cmake -S android -B build-android -DCMAKE_TOOLCHAIN_FILE=…/android_arm64_v8a/lib/cmake/Qt6/qt.toolchain.cmake …
-project(NexaPhone VERSION 0.1 LANGUAGES CXX)
+project(NexaPhone VERSION 1.4.0 LANGUAGES CXX)
 
 set(NEXA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(NEXA_PHONE_STANDALONE OFF)
@@ -22,6 +22,7 @@ endif()
 add_library(nexa_phone_ui STATIC
     CallPage.h CallPage.cc
     ChatPage.h ChatPage.cc
+    ConnectPage.h ConnectPage.cc
     LaunchIntent.h LaunchIntent.cc
     MessageDelegate.h MessageDelegate.cc
     PairPage.h PairPage.cc
@@ -46,6 +47,8 @@ if(NEXA_PHONE_STANDALONE)
         "${NEXA_ROOT}/remote/RemoteRoutes.h" "${NEXA_ROOT}/remote/RemoteRoutes.cc"
         "${NEXA_ROOT}/voice/Wav.h" "${NEXA_ROOT}/voice/Wav.cc"
         "${NEXA_ROOT}/voice/capture/AudioConverter.h" "${NEXA_ROOT}/voice/capture/AudioConverter.cc"
+        "${NEXA_ROOT}/ui/AvatarMesh.h" "${NEXA_ROOT}/ui/AvatarMesh.cc"
+        "${NEXA_ROOT}/ui/AvatarRenderer.h" "${NEXA_ROOT}/ui/AvatarRenderer.cc"
         "${NEXA_ROOT}/ui/ElidedLabel.h" "${NEXA_ROOT}/ui/ElidedLabel.cc"
         "${NEXA_ROOT}/ui/NexaCorePainter.h" "${NEXA_ROOT}/ui/NexaCorePainter.cc"
         "${NEXA_ROOT}/ui/NexaCoreSpec.h" "${NEXA_ROOT}/ui/NexaCoreSpec.cc"
@@ -80,10 +83,9 @@ if(ANDROID)
         QT_ANDROID_APP_NAME "Nexa"
         QT_ANDROID_APP_ICON "@drawable/icon"
         QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
-        QT_ANDROID_VERSION_CODE 1
+        QT_ANDROID_VERSION_CODE 140
         QT_ANDROID_MIN_SDK_VERSION 28
-        # Qt 6.11's Android template brings androidx.core 1.17, which needs API 36 to compile against.
-        QT_ANDROID_TARGET_SDK_VERSION 36
+        QT_ANDROID_TARGET_SDK_VERSION 35
     )
     # Only what it does: reach Nexa, and hear the user while Talk is held.
     qt_add_android_permission(nexa-phone NAME android.permission.INTERNET)

@@ -113,6 +113,7 @@ add_executable(nexa_tests
     RemoteClientTest.cc
     RemoteDesktopSessionTest.cc
     RemoteProtocolTest.cc
+    CallSessionAndRoutesTest.cc
     RemoteRoutesTest.cc
     TunnelLogTest.cc
     TunnelProcessTest.cc

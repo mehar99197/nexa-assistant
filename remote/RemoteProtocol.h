@@ -55,12 +55,15 @@ struct ClientMessage {
     enum class Type {
         Hello, Text, Cancel, Ping, Unlock, Answer,
         CallStart, CallAccept, CallDecline, CallEnd, CallAudioDone, CallMute,
+        CallSummaryRequest, CallPstn, CallMode,
     };
     Type type{Type::Ping};
     QString token;      // Hello: the token pairing handed out
-    QString text;       // Text: the request, as typed
-    QString callId;     // CallAccept, CallDecline, CallEnd, CallAudioDone, CallMute
+    QString text;       // Text: the request, as typed; CallPstn: optional reason
+    QString callId;     // CallAccept, CallDecline, CallEnd, CallAudioDone, CallMute, CallSummaryRequest
     bool muted{false};  // CallMute
+    bool parallelWork{true}; // CallMode: run spoken work tasks side-by-side during calls
+    bool autoSummary{true};  // CallMode: automatically summarize call on hangup
     quint64 id{0};      // Answer: the question answered (approval's id)
     bool allow{false};  // Answer: yes or no
 };
@@ -100,22 +103,31 @@ QByteArray callIncoming(const QString &callId, const QString &caller, const QStr
 QByteArray callAccepted(const QString &callId);
 QByteArray callEnded(const QString &callId, const QString &reason = {});
 QByteArray callState(const QString &callId, const QString &state);
+QByteArray callTranscript(const QString &callId, const QString &speaker, const QString &text);
+QByteArray callTask(const QString &callId, quint64 taskId, const QString &title, const QString &status,
+                    const QString &detail = {});
+QByteArray callSummary(const QString &callId, int durationSec, const QString &summary, const QString &transcript = {});
 
 // The same messages as Nexa's own phone app reads them (the browser page reads the JSON itself).
 struct ServerMessage {
     enum class Type {
         Welcome, Accepted, Delta, Step, Finished, Failed, Transcript, Speech, Busy, Error, Pong, State, Lock, Approval,
-        Settled, Routes, Theme, CallIncoming, CallAccepted, CallEnded, CallState,
+        Settled, Routes, Theme, CallIncoming, CallAccepted, CallEnded, CallState, CallTranscript, CallTask, CallSummary,
     };
     Type type{Type::Pong};
-    QString text;       // Accepted, Delta, Step, Failed, Transcript, Error: the words; Lock: until when; Approval: the question
-    QString source;     // Accepted: "pc", "phone" or "phone-voice"
+    QString text;       // Accepted, Delta, Step, Failed, Transcript, Error, CallTranscript, CallTask detail
+    QString source;     // Accepted: "pc", "phone" or "phone-voice"; CallTranscript: "user" | "nexa" | "system"
     QString attachments; // Accepted: human summary of attached files ("a.txt (120 B)")
     QString device;     // Welcome: this phone, as it was named when it paired
     QString reason;     // Finished, CallIncoming, CallEnded
-    QString callId;     // CallIncoming, CallAccepted, CallEnded, CallState
+    QString callId;     // CallIncoming, CallAccepted, CallEnded, CallState, CallTranscript, CallTask, CallSummary
     QString caller;     // CallIncoming
-    QString callState;  // CallState ("ringing" | "listening" | "thinking" | "speaking" | "ended")
+    QString callState;  // CallState ("ringing" | "listening" | "thinking" | "speaking" | "working" | "ended")
+    QString title;      // CallTask: short task title
+    QString status;     // CallTask: "running" | "done" | "failed"
+    QString summary;    // CallSummary: structured summary text
+    QString transcript; // CallSummary: full timestamped transcript
+    int durationSec{0}; // CallSummary: call length in seconds
     QString url;        // Speech: the WAV, relative to the server
     QString code;       // Error
     QString mode;       // Welcome, State: the core's state ("idle", "listen", …; empty from an older PC)
@@ -150,5 +162,8 @@ QByteArray callDecline(const QString &callId);
 QByteArray callEnd(const QString &callId);
 QByteArray callAudioDone(const QString &callId);
 QByteArray callMute(const QString &callId, bool muted);
+QByteArray callSummaryRequest(const QString &callId = {});
+QByteArray callPstn(const QString &reason = {});
+QByteArray callMode(bool parallelWork, bool autoSummary);
 
 } // namespace nexa::remote

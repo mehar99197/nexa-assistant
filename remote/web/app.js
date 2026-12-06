@@ -35,6 +35,18 @@ const state = {
   localMode: null,      // what this phone itself is doing (recording, waiting, playing)
   speaking: null,       // the <audio> reading a reply
   files: [],            // queued File objects for /api/upload
+  callId: null,
+  callMuted: false,
+  endingCall: false,
+  callStartedAt: 0,
+  callTimer: null,
+  callTasks: new Map(),
+  pendingSummary: null,
+  pendingSummarySec: 0,
+  routes: [],
+  optContinuous: localStorage.getItem('nexa.call.continuous') !== 'false',
+  optParallel: localStorage.getItem('nexa.call.parallel') !== 'false',
+  optSummary: localStorage.getItem('nexa.call.summary') !== 'false',
 };
 
 const COLOR_VARS = {
@@ -375,25 +387,216 @@ function showLock(locked, text) {
 $('unlock').addEventListener('click', () => {
   if (send({ t: 'unlock' })) $('unlock').disabled = true;
 });
-$('call-btn').addEventListener('click', () => send({ t: 'call_start' }));
+function fmtDur(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function startCallClock() {
+  stopCallClock();
+  state.callStartedAt = Date.now();
+  $('call-timer').textContent = '00:00';
+  state.callTimer = setInterval(() => {
+    $('call-timer').textContent = fmtDur((Date.now() - state.callStartedAt) / 1000);
+  }, 500);
+}
+
+function stopCallClock() {
+  if (state.callTimer) {
+    clearInterval(state.callTimer);
+    state.callTimer = null;
+  }
+}
+
+function syncCallModeToServer() {
+  send({ t: 'call_mode', parallelWork: state.optParallel, autoSummary: state.optSummary });
+}
+
+function beginCallListening() {
+  if (!state.callId || state.endingCall || state.callMuted || !state.voice || state.recorder || state.speaking) return;
+  state.wantTalk = false;
+  state.tapMode = true;
+  $('call-sub').textContent = 'Listening…';
+  $('call-speak').textContent = 'Send';
+  paintCore($('call-core'), 'listen', ['voice']);
+  startTalking();
+}
+
+function showCallSummaryCard(summary, sec = 0) {
+  stopCallClock();
+  $('call-timer').textContent = 'ENDED';
+  $('call-live-body').hidden = true;
+  $('call-incoming-actions').hidden = true;
+  $('call-active-actions').hidden = true;
+  $('call-summary-meta').textContent = sec > 0 ? `Saved to phone & PC · Duration ${fmtDur(sec)}` : 'Saved call recap';
+  $('call-summary-text').textContent = summary || 'No summary recorded yet.';
+  $('call-summary-box').hidden = false;
+  $('call-overlay').hidden = false;
+}
+
+function renderRoutesModal() {
+  const list = $('routes-list');
+  list.replaceChildren();
+  const routes = state.routes || [];
+  if (routes.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'routes-label';
+    p.textContent = `Current: ${window.location.origin} (enable Tailscale / Cloudflare / ngrok in PC Settings → Remote)`;
+    list.append(p);
+  } else {
+    for (const r of routes) {
+      if (!r || typeof r.url !== 'string' || !/^https?:\/\//i.test(r.url)) continue;
+      const a = document.createElement('a');
+      a.href = r.url;
+      a.textContent = `${(r.kind || 'route').toUpperCase()} — ${r.url}`;
+      list.append(a);
+    }
+  }
+  $('rt-tailscale').value = localStorage.getItem('nexa.rt.tailscale') || '';
+  $('rt-domain').value = localStorage.getItem('nexa.rt.domain') || '';
+  $('rt-ngrok').value = localStorage.getItem('nexa.rt.ngrok') || '';
+  $('rt-phone').value = localStorage.getItem('nexa.rt.phone') || '';
+  $('opt-continuous').checked = state.optContinuous;
+  $('opt-parallel').checked = state.optParallel;
+  $('opt-summary').checked = state.optSummary;
+}
+
+function saveRoutesInputs() {
+  localStorage.setItem('nexa.rt.tailscale', $('rt-tailscale').value.trim());
+  localStorage.setItem('nexa.rt.domain', $('rt-domain').value.trim());
+  localStorage.setItem('nexa.rt.ngrok', $('rt-ngrok').value.trim());
+  localStorage.setItem('nexa.rt.phone', $('rt-phone').value.trim());
+  state.optContinuous = $('opt-continuous').checked;
+  state.optParallel = $('opt-parallel').checked;
+  state.optSummary = $('opt-summary').checked;
+  localStorage.setItem('nexa.call.continuous', String(state.optContinuous));
+  localStorage.setItem('nexa.call.parallel', String(state.optParallel));
+  localStorage.setItem('nexa.call.summary', String(state.optSummary));
+  syncCallModeToServer();
+}
+
+function jumpToUrl(raw) {
+  saveRoutesInputs();
+  const url = (raw || '').trim();
+  if (!url) return;
+  const full = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  try {
+    const parsed = new URL(full);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') window.location.href = parsed.toString();
+  } catch { /* ignore invalid url */ }
+}
+
+$('routes-btn').addEventListener('click', () => {
+  renderRoutesModal();
+  $('routes-overlay').hidden = false;
+});
+$('status').addEventListener('click', () => {
+  renderRoutesModal();
+  $('routes-overlay').hidden = false;
+});
+$('routes-close').addEventListener('click', () => {
+  saveRoutesInputs();
+  $('routes-overlay').hidden = true;
+});
+$('go-tailscale').addEventListener('click', () => jumpToUrl($('rt-tailscale').value));
+$('go-domain').addEventListener('click', () => jumpToUrl($('rt-domain').value));
+$('go-ngrok').addEventListener('click', () => jumpToUrl($('rt-ngrok').value));
+$('go-dial').addEventListener('click', () => {
+  saveRoutesInputs();
+  const num = $('rt-phone').value.replace(/[^0-9+*#]/g, '');
+  if (num) window.location.href = `tel:${num}`;
+});
+$('rt-call-inapp').addEventListener('click', () => {
+  saveRoutesInputs();
+  $('routes-overlay').hidden = true;
+  if (!state.voice) {
+    addMessage('error', 'Live microphone voice needs HTTPS (or localhost over adb) and speech recognition on your PC.');
+    return;
+  }
+  send({ t: 'call_start' });
+});
+$('rt-call-pstn').addEventListener('click', () => {
+  saveRoutesInputs();
+  $('routes-overlay').hidden = true;
+  if (!send({ t: 'call_pstn', reason: 'Requested from mobile web remote' })) {
+    addMessage('error', 'Connect to your PC first to trigger a Twilio phone call.');
+  }
+});
+$('rt-last-summary').addEventListener('click', () => {
+  $('routes-overlay').hidden = true;
+  const last = localStorage.getItem('nexa.call.lastSummary');
+  if (last) showCallSummaryCard(last, 0);
+  else send({ t: 'call_summary_request' });
+});
+
+$('call-btn').addEventListener('click', () => {
+  if (!state.voice) {
+    renderRoutesModal();
+    $('routes-overlay').hidden = false;
+    return;
+  }
+  syncCallModeToServer();
+  send({ t: 'call_start' });
+});
 $('call-answer').addEventListener('click', () => {
+  syncCallModeToServer();
   if (state.callId) send({ t: 'call_accept', callId: state.callId });
 });
 $('call-decline').addEventListener('click', () => {
   if (state.callId) send({ t: 'call_decline', callId: state.callId });
   state.callId = null;
+  stopCallClock();
   $('call-overlay').hidden = true;
 });
 $('call-end').addEventListener('click', () => {
+  state.endingCall = true;
+  stopTalking(true);
+  if (state.speaking) { state.speaking.pause(); state.speaking = null; }
   if (state.callId) send({ t: 'call_end', callId: state.callId });
-  state.callId = null;
-  $('call-overlay').hidden = true;
+  else { state.endingCall = false; $('call-overlay').hidden = true; }
 });
 $('call-mute').addEventListener('click', () => {
   if (!state.callId) return;
   state.callMuted = !state.callMuted;
   $('call-mute').textContent = state.callMuted ? 'Unmute' : 'Mute';
   send({ t: 'call_mute', callId: state.callId, muted: state.callMuted });
+  if (state.callMuted) {
+    stopTalking(true);
+    $('call-sub').textContent = 'Muted';
+    $('call-speak').textContent = 'Speak';
+    paintCore($('call-core'), 'idle', []);
+  } else if (state.optContinuous) {
+    beginCallListening();
+  }
+});
+$('call-speak').addEventListener('click', () => {
+  if (!state.callId) return;
+  if (state.recorder) {
+    stopTalking(false);
+    $('call-speak').textContent = 'Speak';
+    $('call-sub').textContent = 'Transcribing…';
+    paintCore($('call-core'), 'stt', ['voice']);
+    return;
+  }
+  if (state.speaking) { state.speaking.pause(); state.speaking = null; }
+  state.callMuted = false;
+  $('call-mute').textContent = 'Mute';
+  beginCallListening();
+});
+$('call-recap').addEventListener('click', () => {
+  if (!state.callId) return;
+  stopTalking(true);
+  $('call-sub').textContent = 'Summarizing call…';
+  paintCore($('call-core'), 'think', []);
+  send({ t: 'call_summary_request', callId: state.callId });
+});
+$('call-summary-copy').addEventListener('click', () => {
+  const txt = $('call-summary-text').textContent || '';
+  if (navigator.clipboard && txt) navigator.clipboard.writeText(txt).catch(() => {});
+});
+$('call-summary-close').addEventListener('click', () => {
+  $('call-summary-box').hidden = true;
+  $('call-overlay').hidden = true;
 });
 
 // One card per question, answered once; the PC says when it was settled (here, on the PC, or on another phone).
@@ -442,7 +645,9 @@ function handle(message) {
       state.retry = 0;
       state.voice = Boolean(message.voice) && Boolean(navigator.mediaDevices && window.AudioWorkletNode);
       $('talk-row').hidden = !state.voice;
-      $('call-btn').hidden = !state.voice;
+      $('call-btn').hidden = false;
+      if (Array.isArray(message.routes)) state.routes = message.routes;
+      syncCallModeToServer();
       setBusy(Boolean(message.busy));
       setStatus('Your PC · connected', 'ok');
       $('status').title = message.device;
@@ -455,6 +660,10 @@ function handle(message) {
     case 'theme':
       if (message.theme) applyTheme(message.theme);
       break;
+    case 'routes':
+      if (Array.isArray(message.routes)) state.routes = message.routes;
+      if (!$('routes-overlay').hidden) renderRoutesModal();
+      break;
     case 'lock':
       showLock(Boolean(message.locked), message.text);
       break;
@@ -466,28 +675,99 @@ function handle(message) {
       break;
     case 'call_incoming':
       state.callId = message.callId || '';
+      state.pendingSummary = null;
+      $('call-timer').textContent = 'RINGING';
       $('call-title').textContent = message.caller || 'Nexa Assistant';
       $('call-sub').textContent = message.reason || 'Incoming voice call…';
+      $('call-caption').hidden = true;
+      $('call-tasks-wrap').hidden = true;
+      $('call-summary-box').hidden = true;
+      $('call-live-body').hidden = false;
       $('call-incoming-actions').hidden = false;
       $('call-active-actions').hidden = true;
+      paintCore($('call-core'), 'wake', ['voice']);
       $('call-overlay').hidden = false;
       break;
     case 'call_accepted':
       state.callId = message.callId || state.callId || '';
       state.callMuted = false;
-      $('call-sub').textContent = 'Connected · Listening…';
+      state.endingCall = false;
+      state.callTasks.clear();
+      state.pendingSummary = null;
+      $('call-tasks').replaceChildren();
+      $('call-tasks-wrap').hidden = true;
+      $('call-caption').textContent = 'Talk naturally — ask for any task and I will run it side-by-side.';
+      $('call-caption').hidden = false;
+      $('call-summary-box').hidden = true;
+      $('call-live-body').hidden = false;
+      $('call-mute').textContent = 'Mute';
       $('call-incoming-actions').hidden = true;
       $('call-active-actions').hidden = false;
       $('call-overlay').hidden = false;
+      startCallClock();
+      if (state.optContinuous) beginCallListening();
+      else $('call-sub').textContent = 'Tap Speak to talk';
       break;
     case 'call_state':
-      if (!$('call-overlay').hidden && message.state) {
-        $('call-sub').textContent = message.state.charAt(0).toUpperCase() + message.state.slice(1) + '…';
+      if (state.callId && !$('call-overlay').hidden && message.state) {
+        const s = message.state;
+        $('call-sub').textContent = s.charAt(0).toUpperCase() + s.slice(1) + '…';
+        paintCore($('call-core'), s === 'speaking' ? 'speak' : s === 'thinking' ? 'think' : s === 'listening' ? 'listen' : 'idle', ['voice']);
+        if (s === 'listening' && state.optContinuous && !state.callMuted && !state.recorder && !state.speaking) {
+          beginCallListening();
+        }
+      }
+      break;
+    case 'call_transcript':
+      if (message.text) {
+        const who = message.source === 'user' ? 'You' : message.source === 'system' ? 'Task' : 'Nexa';
+        $('call-caption').textContent = `${who}: ${message.text}`;
+        $('call-caption').hidden = false;
+      }
+      break;
+    case 'call_task': {
+      const id = String(message.id || '');
+      if (!id) break;
+      const icon = message.status === 'done' ? '✓' : message.status === 'failed' ? '✗' : '⏳';
+      const detail = message.text ? ` — ${message.text}` : '';
+      let li = state.callTasks.get(id);
+      if (!li) {
+        li = document.createElement('li');
+        state.callTasks.set(id, li);
+        $('call-tasks').append(li);
+      }
+      li.textContent = `${icon} ${message.title || 'Task'}${detail}`;
+      $('call-tasks-title').textContent = `SIDE-BY-SIDE TASKS (${state.callTasks.size})`;
+      $('call-tasks-wrap').hidden = false;
+      break;
+    }
+    case 'call_summary':
+      if (message.summary) {
+        localStorage.setItem('nexa.call.lastSummary', message.summary);
+        addMessage('nexa', message.summary);
+        if (state.callId) {
+          state.pendingSummary = message.summary;
+          state.pendingSummarySec = Number(message.durationSec) || 0;
+        } else {
+          showCallSummaryCard(message.summary, Number(message.durationSec) || 0);
+        }
       }
       break;
     case 'call_ended':
+      state.endingCall = true;
+      stopTalking(true);
+      if (state.speaking) { state.speaking.pause(); state.speaking = null; }
+      stopCallClock();
       state.callId = null;
-      $('call-overlay').hidden = true;
+      state.endingCall = false;
+      if (state.pendingSummary) {
+        const sum = state.pendingSummary;
+        const sec = state.pendingSummarySec;
+        state.pendingSummary = null;
+        showCallSummaryCard(sum, sec);
+      } else {
+        $('call-overlay').hidden = true;
+      }
       break;
     case 'state':
       setPcMode(message.mode, Array.isArray(message.nodes) ? message.nodes : []);
@@ -552,7 +832,15 @@ function playSpeech(url) {
     if (state.speaking !== audio) return;
     state.speaking = null;
     if (state.localMode === 'speak') setLocalMode(null);
-    if (state.callId) send({ t: 'call_audio_done', callId: state.callId });
+    if (state.callId) {
+      send({ t: 'call_audio_done', callId: state.callId });
+      if (state.optContinuous && !state.callMuted) {
+        setTimeout(() => beginCallListening(), 250);
+      } else {
+        $('call-sub').textContent = state.callMuted ? 'Muted' : 'Tap Speak to talk';
+        $('call-speak').textContent = 'Speak';
+      }
+    }
   };
   audio.onended = done;
   audio.onerror = done;
@@ -735,12 +1023,20 @@ function stopTalking(discard = false) {
   for (const id of ['core', 'talk-core']) $(id).style.setProperty('--level', '0');
   if (discard) {
     setLocalMode(null);
+    if (state.callId && state.optContinuous && !state.callMuted && !state.speaking) {
+      setTimeout(() => beginCallListening(), 350);
+    } else if (state.callId) {
+      $('call-speak').textContent = 'Speak';
+    }
     return;
   }
 
   const pcm = toInt16(downsample(merge(recorder.chunks, recorder.length), rate, TARGET_RATE));
   if (pcm.length < TARGET_RATE / 4) {        // a tap, not speech
     setLocalMode(null);
+    if (state.callId && state.optContinuous && !state.callMuted && !state.speaking) {
+      setTimeout(() => beginCallListening(), 350);
+    }
     return;
   }
   if (!state.socket || state.socket.readyState !== WebSocket.OPEN) {
@@ -750,6 +1046,11 @@ function stopTalking(discard = false) {
   }
   state.socket.send(pcm.buffer);
   setLocalMode('stt');
+  if (state.callId) {
+    $('call-speak').textContent = 'Speak';
+    $('call-sub').textContent = 'Transcribing…';
+    paintCore($('call-core'), 'stt', ['voice']);
+  }
 }
 
 function merge(chunks, length) {
@@ -823,7 +1124,7 @@ talk.addEventListener('contextmenu', (event) => event.preventDefault());
 
 // ---------------------------------------------------------------- start
 
-for (const [id, nodes] of [['core', true], ['pair-core', true], ['talk-core', false], ['brand-core', false]]) {
+for (const [id, nodes] of [['core', true], ['pair-core', true], ['talk-core', false], ['brand-core', false], ['call-core', false]]) {
   buildCore($(id), { nodes });
 }
 paintCore($('pair-core'), 'idle', []);

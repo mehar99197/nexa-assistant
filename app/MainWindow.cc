@@ -70,6 +70,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPainter>
@@ -1966,13 +1967,36 @@ void MainWindow::buildHud() {
     hudCallBtn_ = new QPushButton(tr("Call Phone"), bar);
     hudCallBtn_->setObjectName(u"topChip"_s);
     hudCallBtn_->setCursor(Qt::PointingHandCursor);
-    hudCallBtn_->setToolTip(tr("Call your paired Android phone (In-App) or real phone number (Twilio)"));
+    hudCallBtn_->setToolTip(tr("Voice call menu: In-App live call, Twilio real phone call, call recap & settings"));
     connect(hudCallBtn_, &QPushButton::clicked, this, [this] {
-        if (status_.callPhone) {
-            status_.callPhone();
+        QMenu menu(this);
+        const bool inCall = status_.remote && status_.remote->isCallActive();
+        if (inCall) {
+            menu.addAction(tr("Summarize Call Now (Recap Aloud)"), this, [this] {
+                if (status_.remote) status_.remote->summarizeActiveCall(true);
+            });
+            menu.addAction(tr("End Active Call && Save Summary"), this, [this] {
+                if (status_.remote) status_.remote->endCall(u"hangup"_s);
+            });
+            menu.addSeparator();
         } else {
-            openSettings(tr("Remote"));
+            menu.addAction(tr("Start Live In-App Call (Paired Phone / Web)"), this, [this] {
+                if (status_.callPhone) status_.callPhone();
+                else openSettings(tr("Remote"));
+            });
+            menu.addAction(tr("Call My Real Phone Number (Twilio PSTN)"), this, [this] {
+                if (status_.callPhonePstn) status_.callPhonePstn();
+                else openSettings(tr("Remote"));
+            });
+            menu.addSeparator();
         }
+        if (status_.remote && !status_.remote->lastCallSummary().isEmpty()) {
+            menu.addAction(tr("View Last Call Summary"), this, [this] {
+                QMessageBox::information(this, tr("Last Call Summary"), status_.remote->lastCallSummary());
+            });
+        }
+        menu.addAction(tr("Phone Call && Remote Routes Settings…"), this, [this] { openSettings(tr("Remote")); });
+        menu.exec(hudCallBtn_->mapToGlobal(QPoint(0, hudCallBtn_->height() + 4)));
     });
     bl->addWidget(hudCallBtn_);
 

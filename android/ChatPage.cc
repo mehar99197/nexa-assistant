@@ -8,6 +8,7 @@
 #include "ui/NexaIcons.h"
 
 #include <QDir>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
@@ -62,6 +63,9 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     header->addStretch();
     status_ = new ElidedLabel(this);
     status_->setObjectName(u"statusPill"_s);
+    status_->setCursor(Qt::PointingHandCursor);
+    status_->setToolTip(tr("Tap to choose route (Tailscale / Domain / ngrok / Wi-Fi / Call)"));
+    status_->installEventFilter(this);
     header->addWidget(status_);
     auto *callBtn = new QPushButton(tr("Call"), this);
     callBtn->setObjectName(u"topChip"_s);
@@ -74,6 +78,11 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     more_->setPopupMode(QToolButton::InstantPopup);
     more_->setToolTip(tr("More"));
     auto *menu = new QMenu(more_);
+    menu->addAction(tr("Connect & Routes (Tailscale / Domain / ngrok)…"), this, &ChatPage::connectRequested);
+    menu->addAction(tr("Start Live Voice Call"), this, &ChatPage::callRequested);
+    menu->addAction(tr("Call My Phone (Twilio PSTN)"), this, &ChatPage::pstnCallRequested);
+    menu->addAction(tr("Last Call Summary"), this, &ChatPage::summaryRequested);
+    menu->addSeparator();
     menu->addAction(tr("Forget this PC"), this, &ChatPage::forgetRequested);
     more_->setMenu(menu);
     header->addWidget(more_);
@@ -205,6 +214,14 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     refreshIcons();
     layoutPresence();
     setCore(CoreMode::Offline, NoNode, tr("Not connected to the PC."));
+}
+
+bool ChatPage::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == status_ && event && event->type() == QEvent::MouseButtonRelease) {
+        emit connectRequested();
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void ChatPage::setScheme(ThemeScheme scheme) {

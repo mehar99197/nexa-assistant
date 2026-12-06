@@ -44,7 +44,8 @@ void RemoteSession::close(const QString &reason) {
 bool RemoteSession::allowRequest() {
     const qint64 now = clock_.elapsed();
     recent_.removeIf([now](qint64 at) { return now - at > 60'000; });
-    if (recent_.size() >= kMaxRequestsPerMinute) return false;
+    const int cap = inCall_ ? kMaxRequestsPerMinute * 3 : kMaxRequestsPerMinute;
+    if (recent_.size() >= cap) return false;
     recent_.append(now);
     return true;
 }
@@ -117,6 +118,15 @@ void RemoteSession::onText(const QString &frame) {
         return;
     case remote::ClientMessage::Type::CallMute:
         emit callMuteChanged(message->callId, message->muted);
+        return;
+    case remote::ClientMessage::Type::CallSummaryRequest:
+        emit callSummaryRequested(message->callId);
+        return;
+    case remote::ClientMessage::Type::CallPstn:
+        emit callPstnRequested(message->text);
+        return;
+    case remote::ClientMessage::Type::CallMode:
+        emit callModeChanged(message->parallelWork, message->autoSummary);
         return;
     }
 }

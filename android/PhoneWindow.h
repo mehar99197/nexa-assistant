@@ -16,6 +16,7 @@ namespace nexa {
 
 class CallPage;
 class ChatPage;
+class ConnectPage;
 class PairPage;
 class PhoneSettings;
 class Recorder;
@@ -59,6 +60,9 @@ private:
     void onTalkPressed();
     void onTalkReleased();
     void beginRecording();
+    void startCallListening();
+    void openConnectPage();
+    void syncConnectPage();
     void onRecorded(const QByteArray &pcm);
     void onRecordingStopped();
     void forget();
@@ -73,11 +77,16 @@ private:
     PairPage *pair_{nullptr};
     ChatPage *chat_{nullptr};
     CallPage *call_{nullptr};
+    ConnectPage *connect_{nullptr};
     RingtonePlayer *ringtone_{nullptr};
     QString activeCallId_;
+    QString activeVia_;
+    QString pendingCallSummary_;
+    int pendingCallDuration_{0};
     QString device_;
     bool wantTalk_{false};
     bool tapRecording_{false};          // a tap started it: it ends at the pause, or at the next tap
+    bool callListening_{false};         // continuous hands-free capture while on a live voice call
     QElapsedTimer pressClock_;
     CoreMode pcMode_{CoreMode::Idle};
     CoreNodes pcNodes_{NoNode};

@@ -129,6 +129,16 @@ std::optional<ClientMessage> decode(QByteArrayView frame) {
         parsed.type = ClientMessage::Type::CallMute;
         parsed.callId = object.value(u"callId"_s).toString();
         parsed.muted = object.value(u"muted"_s).toBool();
+    } else if (type == u"call_summary_request") {
+        parsed.type = ClientMessage::Type::CallSummaryRequest;
+        parsed.callId = object.value(u"callId"_s).toString();
+    } else if (type == u"call_pstn") {
+        parsed.type = ClientMessage::Type::CallPstn;
+        parsed.text = object.value(u"reason"_s).toString().trimmed().left(240);
+    } else if (type == u"call_mode") {
+        parsed.type = ClientMessage::Type::CallMode;
+        parsed.parallelWork = object.value(u"parallelWork"_s).toBool(true);
+        parsed.autoSummary = object.value(u"autoSummary"_s).toBool(true);
     } else {
         return std::nullopt;
     }
@@ -232,6 +242,26 @@ QByteArray callState(const QString &callId, const QString &state) {
     return message(u"call_state"_s, {{u"callId"_s, callId}, {u"state"_s, state}});
 }
 
+QByteArray callTranscript(const QString &callId, const QString &speaker, const QString &text) {
+    return message(u"call_transcript"_s, {{u"callId"_s, callId}, {u"source"_s, speaker}, {u"text"_s, text}});
+}
+
+QByteArray callTask(const QString &callId, quint64 taskId, const QString &title, const QString &status,
+                    const QString &detail) {
+    QJsonObject fields{{u"callId"_s, callId},
+                       {u"id"_s, qint64(taskId)},
+                       {u"title"_s, title},
+                       {u"status"_s, status}};
+    if (!detail.isEmpty()) fields.insert(u"text"_s, detail);
+    return message(u"call_task"_s, fields);
+}
+
+QByteArray callSummary(const QString &callId, int durationSec, const QString &summary, const QString &transcript) {
+    QJsonObject fields{{u"callId"_s, callId}, {u"durationSec"_s, durationSec}, {u"summary"_s, summary}};
+    if (!transcript.isEmpty()) fields.insert(u"transcript"_s, transcript);
+    return message(u"call_summary"_s, fields);
+}
+
 std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     QJsonParseError error{};
     const QJsonDocument document = QJsonDocument::fromJson(frame.toByteArray(), &error);
@@ -248,6 +278,8 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
         {u"routes"_s, Type::Routes},     {u"theme"_s, Type::Theme},
         {u"call_incoming"_s, Type::CallIncoming}, {u"call_accepted"_s, Type::CallAccepted},
         {u"call_ended"_s, Type::CallEnded},       {u"call_state"_s, Type::CallState},
+        {u"call_transcript"_s, Type::CallTranscript}, {u"call_task"_s, Type::CallTask},
+        {u"call_summary"_s, Type::CallSummary},
     };
     const auto type = types.constFind(object.value(u"t"_s).toString());
     if (type == types.cend()) return std::nullopt;
@@ -262,6 +294,11 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     parsed.callId = object.value(u"callId"_s).toString();
     parsed.caller = object.value(u"caller"_s).toString();
     parsed.callState = object.value(u"state"_s).toString();
+    parsed.title = object.value(u"title"_s).toString();
+    parsed.status = object.value(u"status"_s).toString();
+    parsed.summary = object.value(u"summary"_s).toString();
+    parsed.transcript = object.value(u"transcript"_s).toString();
+    parsed.durationSec = object.value(u"durationSec"_s).toInt();
     parsed.url = object.value(u"url"_s).toString();
     parsed.code = object.value(u"code"_s).toString();
     parsed.version = object.value(u"version"_s).toInt();
@@ -329,6 +366,22 @@ QByteArray callAudioDone(const QString &callId) {
 
 QByteArray callMute(const QString &callId, bool muted) {
     return message(u"call_mute"_s, {{u"callId"_s, callId}, {u"muted"_s, muted}});
+}
+
+QByteArray callSummaryRequest(const QString &callId) {
+    QJsonObject fields;
+    if (!callId.isEmpty()) fields.insert(u"callId"_s, callId);
+    return message(u"call_summary_request"_s, fields);
+}
+
+QByteArray callPstn(const QString &reason) {
+    QJsonObject fields;
+    if (!reason.isEmpty()) fields.insert(u"reason"_s, reason);
+    return message(u"call_pstn"_s, fields);
+}
+
+QByteArray callMode(bool parallelWork, bool autoSummary) {
+    return message(u"call_mode"_s, {{u"parallelWork"_s, parallelWork}, {u"autoSummary"_s, autoSummary}});
 }
 
 } // namespace nexa::remote

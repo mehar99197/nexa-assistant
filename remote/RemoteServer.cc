@@ -503,15 +503,19 @@ void RemoteServer::acceptSockets() {
                 [this, session](const QString &callId) { handleCallEnd(session, callId); });
         connect(session, &RemoteSession::callAudioDone, this, [this](const QString &callId) {
             if (!activeCallId_.isEmpty() && callId == activeCallId_) {
+                callSpeaking_ = false;
                 broadcast(remote::callState(activeCallId_, u"listening"_s));
             }
         });
+        connect(session, &RemoteSession::callSummaryRequested, this,
+                [this, session](const QString &callId) { handleCallSummaryRequest(session, callId); });
+        connect(session, &RemoteSession::callPstnRequested, this,
+                [this, session](const QString &reason) { handleCallPstnRequest(session, reason); });
+        connect(session, &RemoteSession::callModeChanged, this,
+                [this](bool parallelWork, bool autoSummary) { setCallPreferences(parallelWork, autoSummary); });
         connect(session, &RemoteSession::closed, this, [this, session] {
             if (callSession_ == session && !activeCallId_.isEmpty()) {
-                const QString endedId = std::exchange(activeCallId_, {});
-                callSession_.clear();
-                broadcast(remote::callEnded(endedId, u"disconnected"_s));
-                emit callStateChanged(false, {});
+                endCall(u"disconnected"_s);
             }
             sessions_.removeOne(session);
             session->deleteLater();
@@ -541,27 +545,65 @@ void RemoteServer::handleText(RemoteSession *session, const QString &text) {
 }
 
 void RemoteServer::handleAudio(RemoteSession *session, const QByteArray &pcm) {
+    const bool inCall = !activeCallId_.isEmpty() && callSession_ == session;
     if (!host_->canTranscribe()) {
         session->send(remote::error(u"no-voice"_s, tr("Speech recognition is not set up on the PC (Settings → Voice).")));
+        if (inCall) session->send(remote::callState(activeCallId_, u"listening"_s));
         return;
     }
-    if (refuseWhenBusy(session)) return;
+    if (!inCall && refuseWhenBusy(session)) return;
+    if (inCall) session->send(remote::callState(activeCallId_, u"thinking"_s));
     const QPointer<RemoteServer> self(this);
     const QPointer<RemoteSession> from(session);
     const quint64 generation = generation_;
-    host_->transcribe(pcm, [self, from, generation](Result<QString> text) {
+    const QString callIdAtSend = inCall ? activeCallId_ : QString();
+    host_->transcribe(pcm, [self, from, generation, callIdAtSend](Result<QString> text) {
         if (!self || !from || generation != self->generation_) return;
+        const bool stillInCall = !callIdAtSend.isEmpty() && self->activeCallId_ == callIdAtSend
+                                 && self->callSession_ == from;
         if (!text) {
             from->send(remote::error(u"invalid"_s, tr("The recording could not be understood: %1").arg(text.error().message)));
+            if (stillInCall) from->send(remote::callState(callIdAtSend, u"listening"_s));
             return;
         }
         const QString words = text.value().trimmed();
         if (words.isEmpty()) {
-            from->send(remote::error(u"invalid"_s, tr("Nothing was heard in that recording.")));
+            if (stillInCall) {
+                from->send(remote::callState(callIdAtSend, u"listening"_s));
+            } else {
+                from->send(remote::error(u"invalid"_s, tr("Nothing was heard in that recording.")));
+            }
             return;
         }
         from->send(remote::transcript(words));
-        if (self->refuseWhenBusy(from)) return;
+        if (stillInCall) {
+            self->call_.addTurn(u"user"_s, words);
+            self->broadcast(remote::callTranscript(callIdAtSend, u"user"_s, words));
+            if (CallSession::isSummaryRequest(words)) {
+                self->emitAndStoreCallSummary(callIdAtSend, true);
+                const QString recap = self->call_.buildSpokenRecap();
+                self->call_.addTurn(u"nexa"_s, recap);
+                self->broadcast(remote::callTranscript(callIdAtSend, u"nexa"_s, recap));
+                self->speakOnCall(from, recap);
+                return;
+            }
+            if (self->callParallelWork_ && CallSession::isWorkRequest(words)) {
+                const quint64 taskId = self->host_->submitBackgroundTask(words, u"phone-call-task"_s);
+                if (taskId != 0) {
+                    const QString title = CallSession::shortTitle(words);
+                    self->call_.trackTask(taskId, title);
+                    self->broadcast(remote::callTask(callIdAtSend, taskId, title, u"running"_s));
+                    const QString ack = tr("On it — I started working on \"%1\" side by side while we keep talking.")
+                                            .arg(title);
+                    self->call_.addTurn(u"nexa"_s, ack, true);
+                    self->broadcast(remote::callTranscript(callIdAtSend, u"nexa"_s, ack));
+                    self->speakOnCall(from, ack);
+                    return;
+                }
+            }
+        } else if (self->refuseWhenBusy(from)) {
+            return;
+        }
         self->speaker_ = from;
         self->pendingSource_ = u"phone-voice"_s;
         self->host_->submit(words, u"phone-voice"_s);
@@ -609,9 +651,17 @@ void RemoteServer::onReplyFinished(const QString &reason) {
     const QPointer<RemoteSession> to = std::exchange(speaker_, nullptr);
     const QString text = replyText_.trimmed().isEmpty() ? replyStep_ : replyText_.trimmed();
     if (!text.isEmpty()) lastCallReply_ = text;
-    if (replySource_ != u"phone-voice" || !to || text.isEmpty() || reason != u"stop") return;
+    if (replySource_ != u"phone-voice" || !to || text.isEmpty() || reason != u"stop") {
+        if (!activeCallId_.isEmpty() && callSession_ && callSession_ == to && !callSpeaking_) {
+            callSession_->send(remote::callState(activeCallId_, u"listening"_s));
+        }
+        return;
+    }
     if (!activeCallId_.isEmpty() && callSession_ == to) {
-        to->send(remote::callState(activeCallId_, u"speaking"_s));
+        call_.addTurn(u"nexa"_s, text);
+        broadcast(remote::callTranscript(activeCallId_, u"nexa"_s, text));
+        speakOnCall(to, text);
+        return;
     }
     const QPointer<RemoteServer> self(this);
     host_->renderSpeech(text, [self, to](Result<QByteArray> wav) {
@@ -628,8 +678,11 @@ void RemoteServer::onReplyFinished(const QString &reason) {
 }
 
 void RemoteServer::onReplyFailed(const QString &message) {
-    speaker_.clear();
+    const QPointer<RemoteSession> to = std::exchange(speaker_, nullptr);
     broadcast(remote::failed(message));
+    if (!activeCallId_.isEmpty() && callSession_ && callSession_ == to) {
+        callSession_->send(remote::callState(activeCallId_, u"listening"_s));
+    }
 }
 
 void RemoteServer::onBusyChanged(bool busy) {
@@ -658,6 +711,93 @@ void RemoteServer::onApprovalAsked(quint64 id, const QString &agent, const QStri
 
 void RemoteServer::onApprovalSettled(quint64 id, bool allowed) {
     broadcast(remote::settled(id, allowed));
+}
+
+void RemoteServer::onBackgroundTaskUpdate(quint64 taskId, const QString &title, const QString &status,
+                                          const QString &detail) {
+    if (!call_.isActive() || !call_.hasTask(taskId)) return;
+    const CallSession::SideTask *updated = call_.updateTask(taskId, status, detail);
+    if (!updated) return;
+    const QString callId = call_.callId();
+    const QString shownTitle = title.trimmed().isEmpty() ? updated->title : CallSession::shortTitle(title);
+    broadcast(remote::callTask(callId, taskId, shownTitle, status, updated->detail));
+
+    if (status == u"done"_s || status == u"failed"_s) {
+        const QString note = status == u"done"_s
+                                 ? (updated->detail.isEmpty()
+                                        ? tr("Finished working on \"%1\".").arg(shownTitle)
+                                        : tr("Finished \"%1\": %2").arg(shownTitle, updated->detail))
+                                 : (updated->detail.isEmpty()
+                                        ? tr("Task \"%1\" failed.").arg(shownTitle)
+                                        : tr("Task \"%1\" failed: %2").arg(shownTitle, updated->detail));
+        call_.addTurn(u"system"_s, note, true);
+        broadcast(remote::callTranscript(callId, u"system"_s, note));
+        if (!activeCallId_.isEmpty() && activeCallId_ == callId && callSession_ && !callSpeaking_) {
+            speakOnCall(callSession_, note);
+        }
+    }
+}
+
+void RemoteServer::setCallPreferences(bool parallelWork, bool autoSummary) {
+    callParallelWork_ = parallelWork;
+    callAutoSummary_ = autoSummary;
+}
+
+void RemoteServer::summarizeActiveCall(bool speakAloud) {
+    if (!call_.isActive()) {
+        if (!lastCallSummary_.isEmpty()) {
+            broadcast(remote::callSummary({}, 0, lastCallSummary_));
+        }
+        return;
+    }
+    emitAndStoreCallSummary(call_.callId(), true);
+    if (speakAloud && !activeCallId_.isEmpty() && callSession_) {
+        const QString recap = call_.buildSpokenRecap();
+        call_.addTurn(u"nexa"_s, recap);
+        broadcast(remote::callTranscript(activeCallId_, u"nexa"_s, recap));
+        speakOnCall(callSession_, recap);
+    }
+}
+
+void RemoteServer::speakOnCall(RemoteSession *session, const QString &text) {
+    if (!session || text.trimmed().isEmpty()) return;
+    const QString callId = activeCallId_;
+    if (!callId.isEmpty() && callSession_ == session) {
+        callSpeaking_ = true;
+        session->send(remote::callState(callId, u"speaking"_s));
+    }
+    const QPointer<RemoteServer> self(this);
+    const QPointer<RemoteSession> to(session);
+    host_->renderSpeech(text, [self, to, callId](Result<QByteArray> wav) {
+        if (!self || !to) return;
+        if (!wav) {
+            self->callSpeaking_ = false;
+            to->send(remote::error(u"no-voice"_s, tr("The reply could not be read aloud: %1").arg(wav.error().message)));
+            if (!callId.isEmpty() && self->activeCallId_ == callId && self->callSession_ == to) {
+                to->send(remote::callState(callId, u"listening"_s));
+            }
+            return;
+        }
+        self->pruneSpeeches();
+        const QString id = randomId();
+        self->speeches_.insert(id, Speech{wav.value(), QDateTime::currentDateTimeUtc().addSecs(kSpeechLifetimeSeconds)});
+        to->send(remote::speech(u"/speech/%1.wav"_s.arg(id)));
+    });
+}
+
+void RemoteServer::emitAndStoreCallSummary(const QString &callId, bool persist) {
+    const int secs = call_.durationSeconds();
+    const QString summary = call_.buildSummary();
+    const QString transcript = call_.buildTranscript();
+    lastCallSummary_ = summary;
+    broadcast(remote::callSummary(callId, secs, summary, transcript));
+    if (persist) {
+        const QString title = tr("Call Summary (%1 · %2)")
+                                  .arg(QDateTime::currentDateTime().toString(u"dd MMM HH:mm"_s),
+                                       CallSession::formatDuration(secs));
+        host_->onCallSummaryReady(title, summary, transcript);
+        emit callSummaryGenerated(title, summary);
+    }
 }
 
 void RemoteServer::setRoutes(const QList<RemoteRoute> &routes) {
@@ -694,6 +834,12 @@ Result<QString> RemoteServer::initiateCall(const QString &reason) {
 void RemoteServer::endCall(const QString &reason) {
     if (activeCallId_.isEmpty()) return;
     const QString id = std::exchange(activeCallId_, {});
+    if (callSession_) callSession_->setInCall(false);
+    callSpeaking_ = false;
+    if (call_.isActive() && callAutoSummary_ && (call_.turnCount() > 0 || !call_.tasks().isEmpty())) {
+        emitAndStoreCallSummary(id, true);
+    }
+    call_.clear();
     callSession_.clear();
     broadcast(remote::callEnded(id, reason.isEmpty() ? u"ended"_s : reason));
     emit callStateChanged(false, {});
@@ -707,6 +853,9 @@ void RemoteServer::handleCallStart(RemoteSession *session) {
     if (!activeCallId_.isEmpty()) endCall(u"replaced"_s);
     activeCallId_ = randomId();
     callSession_ = session;
+    session->setInCall(true);
+    callSpeaking_ = false;
+    call_.begin(activeCallId_);
     session->send(remote::callAccepted(activeCallId_));
     session->send(remote::callState(activeCallId_, u"listening"_s));
     emit callStateChanged(true, tr("● IN CALL · %1").arg(session->deviceName()));
@@ -715,6 +864,9 @@ void RemoteServer::handleCallStart(RemoteSession *session) {
 void RemoteServer::handleCallAccept(RemoteSession *session, const QString &callId) {
     if (activeCallId_.isEmpty() || (!callId.isEmpty() && callId != activeCallId_)) return;
     callSession_ = session;
+    session->setInCall(true);
+    callSpeaking_ = false;
+    call_.begin(activeCallId_);
     session->send(remote::callAccepted(activeCallId_));
     session->send(remote::callState(activeCallId_, u"listening"_s));
     emit callStateChanged(true, tr("● IN CALL · %1").arg(session->deviceName()));
@@ -728,6 +880,29 @@ void RemoteServer::handleCallDecline(RemoteSession *, const QString &callId) {
 void RemoteServer::handleCallEnd(RemoteSession *, const QString &callId) {
     if (activeCallId_.isEmpty() || (!callId.isEmpty() && callId != activeCallId_)) return;
     endCall(u"hangup"_s);
+}
+
+void RemoteServer::handleCallSummaryRequest(RemoteSession *session, const QString &) {
+    if (call_.isActive()) {
+        summarizeActiveCall(true);
+    } else if (!lastCallSummary_.isEmpty()) {
+        session->send(remote::callSummary({}, 0, lastCallSummary_));
+    } else {
+        session->send(remote::callSummary({}, 0, tr("No call summary yet — start a voice call with Nexa first.")));
+    }
+}
+
+void RemoteServer::handleCallPstnRequest(RemoteSession *session, const QString &reason) {
+    const QPointer<RemoteSession> to(session);
+    const QString why = reason.isEmpty() ? tr("Voice call requested from Nexa Phone") : reason;
+    host_->requestPstnCall(why, [to](Result<QString> res) {
+        if (!to) return;
+        if (!res) {
+            to->send(remote::error(u"no-pstn"_s, res.error().message));
+        } else {
+            to->send(remote::accepted(res.value(), u"pc"_s));
+        }
+    });
 }
 
 QHttpServerResponse RemoteServer::twilioVoiceRoute(const QHttpServerRequest &request) {
@@ -744,8 +919,11 @@ QHttpServerResponse RemoteServer::twilioVoiceRoute(const QHttpServerRequest &req
     if (!TwilioCallService::verifySignature(callConfig_.twilioAuthToken, fullUrl, params, sig)) {
         return QHttpServerResponse(QHttpServerResponse::StatusCode::Forbidden);
     }
+    const QString callSid = params.value(u"CallSid"_s, u"twilio"_s);
+    if (!call_.isActive() || call_.callId() != callSid) call_.begin(callSid);
     const QByteArray xml = TwilioCallService::twimlSpeakAndGather(
-        tr("Hi, this is Nexa. How can I help you?"), false, baseUrl + u"/twilio/turn"_s);
+        tr("Hi, this is Nexa. We can talk and I can run tasks on your PC side by side. How can I help you?"),
+        false, baseUrl + u"/twilio/turn"_s);
     return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"), xml));
 }
 
@@ -769,14 +947,34 @@ QHttpServerResponse RemoteServer::twilioTurnRoute(const QHttpServerRequest &requ
             tr("I did not catch that. Please say that again."), false, baseUrl + u"/twilio/turn"_s);
         return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"), xml));
     }
+    const QString callSid = params.value(u"CallSid"_s, u"twilio"_s);
+    if (!call_.isActive()) call_.begin(callSid);
     if (TwilioCallService::isHangupPhrase(spoken)) {
+        const QString recap = call_.turnCount() > 0 ? (u" "_s + call_.buildSpokenRecap()) : QString();
+        if (callAutoSummary_ && (call_.turnCount() > 0 || !call_.tasks().isEmpty())) {
+            emitAndStoreCallSummary(callSid, true);
+        }
+        call_.clear();
         return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"),
-                                           TwilioCallService::twimlHangup(tr("Goodbye! Talk soon."))));
+                                           TwilioCallService::twimlHangup(tr("Goodbye!%1 Talk soon.").arg(recap))));
     }
-    host_->submit(spoken, u"phone-voice"_s);
-    const QString reply = lastCallReply_.isEmpty()
-                              ? tr("I received your request: %1. Anything else?").arg(spoken)
-                              : lastCallReply_;
+    call_.addTurn(u"user"_s, spoken);
+    QString reply;
+    if (CallSession::isSummaryRequest(spoken)) {
+        emitAndStoreCallSummary(callSid, true);
+        reply = call_.buildSpokenRecap();
+    } else if (callParallelWork_ && CallSession::isWorkRequest(spoken)) {
+        const quint64 taskId = host_->submitBackgroundTask(spoken, u"phone-call-task"_s);
+        if (taskId != 0) call_.trackTask(taskId, spoken);
+        reply = tr("Started working on %1 on your PC in the background. Anything else while I handle that?")
+                    .arg(CallSession::shortTitle(spoken));
+    } else {
+        host_->submit(spoken, u"phone-voice"_s);
+        reply = lastCallReply_.isEmpty()
+                    ? tr("Got it: %1. Anything else?").arg(spoken)
+                    : lastCallReply_;
+    }
+    call_.addTurn(u"nexa"_s, reply);
     const QByteArray xml = TwilioCallService::twimlSpeakAndGather(reply, false, baseUrl + u"/twilio/turn"_s);
     return noStore(QHttpServerResponse(QByteArrayLiteral("text/xml; charset=utf-8"), xml));
 }

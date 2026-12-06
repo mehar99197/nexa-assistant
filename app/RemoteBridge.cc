@@ -33,13 +33,15 @@ void RemoteBridge::applyConfig(const Config &config) {
 void RemoteBridge::build() const {
     if (built_) return;
     built_ = true;
-    Result<std::unique_ptr<ISpeechRecognizer>> recognizer = VoiceBackends::createRecognizer(config_, http_);
+    // Always pull runtimeConfig() so signed-in Nexa AI cloud voice carries its live license token.
+    const Config effective = controller_ ? controller_->runtimeConfig() : config_;
+    Result<std::unique_ptr<ISpeechRecognizer>> recognizer = VoiceBackends::createRecognizer(effective, http_);
     if (recognizer) {
         recognizer_ = std::move(recognizer).value();
     } else {
         qCInfo(lcVoice).noquote() << "remote: no speech recognition for the phone:" << recognizer.error().message;
     }
-    renderer_ = std::make_unique<TtsFileRenderer>(VoiceBackends::createSynthesizers(config_, http_, nullptr, sherpa_));
+    renderer_ = std::make_unique<TtsFileRenderer>(VoiceBackends::createSynthesizers(effective, http_, nullptr, sherpa_));
 }
 
 bool RemoteBridge::isBusy() const {
@@ -151,6 +153,25 @@ void RemoteBridge::answer(quint64 id, bool allow) {
     } else {
         mission->deny(id);
     }
+}
+
+quint64 RemoteBridge::submitBackgroundTask(const QString &text, const QString &source) {
+    if (!controller_) return 0;
+    const QList<quint64> ids = controller_->addTasks({text}, std::nullopt, source);
+    return ids.isEmpty() ? 0 : ids.first();
+}
+
+void RemoteBridge::requestPstnCall(const QString &reason, std::function<void(Result<QString>)> done) {
+    if (!pstnCaller_) {
+        done(Error{ErrorCode::NotSupported,
+                   tr("Direct phone call (Twilio) is not configured on this PC (Settings → Remote).")});
+        return;
+    }
+    pstnCaller_(reason, std::move(done));
+}
+
+void RemoteBridge::onCallSummaryReady(const QString &title, const QString &summary, const QString &transcript) {
+    if (summaryHandler_) summaryHandler_(title, summary, transcript);
 }
 
 } // namespace nexa

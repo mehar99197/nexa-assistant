@@ -72,10 +72,14 @@ signals:
     void talkReleased();
     void forgetRequested();
     void callRequested();
+    void pstnCallRequested();
+    void connectRequested();
+    void summaryRequested();
     void unlockRequested();
     void approvalAnswered(quint64 id, bool allow);
 
 protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 
 private:

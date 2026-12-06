@@ -70,6 +70,7 @@ struct SystemStatus {
     VisualMemoryStore *visualMemory{nullptr};
     TwilioCallService *twilio{nullptr};
     std::function<void()> callPhone;
+    std::function<void()> callPhonePstn;
 };
 
 } // namespace nexa

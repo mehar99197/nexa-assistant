@@ -2,6 +2,7 @@
 
 #include "core/Result.h"
 #include "core/config/Config.h"
+#include "remote/CallSession.h"
 #include "remote/RemoteProtocol.h"
 #include "remote/RemoteRoutes.h"
 
@@ -82,6 +83,11 @@ public:
     void endCall(const QString &reason = {});
     bool isCallActive() const { return !activeCallId_.isEmpty(); }
     QString activeCallId() const { return activeCallId_; }
+    QString lastCallSummary() const { return lastCallSummary_; }
+    QString activeCallSummary() const { return call_.isActive() ? call_.buildSummary() : lastCallSummary_; }
+    int activeCallTaskCount() const { return int(call_.tasks().size()); }
+    void summarizeActiveCall(bool speakAloud = false);
+    void setCallPreferences(bool parallelWork, bool autoSummary);
 
     // The address a phone on the same network would use: Wi-Fi or Ethernet, never a container bridge.
     static QString lanAddress();
@@ -106,11 +112,15 @@ public slots:
     void onLockChanged(bool locked, const QString &text);
     void onApprovalAsked(quint64 id, const QString &agent, const QString &tool, const QString &question);
     void onApprovalSettled(quint64 id, bool allowed);
+    // Live side-by-side task progress from MissionControl (only acts on tasks started during the active call).
+    void onBackgroundTaskUpdate(quint64 taskId, const QString &title, const QString &status,
+                                const QString &detail = {});
 
 signals:
     void clientsChanged(int count);
     void runningChanged(bool running);
     void callStateChanged(bool active, const QString &label);
+    void callSummaryGenerated(const QString &title, const QString &summary);
 
 private:
     struct Speech {
@@ -134,6 +144,10 @@ private:
     void handleCallAccept(RemoteSession *session, const QString &callId);
     void handleCallDecline(RemoteSession *session, const QString &callId);
     void handleCallEnd(RemoteSession *session, const QString &callId);
+    void handleCallSummaryRequest(RemoteSession *session, const QString &callId);
+    void handleCallPstnRequest(RemoteSession *session, const QString &reason);
+    void speakOnCall(RemoteSession *session, const QString &text);
+    void emitAndStoreCallSummary(const QString &callId, bool persist);
     bool allowPairingAttempt(const QHostAddress &from);
     bool refuseWhenBusy(RemoteSession *session);
     void pruneSpeeches();
@@ -166,6 +180,11 @@ private:
     QString activeCallId_;
     QPointer<RemoteSession> callSession_;
     QString lastCallReply_;
+    QString lastCallSummary_;
+    CallSession call_;
+    bool callParallelWork_{true};
+    bool callAutoSummary_{true};
+    bool callSpeaking_{false};
 };
 
 } // namespace nexa

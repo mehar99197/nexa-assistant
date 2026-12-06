@@ -549,3 +549,31 @@ TEST_CASE("PhoneWindow syncs PC theme/design tokens and uploads file attachments
     REQUIRE(QTest::qWaitFor([&f] { return !f.shown().isEmpty(); }, 5'000));
     CHECK(f.shown().last().contains(u"report.txt (20 B)"_s));
 }
+
+TEST_CASE("PhoneSettings persists route choice, custom Tailscale/Domain/ngrok URLs, call toggles, and last summary") {
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString ini = dir.filePath(u"phone.ini"_s);
+    {
+        PhoneSettings s(ini);
+        s.setPreferredRoute(u"ngrok"_s);
+        s.setCustomTailscaleUrl(u"https://100.88.1.2:7777"_s);
+        s.setCustomDomainUrl(u"https://nexa.mydomain.com"_s);
+        s.setCustomNgrokUrl(u"https://demo.ngrok-free.app"_s);
+        s.setCallPhoneNumber(u"+15551234567"_s);
+        s.setCallContinuousListen(false);
+        s.setCallParallelWork(true);
+        s.setCallAutoSummary(false);
+        s.setLastCallSummary(u"Call Summary · 01:10"_s);
+    }
+    PhoneSettings reloaded(ini);
+    CHECK(reloaded.preferredRoute() == u"ngrok"_s);
+    CHECK(reloaded.customTailscaleUrl() == u"https://100.88.1.2:7777"_s);
+    CHECK(reloaded.customDomainUrl() == u"https://nexa.mydomain.com"_s);
+    CHECK(reloaded.customNgrokUrl() == u"https://demo.ngrok-free.app"_s);
+    CHECK(reloaded.callPhoneNumber() == u"+15551234567"_s);
+    CHECK_FALSE(reloaded.callContinuousListen());
+    CHECK(reloaded.callParallelWork());
+    CHECK_FALSE(reloaded.callAutoSummary());
+    CHECK(reloaded.lastCallSummary() == u"Call Summary · 01:10"_s);
+}

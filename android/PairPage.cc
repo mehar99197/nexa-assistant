@@ -4,6 +4,7 @@
 #include "ui/NexaCoreWidget.h"
 #include "ui/NexaTheme.h"
 
+#include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -11,6 +12,7 @@
 #include <QRegularExpressionValidator>
 #include <QScrollArea>
 #include <QScroller>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 using namespace Qt::StringLiterals;
@@ -54,6 +56,34 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
     hint->setWordWrap(true);
     hint->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     layout->addWidget(hint);
+
+    // Quick connection mode chips (3x2 QGridLayout so 360px phones never overflow; QToolButton keeps Pair first).
+    auto *presetRow = new QGridLayout;
+    presetRow->setSpacing(5);
+    const std::tuple<QString, QString, QString> presets[] = {
+        {tr("Wi-Fi"), tr("192.168.0.10:7777 or the link"), {}},
+        {tr("Tailscale"), u"https://100.x.x.x:7777"_s, {}},
+        {tr("Domain"), u"https://nexa.yourdomain.com"_s, {}},
+        {tr("ngrok"), u"https://your-name.ngrok-free.app"_s, {}},
+        {tr("USB"), u"localhost:7777"_s, u"localhost:7777"_s},
+    };
+    int pIdx = 0;
+    for (const auto &[label, ph, fill] : presets) {
+        auto *chip = new QToolButton(this);
+        chip->setText(label);
+        chip->setObjectName(u"topChip"_s);
+        chip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        chip->setAutoRaise(false);
+        chip->setCursor(Qt::PointingHandCursor);
+        connect(chip, &QToolButton::clicked, this, [this, ph, fill] {
+            address_->setPlaceholderText(ph);
+            if (!fill.isEmpty()) address_->setText(fill);
+            address_->setFocus();
+        });
+        presetRow->addWidget(chip, pIdx / 3, pIdx % 3);
+        ++pIdx;
+    }
+    layout->addLayout(presetRow);
 
     address_ = new QLineEdit(this);
     address_->setPlaceholderText(tr("192.168.0.10:7777 or the link"));
