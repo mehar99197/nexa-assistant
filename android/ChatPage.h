@@ -5,6 +5,7 @@
 
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QWidget>
 
 class QBoxLayout;
@@ -43,6 +44,7 @@ public:
 
     void setScheme(ThemeScheme scheme);
     void applyRemoteTheme(const remote::ThemeStyle &style);
+    void setCustomAvatarPixmap(const QPixmap &pixmap);
     void setStatus(const QString &text, Status status);
     // The core's state, the satellites lit, and the words under the state's name.
     void setCore(CoreMode mode, CoreNodes nodes, const QString &hint);
@@ -118,6 +120,8 @@ private:
     NexaCoreButton *talk_{nullptr};
     QLabel *talkHint_{nullptr};
     QListWidgetItem *reply_{nullptr};
+    QTimer replyLayoutTimer_;
+    QString lastTitleColor_;
     CoreMode mode_{CoreMode::Idle};
     bool busy_{false};
     bool compact_{false};

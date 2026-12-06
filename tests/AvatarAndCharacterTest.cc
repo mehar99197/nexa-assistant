@@ -163,7 +163,7 @@ TEST_CASE("CharacterCatalog provides all requested built-in avatars, 3D shapes, 
         CHECK(avatarLookId(avatarLookFromId(av)) == av);
     }
 
-    for (const QString &sh : {u"orb"_s, u"coin"_s, u"bust"_s, u"prism"_s}) {
+    for (const QString &sh : {u"full"_s, u"orb"_s, u"coin"_s, u"bust"_s, u"prism"_s}) {
         CHECK(CharacterCatalog::isValidShape(sh));
         CHECK(avatarShapeId(avatarShapeFromId(sh)) == sh);
     }
@@ -331,4 +331,28 @@ TEST_CASE("AvatarRenderer renders every built-in 3D avatar, custom 3D image shap
         sp.end();
         REQUIRE(sheet.save(sheetPath));
     }
+}
+
+TEST_CASE("AvatarRenderer paints full-body stage shape across tall portrait rect") {
+    QImage portrait(240, 420, QImage::Format_ARGB32_Premultiplied);
+    portrait.fill(QColor(35, 95, 165));
+    const QPixmap pix = QPixmap::fromImage(portrait);
+
+    QImage canvas(320, 560, QImage::Format_ARGB32_Premultiplied);
+    canvas.fill(Qt::transparent);
+    QPainter painter(&canvas);
+    AvatarRenderParams params;
+    params.look = AvatarLook::CustomImage;
+    params.shape = AvatarShape::Full;
+    params.customPixmap = &pix;
+    params.primary = QColor(56, 189, 248);
+    params.secondary = QColor(139, 92, 246);
+    params.level = 0.25;
+    params.seconds = 1.2;
+    params.active = true;
+    AvatarRenderer::paint(painter, QRectF(0, 0, 320, 560), params);
+    painter.end();
+
+    // Full-body stage should fill the vast majority of the tall card area (not just a tiny circle).
+    CHECK(countVisiblePixels(canvas) > int(320 * 560 * 0.90));
 }

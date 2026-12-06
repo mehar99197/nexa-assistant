@@ -88,6 +88,23 @@ function applyTheme(theme) {
   if (theme.fontFace === 'mono' || theme.fontFace === 'serif' || theme.fontFace === 'sans') {
     document.body.classList.add(`font-${theme.fontFace}`);
   }
+  const avatarUrl = (typeof theme.avatarUrl === 'string' && theme.avatarUrl.startsWith('/avatar/')) ? theme.avatarUrl : '';
+  const isFull = theme.avatarShape === 'full';
+  for (const id of ['core', 'call-core']) {
+    const el = $(id);
+    if (!el) continue;
+    if (avatarUrl) {
+      el.classList.add('has-avatar');
+      el.classList.toggle('avatar-full', isFull);
+      el.style.backgroundImage = `url("${avatarUrl}")`;
+    } else {
+      el.classList.remove('has-avatar', 'avatar-full');
+      el.style.backgroundImage = '';
+    }
+  }
+  if (typeof theme.avatarName === 'string' && theme.avatarName.trim() && $('call-title')) {
+    $('call-title').textContent = theme.avatarName.trim();
+  }
 }
 
 function show(view) {
@@ -455,7 +472,6 @@ function renderRoutesModal() {
   $('rt-tailscale').value = localStorage.getItem('nexa.rt.tailscale') || '';
   $('rt-domain').value = localStorage.getItem('nexa.rt.domain') || '';
   $('rt-ngrok').value = localStorage.getItem('nexa.rt.ngrok') || '';
-  $('rt-phone').value = localStorage.getItem('nexa.rt.phone') || '';
   $('opt-continuous').checked = state.optContinuous;
   $('opt-parallel').checked = state.optParallel;
   $('opt-summary').checked = state.optSummary;
@@ -465,7 +481,6 @@ function saveRoutesInputs() {
   localStorage.setItem('nexa.rt.tailscale', $('rt-tailscale').value.trim());
   localStorage.setItem('nexa.rt.domain', $('rt-domain').value.trim());
   localStorage.setItem('nexa.rt.ngrok', $('rt-ngrok').value.trim());
-  localStorage.setItem('nexa.rt.phone', $('rt-phone').value.trim());
   state.optContinuous = $('opt-continuous').checked;
   state.optParallel = $('opt-parallel').checked;
   state.optSummary = $('opt-summary').checked;
@@ -501,11 +516,6 @@ $('routes-close').addEventListener('click', () => {
 $('go-tailscale').addEventListener('click', () => jumpToUrl($('rt-tailscale').value));
 $('go-domain').addEventListener('click', () => jumpToUrl($('rt-domain').value));
 $('go-ngrok').addEventListener('click', () => jumpToUrl($('rt-ngrok').value));
-$('go-dial').addEventListener('click', () => {
-  saveRoutesInputs();
-  const num = $('rt-phone').value.replace(/[^0-9+*#]/g, '');
-  if (num) window.location.href = `tel:${num}`;
-});
 $('rt-call-inapp').addEventListener('click', () => {
   saveRoutesInputs();
   $('routes-overlay').hidden = true;
@@ -514,13 +524,6 @@ $('rt-call-inapp').addEventListener('click', () => {
     return;
   }
   send({ t: 'call_start' });
-});
-$('rt-call-pstn').addEventListener('click', () => {
-  saveRoutesInputs();
-  $('routes-overlay').hidden = true;
-  if (!send({ t: 'call_pstn', reason: 'Requested from mobile web remote' })) {
-    addMessage('error', 'Connect to your PC first to trigger a Twilio phone call.');
-  }
 });
 $('rt-last-summary').addEventListener('click', () => {
   $('routes-overlay').hidden = true;

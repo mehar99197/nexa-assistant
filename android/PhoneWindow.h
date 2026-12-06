@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QString>
+#include <QTimer>
 
 #include <optional>
 
@@ -81,12 +82,16 @@ private:
     RingtonePlayer *ringtone_{nullptr};
     QString activeCallId_;
     QString activeVia_;
+    QString activePersonaName_;
+    QString syncedAvatarUrl_;
     QString pendingCallSummary_;
     int pendingCallDuration_{0};
     QString device_;
     bool wantTalk_{false};
     bool tapRecording_{false};          // a tap started it: it ends at the pause, or at the next tap
     bool callListening_{false};         // continuous hands-free capture while on a live voice call
+    bool callSentAudio_{false};         // distinguishes submitted speech from silent timeout inside a call
+    QTimer callResumeTimer_;
     QElapsedTimer pressClock_;
     CoreMode pcMode_{CoreMode::Idle};
     CoreNodes pcNodes_{NoNode};

@@ -44,6 +44,10 @@ QJsonObject encodeTheme(const ThemeStyle &s) {
         {u"bubbleStyle"_s, s.bubbleStyle},
         {u"radius"_s, s.radius},
     };
+    if (!s.avatarLook.isEmpty()) obj.insert(u"avatarLook"_s, s.avatarLook);
+    if (!s.avatarShape.isEmpty()) obj.insert(u"avatarShape"_s, s.avatarShape);
+    if (!s.avatarName.isEmpty()) obj.insert(u"avatarName"_s, s.avatarName);
+    if (!s.avatarUrl.isEmpty()) obj.insert(u"avatarUrl"_s, s.avatarUrl);
     return obj;
 }
 
@@ -72,6 +76,10 @@ std::optional<ThemeStyle> decodeTheme(const QJsonValue &val) {
     s.fontFace = o.value(u"fontFace"_s).toString();
     s.bubbleStyle = o.value(u"bubbleStyle"_s).toString();
     s.radius = o.value(u"radius"_s).toInt(10);
+    s.avatarLook = o.value(u"avatarLook"_s).toString();
+    s.avatarShape = o.value(u"avatarShape"_s).toString();
+    s.avatarName = o.value(u"avatarName"_s).toString();
+    s.avatarUrl = o.value(u"avatarUrl"_s).toString();
     if (s.isEmpty()) return std::nullopt;
     return s;
 }

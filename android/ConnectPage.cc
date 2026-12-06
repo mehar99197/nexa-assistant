@@ -127,7 +127,7 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     callTag->setObjectName(u"sectionTag"_s);
     lay->addWidget(callTag);
 
-    inAppCallBtn_ = new QPushButton(tr("Start Live Voice Call (In-App)"), body);
+    inAppCallBtn_ = new QPushButton(tr("Start Live Voice Call"), body);
     inAppCallBtn_->setObjectName(u"callAnswer"_s);
     inAppCallBtn_->setCursor(Qt::PointingHandCursor);
     inAppCallBtn_->setMinimumHeight(44);
@@ -137,31 +137,10 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     });
     lay->addWidget(inAppCallBtn_);
 
-    pstnCallBtn_ = new QPushButton(tr("Call My Phone Number (Twilio PSTN)"), body);
-    pstnCallBtn_->setObjectName(u"topChip"_s);
-    pstnCallBtn_->setCursor(Qt::PointingHandCursor);
-    pstnCallBtn_->setMinimumHeight(40);
-    connect(pstnCallBtn_, &QPushButton::clicked, this, &ConnectPage::startPstnCallRequested);
-    lay->addWidget(pstnCallBtn_);
-
-    auto *numLbl = new QLabel(tr("Direct dial number (your Nexa Twilio number):"), body);
-    numLbl->setObjectName(u"mutedCaption"_s);
-    lay->addWidget(numLbl);
-    auto *dialRow = new QHBoxLayout;
-    dialRow->setSpacing(6);
-    callNumberEdit_ = new QLineEdit(body);
-    callNumberEdit_->setPlaceholderText(u"+15551234567"_s);
-    callNumberEdit_->setInputMethodHints(Qt::ImhDialableCharactersOnly);
-    dialBtn_ = new QPushButton(tr("Dial"), body);
-    dialBtn_->setObjectName(u"topChip"_s);
-    dialBtn_->setCursor(Qt::PointingHandCursor);
-    connect(dialBtn_, &QPushButton::clicked, this, [this] {
-        emitApply();
-        emit dialNumberRequested(callNumberEdit_->text().trimmed());
-    });
-    dialRow->addWidget(callNumberEdit_, 1);
-    dialRow->addWidget(dialBtn_);
-    lay->addLayout(dialRow);
+    // Keep direct SIM tel: dialer optional without any Twilio dependency.
+    callNumberEdit_ = nullptr;
+    pstnCallBtn_ = nullptr;
+    dialBtn_ = nullptr;
 
     continuousCheck_ = new QCheckBox(tr("Continuous hands-free voice during calls"), body);
     parallelCheck_ = new QCheckBox(tr("Run work tasks side-by-side while talking"), body);
@@ -216,7 +195,7 @@ void ConnectPage::load(const State &s) {
     tailscaleEdit_->setText(s.customTailscale);
     domainEdit_->setText(s.customDomain);
     ngrokEdit_->setText(s.customNgrok);
-    callNumberEdit_->setText(s.callNumber);
+    if (callNumberEdit_) callNumberEdit_->setText(s.callNumber);
     continuousCheck_->setChecked(s.continuousListen);
     parallelCheck_->setChecked(s.parallelWork);
     autoSummaryCheck_->setChecked(s.autoSummary);
@@ -258,7 +237,8 @@ QString ConnectPage::selectedRoute() const {
 
 void ConnectPage::emitApply() {
     emit applyConnectionRequested(selectedRoute(), tailscaleEdit_->text().trimmed(), domainEdit_->text().trimmed(),
-                                  ngrokEdit_->text().trimmed(), callNumberEdit_->text().trimmed(),
+                                  ngrokEdit_->text().trimmed(),
+                                  callNumberEdit_ ? callNumberEdit_->text().trimmed() : QString(),
                                   continuousCheck_->isChecked(), parallelCheck_->isChecked(),
                                   autoSummaryCheck_->isChecked());
 }

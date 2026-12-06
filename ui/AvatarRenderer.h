@@ -28,6 +28,7 @@ enum class AvatarLook {
 };
 
 enum class AvatarShape {
+    Full,   // Edge-to-edge full-body holographic portrait / stage showcase (fills full card area)
     Orb,    // 3D holographic glass sphere with latitude/longitude wireframe & orbital rings
     Coin,   // Rotating extruded 3D metallic medallion / coin slab
     Bust,   // True depth-sorted 3D luminance-relief particle cloud from the image

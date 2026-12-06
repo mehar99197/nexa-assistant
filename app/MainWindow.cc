@@ -1967,7 +1967,7 @@ void MainWindow::buildHud() {
     hudCallBtn_ = new QPushButton(tr("Call Phone"), bar);
     hudCallBtn_->setObjectName(u"topChip"_s);
     hudCallBtn_->setCursor(Qt::PointingHandCursor);
-    hudCallBtn_->setToolTip(tr("Voice call menu: In-App live call, Twilio real phone call, call recap & settings"));
+    hudCallBtn_->setToolTip(tr("Live voice call with your paired phone / web remote, call recap & route settings"));
     connect(hudCallBtn_, &QPushButton::clicked, this, [this] {
         QMenu menu(this);
         const bool inCall = status_.remote && status_.remote->isCallActive();
@@ -1980,12 +1980,8 @@ void MainWindow::buildHud() {
             });
             menu.addSeparator();
         } else {
-            menu.addAction(tr("Start Live In-App Call (Paired Phone / Web)"), this, [this] {
+            menu.addAction(tr("Start Live Voice Call (Paired Phone / Web)"), this, [this] {
                 if (status_.callPhone) status_.callPhone();
-                else openSettings(tr("Remote"));
-            });
-            menu.addAction(tr("Call My Real Phone Number (Twilio PSTN)"), this, [this] {
-                if (status_.callPhonePstn) status_.callPhonePstn();
                 else openSettings(tr("Remote"));
             });
             menu.addSeparator();
@@ -2068,40 +2064,52 @@ void MainWindow::buildHud() {
     centerViewStack_ = new QStackedWidget(stageContainer_);
     scl->addWidget(centerViewStack_, 1);
 
-    // Page 0: Wired PCB Circuit Stage
+    // Page 0: Wired PCB Circuit Stage — give the full tall center card to the avatar so full-body
+    // photos, built-in 3D characters, and .obj/.stl/.glb meshes showcase edge-to-edge, with a sleek
+    // compact voice dock floating gently across the bottom edge.
     circuitStage_ = new CircuitTracesWidget(centerViewStack_);
     auto *chamber = new QFrame(circuitStage_);
     chamber->setObjectName(u"coreChamber"_s);
-    auto *chl = new QVBoxLayout(chamber);
-    chl->setContentsMargins(16, 16, 16, 16);
-    chl->setSpacing(10);
+    auto *stageStack = new QGridLayout(chamber);
+    stageStack->setContentsMargins(2, 2, 2, 2);
+    stageStack->setSpacing(0);
 
     hudCore_ = new NexaCoreWidget(chamber);
-    hudCore_->setDiameter(188);
+    hudCore_->setDiameter(0);
+    hudCore_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    hudCore_->setMinimumSize(220, 300);
     hudCore_->setShowNodes(true);
     hudCore_->setShape(design_.shape);
     hudCore_->setInteractive3d(true);
     hudCore_->setToolTip(tr("Drag to rotate 3D avatar · Double-click to reset angle"));
-    chl->addWidget(hudCore_, 0, Qt::AlignHCenter);
+    stageStack->addWidget(hudCore_, 0, 0);
 
-    waveform_ = new WaveformWidget(chamber);
-    waveform_->setFixedSize(220, 32);
+    auto *stageDock = new QWidget(chamber);
+    stageDock->setObjectName(u"stageDock"_s);
+    stageDock->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+    auto *chl = new QVBoxLayout(stageDock);
+    chl->setContentsMargins(14, 18, 14, 12);
+    chl->setSpacing(5);
+
+    waveform_ = new WaveformWidget(stageDock);
+    waveform_->setFixedSize(188, 18);
     chl->addWidget(waveform_, 0, Qt::AlignHCenter);
 
-    stageStateLabel_ = new QLabel(tr("READY"), chamber);
+    stageStateLabel_ = new QLabel(tr("READY"), stageDock);
     stageStateLabel_->setObjectName(u"stageStateLabel"_s);
     stageStateLabel_->setAlignment(Qt::AlignCenter);
     chl->addWidget(stageStateLabel_);
 
     stageTranscript_ = new QLabel(tr("Hold %1 or tap Talk to speak with %2.")
                                       .arg(formatHotkeyLabel(cfg.ui.pushToTalkKey), cfg.character.customName),
-                                  chamber);
+                                  stageDock);
     stageTranscript_->setObjectName(u"stageTranscript"_s);
     stageTranscript_->setAlignment(Qt::AlignCenter);
     stageTranscript_->setWordWrap(true);
+    stageTranscript_->setMaximumHeight(44);
     chl->addWidget(stageTranscript_);
 
-    talkPill_ = new QPushButton(tr("Hold to Talk"), chamber);
+    talkPill_ = new QPushButton(tr("Hold to Talk"), stageDock);
     talkPill_->setObjectName(u"talkPill"_s);
     talkPill_->setCursor(Qt::PointingHandCursor);
     talkPill_->setToolTip(tr("Hold to speak and release when done — or tap once to listen until you pause (also Ctrl+M)"));
@@ -2112,6 +2120,9 @@ void MainWindow::buildHud() {
         if (VoicePipeline *v = controller_->voice()) v->releaseHold();
     });
     chl->addWidget(talkPill_, 0, Qt::AlignHCenter);
+
+    stageStack->addWidget(stageDock, 0, 0, Qt::AlignBottom);
+    stageDock->raise();
 
     circuitStage_->setCenterWidget(chamber);
     connect(circuitStage_, &CircuitTracesWidget::moduleClicked, this, [this](const QString &moduleId) {
@@ -2534,7 +2545,7 @@ void MainWindow::buildHud() {
         ++idx;
     }
     skLay->addLayout(skGrid);
-    auto *openSkillsBtn = new QPushButton(tr("Manage All Skills & MCP Connectors…"), skillsCard);
+    auto *openSkillsBtn = new QPushButton(tr("Manage All Skills && MCP Connectors…"), skillsCard);
     openSkillsBtn->setObjectName(u"topChip"_s);
     connect(openSkillsBtn, &QPushButton::clicked, this, [this] { openSettings(tr("Skills")); });
     skLay->addWidget(openSkillsBtn, 0, Qt::AlignLeft);

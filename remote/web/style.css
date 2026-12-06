@@ -513,3 +513,24 @@ button.danger { background: var(--nx-error); color: var(--ground); border-color:
 .routes-checks { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--text); margin: 10px 0 14px; }
 .routes-checks label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .routes-calls { margin-top: 6px; }
+
+/* Synced desktop custom avatar rendered inside the home core and call stage */
+.core.has-avatar {
+  background-size: cover;
+  background-position: center 22%;
+  background-repeat: no-repeat;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 28px color-mix(in srgb, var(--accent) 45%, transparent);
+  overflow: hidden;
+}
+.core.has-avatar svg { opacity: 0; }
+.core.core-call.has-avatar.avatar-full {
+  width: min(86vw, 290px);
+  height: min(44vh, 340px);
+  border-radius: 16px;
+  background-position: center 18%;
+}
+.core.has-avatar.avatar-full {
+  border-radius: 14px;
+}

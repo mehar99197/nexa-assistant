@@ -7,9 +7,11 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
+#include <QPaintEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -53,15 +55,16 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     liveBody_ = new QWidget(this);
     auto *liveLay = new QVBoxLayout(liveBody_);
     liveLay->setContentsMargins(0, 0, 0, 0);
-    liveLay->setSpacing(8);
-    liveLay->addStretch(1);
+    liveLay->setSpacing(6);
 
     core_ = new NexaCoreWidget(liveBody_);
-    core_->setDiameter(176);
+    core_->setDiameter(0);
+    core_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    core_->setMinimumSize(180, 210);
     core_->setShowNodes(false);
     core_->setInteractive3d(true);
     core_->setAvatarLook(AvatarLook::FemaleLight);
-    liveLay->addWidget(core_, 0, Qt::AlignCenter);
+    liveLay->addWidget(core_, 1);
 
     personaLabel_ = new QLabel(u"NEXA"_s, liveBody_);
     personaLabel_->setAlignment(Qt::AlignCenter);
@@ -106,7 +109,6 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     tasksWrap_->hide();
     liveLay->addWidget(tasksWrap_);
 
-    liveLay->addStretch(1);
     root->addWidget(liveBody_, 1);
 
     // Post-call summary card (shown after hangup when a summary arrives).
@@ -329,11 +331,23 @@ void CallPage::upsertTask(quint64 taskId, const QString &title, const QString &s
 void CallPage::setLevel(double level) {
     level_ = std::clamp(level, 0.0, 1.0);
     core_->setLevel(level_);
-    update();
+    // Throttle waveform bar repaints to ~18 Hz and dirty only the compact bar strip (never full screen).
+    if (!levelPaintClock_.isValid() || levelPaintClock_.elapsed() >= 55) {
+        levelPaintClock_.start();
+        update(waveStripRect());
+    }
 }
 
 void CallPage::setAvatarLook(AvatarLook look) {
     core_->setAvatarLook(look);
+}
+
+void CallPage::setAvatarShape(AvatarShape shape) {
+    core_->setAvatarShape(shape);
+}
+
+void CallPage::setCustomAvatarPixmap(const QPixmap &pixmap) {
+    core_->setCustomAvatarPixmap(pixmap);
 }
 
 void CallPage::setMuted(bool muted) {
@@ -356,29 +370,64 @@ void CallPage::setPocketMode(bool on) {
     }
 }
 
-void CallPage::paintEvent(QPaintEvent *) {
+QRect CallPage::waveStripRect() const {
+    const int cy = activeBar_ && activeBar_->isVisible() ? activeBar_->geometry().top() - 16 : height() - 96;
+    return QRect(0, std::max(0, cy - 16), width(), 32);
+}
+
+void CallPage::rebuildBackgroundCache() {
+    if (width() <= 0 || height() <= 0) {
+        bgCache_ = {};
+        return;
+    }
+    const qreal dpr = devicePixelRatioF();
+    bgCache_ = QPixmap(QSize(std::max(1, int(std::ceil(width() * dpr))), std::max(1, int(std::ceil(height() * dpr)))));
+    bgCache_.setDevicePixelRatio(dpr);
+    bgCache_.fill(QColor(u"#070A0F"_s));
+    QPainter bp(&bgCache_);
+    bp.setPen(QColor(34, 211, 238, 14));
+    for (int x = 0; x < width(); x += 28) bp.drawLine(x, 0, x, height());
+    for (int y = 0; y < height(); y += 28) bp.drawLine(0, y, width(), y);
+}
+
+void CallPage::resizeEvent(QResizeEvent *event) {
+    QWidget::resizeEvent(event);
+    rebuildBackgroundCache();
+    if (pocket_ && pocketOverlay_) pocketOverlay_->setGeometry(rect());
+}
+
+void CallPage::paintEvent(QPaintEvent *event) {
     QPainter p(this);
-    p.fillRect(rect(), QColor(u"#070A0F"_s));
-    p.setPen(QColor(34, 211, 238, 14));
-    for (int x = 0; x < width(); x += 28) p.drawLine(x, 0, x, height());
-    for (int y = 0; y < height(); y += 28) p.drawLine(0, y, width(), y);
+    if (bgCache_.isNull() || bgCache_.deviceIndependentSize().toSize() != size()) {
+        rebuildBackgroundCache();
+    }
+    if (!bgCache_.isNull()) {
+        const QRect dirty = event ? event->rect() : rect();
+        const qreal dpr = bgCache_.devicePixelRatio();
+        const QRectF src(dirty.x() * dpr, dirty.y() * dpr, dirty.width() * dpr, dirty.height() * dpr);
+        p.drawPixmap(dirty, bgCache_, src);
+    } else {
+        p.fillRect(rect(), QColor(u"#070A0F"_s));
+    }
 
     if (phase_ == Phase::Active || phase_ == Phase::Incoming) {
-        const int bars = 26;
-        const int cy = activeBar_ && activeBar_->isVisible() ? activeBar_->geometry().top() - 16 : height() - 96;
-        const int span = std::min(width() - 80, 210);
-        const int x0 = (width() - span) / 2;
-        p.setPen(Qt::NoPen);
-        for (int i = 0; i < bars; ++i) {
-            const double env = std::sin(double(i) / (bars - 1) * 3.14159265);
-            const double amp = std::max(0.12, level_ * env);
-            const int h = std::max(3, int(amp * 20.0));
-            const int x = x0 + i * span / bars;
+        const QRect strip = waveStripRect();
+        if (!event || event->rect().intersects(strip)) {
+            const int bars = 26;
+            const int cy = strip.center().y();
+            const int span = std::min(width() - 80, 210);
+            const int x0 = (width() - span) / 2;
+            p.setPen(Qt::NoPen);
             p.setBrush(QColor(34, 211, 238, recording_ ? 210 : 120));
-            p.drawRoundedRect(x, cy - h / 2, 3, h, 1.5, 1.5);
+            for (int i = 0; i < bars; ++i) {
+                const double env = std::sin(double(i) / (bars - 1) * 3.14159265);
+                const double amp = std::max(0.12, level_ * env);
+                const int h = std::max(3, int(amp * 20.0));
+                const int x = x0 + i * span / bars;
+                p.drawRoundedRect(x, cy - h / 2, 3, h, 1.5, 1.5);
+            }
         }
     }
-    if (pocket_ && pocketOverlay_) pocketOverlay_->setGeometry(rect());
 }
 
 } // namespace nexa

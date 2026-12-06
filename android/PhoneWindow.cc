@@ -14,6 +14,8 @@
 #include <QDesktopServices>
 #include <QMessageBox>
 #include <QPermissions>
+#include <QPixmap>
+#include <QPointer>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QUrl>
@@ -95,6 +97,10 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(connect_, &ConnectPage::applyConnectionRequested, this,
             [this](const QString &preferred, const QString &ts, const QString &dom, const QString &ng,
                    const QString &num, bool continuous, bool parallel, bool autoSum) {
+                const bool routeChanged = preferred != settings_->preferredRoute()
+                                          || ts != settings_->customTailscaleUrl()
+                                          || dom != settings_->customDomainUrl()
+                                          || ng != settings_->customNgrokUrl();
                 settings_->setPreferredRoute(preferred);
                 settings_->setCustomTailscaleUrl(ts);
                 settings_->setCustomDomainUrl(dom);
@@ -108,12 +114,15 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
                     client_->sendCallMode(parallel, autoSum);
                 }
                 if (settings_->isPaired()) {
-                    client_->connectToNexa();
+                    if (routeChanged || !client_->isOnline()) client_->connectToNexa();
                     pages_->setCurrentWidget(chat_);
                 }
             });
     connect(connect_, &ConnectPage::startInAppCallRequested, this, [this] {
-        if (!client_->isOnline()) return;
+        if (!client_->isOnline()) {
+            chat_->addMessage(ChatPage::Kind::Error, tr("Connect to your PC first to start a live voice call."));
+            return;
+        }
         client_->sendCallMode(settings_->callParallelWork(), settings_->callAutoSummary());
         client_->startCall();
     });
@@ -138,28 +147,36 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         if (!activeCallId_.isEmpty()) client_->acceptCall(activeCallId_);
     });
     connect(call_, &CallPage::declineClicked, this, [this] {
+        callResumeTimer_.stop();
         ringtone_->stop();
         callListening_ = false;
-        if (!activeCallId_.isEmpty()) client_->declineCall(activeCallId_);
-        activeCallId_.clear();
+        const QString cid = std::exchange(activeCallId_, {});
+        if (!cid.isEmpty()) client_->declineCall(cid);
         pages_->setCurrentWidget(chat_);
     });
     connect(call_, &CallPage::endClicked, this, [this] {
+        callResumeTimer_.stop();
         ringtone_->stop();
         callListening_ = false;
-        recorder_->stop();
-        player_->stop();
-        if (!activeCallId_.isEmpty()) {
-            client_->endCall(activeCallId_);
-        } else {
+        const QString cid = std::exchange(activeCallId_, {});
+        recorder_->discard();
+        player_->stop(false);
+        if (!cid.isEmpty()) {
+            client_->endCall(cid);
+        }
+        if (!pendingCallSummary_.isEmpty()) {
+            call_->showSummary(std::exchange(pendingCallSummary_, {}), std::exchange(pendingCallDuration_, 0));
+            pages_->setCurrentWidget(call_);
+        } else if (cid.isEmpty()) {
             pages_->setCurrentWidget(chat_);
         }
     });
     connect(call_, &CallPage::muteToggled, this, [this](bool muted) {
         if (!activeCallId_.isEmpty()) client_->setCallMuted(activeCallId_, muted);
         if (muted) {
+            callResumeTimer_.stop();
             callListening_ = false;
-            recorder_->stop();
+            recorder_->discard();
             call_->setCallState(tr("Muted"), CoreMode::Idle);
         } else if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_) {
             startCallListening();
@@ -167,19 +184,21 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     });
     connect(call_, &CallPage::speakClicked, this, [this] {
         if (activeCallId_.isEmpty()) return;
+        callResumeTimer_.stop();
         if (recorder_->isRecording()) {
             recorder_->stop();
             call_->setCallState(tr("Transcribing…"), CoreMode::Transcribing);
             return;
         }
-        player_->stop();
+        player_->stop(false);
         if (call_->isMuted()) call_->setMuted(false);
         startCallListening();
     });
     connect(call_, &CallPage::summarizeClicked, this, [this] {
         if (!activeCallId_.isEmpty()) {
+            callResumeTimer_.stop();
             callListening_ = false;
-            recorder_->stop();
+            recorder_->discard();
             call_->setCallState(tr("Summarizing call…"), CoreMode::Thinking);
             client_->requestCallSummary(activeCallId_);
         }
@@ -190,7 +209,38 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
 
     connect(client_, &RemoteClient::stateChanged, this, &PhoneWindow::onStateChanged);
     connect(client_, &RemoteClient::welcomed, this, &PhoneWindow::onWelcomed);
-    connect(client_, &RemoteClient::themeChanged, chat_, &ChatPage::applyRemoteTheme);
+    connect(client_, &RemoteClient::themeChanged, this, [this](const remote::ThemeStyle &style) {
+        chat_->applyRemoteTheme(style);
+        if (!style.avatarName.trimmed().isEmpty()) activePersonaName_ = style.avatarName.trimmed();
+        if (call_) {
+            if (!style.avatarLook.isEmpty()) call_->setAvatarLook(avatarLookFromId(style.avatarLook));
+            if (!style.avatarShape.isEmpty()) call_->setAvatarShape(avatarShapeFromId(style.avatarShape));
+            if (style.avatarLook != u"custom"_s) call_->setCustomAvatarPixmap({});
+        }
+        if (style.avatarLook == u"custom"_s && !style.avatarUrl.isEmpty()) {
+            if (style.avatarUrl != syncedAvatarUrl_) {
+                const QString requestedUrl = style.avatarUrl;
+                syncedAvatarUrl_ = requestedUrl;
+                QPointer<PhoneWindow> self(this);
+                client_->fetch(requestedUrl, [self, requestedUrl](Result<QByteArray> bytes) {
+                    if (!self || self->syncedAvatarUrl_ != requestedUrl) return;
+                    if (!bytes) {
+                        self->syncedAvatarUrl_.clear();
+                        return;
+                    }
+                    QPixmap pix;
+                    if (pix.loadFromData(bytes.value()) && !pix.isNull()) {
+                        self->chat_->setCustomAvatarPixmap(pix);
+                        if (self->call_) self->call_->setCustomAvatarPixmap(pix);
+                    }
+                });
+            }
+        } else {
+            syncedAvatarUrl_.clear();
+            chat_->setCustomAvatarPixmap({});
+            if (call_) call_->setCustomAvatarPixmap({});
+        }
+    });
     connect(client_, &RemoteClient::received, this, &PhoneWindow::onReceived);
     connect(client_, &RemoteClient::unauthorized, this, &PhoneWindow::onUnauthorized);
     connect(client_, &RemoteClient::certificateRejected, this, &PhoneWindow::onCertificateRejected);
@@ -204,32 +254,58 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         if (connect_) connect_->setConnectionStatus(true, via);
     });
 
+    callResumeTimer_.setSingleShot(true);
+    callResumeTimer_.setInterval(350);
+    connect(&callResumeTimer_, &QTimer::timeout, this, [this] {
+        if (activeCallId_.isEmpty() || pages_->currentWidget() != call_ || call_->phase() != CallPage::Phase::Active) {
+            return;
+        }
+        if (!call_->isMuted() && settings_->callContinuousListen() && !recorder_->isRecording()
+            && !player_->isPlaying() && localMode_ != CoreMode::Transcribing && localMode_ != CoreMode::Speaking) {
+            startCallListening();
+        }
+    });
+
     connect(recorder_, &Recorder::recorded, this, &PhoneWindow::onRecorded);
     connect(recorder_, &Recorder::stopped, this, &PhoneWindow::onRecordingStopped);
     connect(recorder_, &Recorder::level, this, [this](double lvl) {
-        chat_->setLevel(lvl);
-        if (call_) call_->setLevel(lvl);
+        if (pages_->currentWidget() == call_ && call_) {
+            call_->setLevel(lvl);
+        } else {
+            chat_->setLevel(lvl);
+        }
     });
     connect(recorder_, &Recorder::failed, this, [this](const QString &reason) {
+        callResumeTimer_.stop();
         tapRecording_ = false;
+        callListening_ = false;
         chat_->setRecording(false);
+        if (call_) call_->setRecording(false);
         setLocalMode(std::nullopt);
         chat_->addMessage(ChatPage::Kind::Error, reason);
     });
-    connect(player_, &SpeechPlayer::started, this, [this] { setLocalMode(CoreMode::Speaking); });
+    connect(player_, &SpeechPlayer::started, this, [this] {
+        callResumeTimer_.stop();
+        setLocalMode(CoreMode::Speaking);
+    });
     connect(player_, &SpeechPlayer::finished, this, [this] {
         if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
-        if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_) {
+        if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_ && call_->phase() == CallPage::Phase::Active) {
             client_->sendCallAudioDone(activeCallId_);
             if (!call_->isMuted() && settings_->callContinuousListen()) {
-                startCallListening();
+                callResumeTimer_.start(250);
             } else {
                 call_->setCallState(call_->isMuted() ? tr("Muted") : tr("Tap Speak to talk"), CoreMode::Idle);
             }
         }
     });
     connect(player_, &SpeechPlayer::failed, this, [this](const QString &reason) {
+        if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
         chat_->addMessage(ChatPage::Kind::Error, reason);
+        if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_ && call_->phase() == CallPage::Phase::Active) {
+            client_->sendCallAudioDone(activeCallId_);
+            if (!call_->isMuted() && settings_->callContinuousListen()) callResumeTimer_.start(350);
+        }
     });
 }
 
@@ -346,18 +422,20 @@ void PhoneWindow::onPairRequested(const QString &address, const QString &code, c
 // Nexa's certificate is its own, so no authority vouches for it: the user does, once, by comparing
 // the fingerprint with the one Settings → Remote shows. The same fingerprint again needs no asking.
 void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &code, const QString &name) {
-    client_->probe([this, endpoint, code, name](Result<RemoteClient::Certificate> probed) {
+    QPointer<PhoneWindow> self(this);
+    client_->probe([self, endpoint, code, name](Result<RemoteClient::Certificate> probed) {
+        if (!self) return;
         if (!probed) {
-            showPairPage(tr("Nexa could not be reached at %1: %2").arg(endpoint.host, probed.error().message));
+            self->showPairPage(tr("Nexa could not be reached at %1: %2").arg(endpoint.host, probed.error().message));
             return;
         }
         const RemoteClient::Certificate &certificate = probed.value();
-        if (certificate.trusted || certificate.fingerprint == settings_->fingerprint()) {
-            client_->setPinnedFingerprint(certificate.fingerprint);
-            pairNow(endpoint, code, name);
+        if (certificate.trusted || certificate.fingerprint == self->settings_->fingerprint()) {
+            self->client_->setPinnedFingerprint(certificate.fingerprint);
+            self->pairNow(endpoint, code, name);
             return;
         }
-        QMessageBox ask(this);
+        QMessageBox ask(self);
         ask.setIcon(QMessageBox::Question);
         ask.setWindowTitle(tr("Is this your Nexa?"));
         ask.setText(tr("Nexa at %1 shows this certificate:").arg(endpoint.host));
@@ -367,29 +445,32 @@ void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &
         QPushButton *trust = ask.addButton(tr("They match — trust it"), QMessageBox::AcceptRole);
         ask.addButton(QMessageBox::Cancel);
         ask.exec();
+        if (!self) return;
         if (ask.clickedButton() != trust) {
-            showPairPage();
+            self->showPairPage();
             return;
         }
-        client_->setPinnedFingerprint(certificate.fingerprint);
-        pairNow(endpoint, code, name);
+        self->client_->setPinnedFingerprint(certificate.fingerprint);
+        self->pairNow(endpoint, code, name);
     });
 }
 
 void PhoneWindow::pairNow(const RemoteEndpoint &endpoint, const QString &code, const QString &name) {
     qWarning().noquote() << "nexa pairing: asking" << endpoint.url(u"/api/pair"_s);
-    client_->pair(code, name, [this, endpoint](Result<QString> token) {
+    QPointer<PhoneWindow> self(this);
+    client_->pair(code, name, [self, endpoint](Result<QString> token) {
+        if (!self) return;
         if (!token) {
-            showPairPage(token.error().message);
+            self->showPairPage(token.error().message);
             return;
         }
         qWarning().noquote() << "nexa pairing: paired with" << endpoint.host;
-        settings_->save(endpoint, token.value(), client_->pinnedFingerprint());
-        pair_->setBusy(false);
-        pair_->setError({});
-        chat_->clear();
-        pages_->setCurrentWidget(chat_);
-        client_->connectToNexa();
+        self->settings_->save(endpoint, token.value(), self->client_->pinnedFingerprint());
+        self->pair_->setBusy(false);
+        self->pair_->setError({});
+        self->chat_->clear();
+        self->pages_->setCurrentWidget(self->chat_);
+        self->client_->connectToNexa();
     });
 }
 
@@ -456,11 +537,14 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         chat_->addMessage(ChatPage::Kind::Heard, u"“%1”"_s.arg(message.text));
         if (localMode_ == CoreMode::Transcribing) setLocalMode(std::nullopt);
         break;
-    case Type::Speech:
-        client_->fetch(message.url, [this](Result<QByteArray> wav) {
-            if (wav) player_->play(wav.value());
+    case Type::Speech: {
+        QPointer<PhoneWindow> self(this);
+        client_->fetch(message.url, [self](Result<QByteArray> wav) {
+            if (!self) return;
+            if (wav) self->player_->play(wav.value());
         });
         break;
+    }
     case Type::Busy:
         chat_->setBusy(message.busy);
         break;
@@ -484,7 +568,10 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         break;
     case Type::CallIncoming:
         activeCallId_ = message.callId;
-        call_->showIncoming(message.caller.isEmpty() ? tr("Nexa") : message.caller, message.reason);
+        call_->showIncoming(message.caller.isEmpty()
+                                ? (activePersonaName_.isEmpty() ? tr("Nexa") : activePersonaName_)
+                                : message.caller,
+                            message.reason);
         pages_->setCurrentWidget(call_);
         ringtone_->start();
         break;
@@ -493,7 +580,7 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         activeCallId_ = message.callId;
         pendingCallSummary_.clear();
         pendingCallDuration_ = 0;
-        call_->showActive(tr("Nexa"), activeVia_);
+        call_->showActive(activePersonaName_.isEmpty() ? tr("Nexa") : activePersonaName_, activeVia_);
         pages_->setCurrentWidget(call_);
         if (!call_->isMuted() && settings_->callContinuousListen()) {
             startCallListening();
@@ -502,11 +589,12 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         }
         break;
     case Type::CallEnded:
+        callResumeTimer_.stop();
         ringtone_->stop();
         callListening_ = false;
-        recorder_->stop();
-        player_->stop();
         activeCallId_.clear();
+        recorder_->discard();
+        player_->stop(false);
         if (!pendingCallSummary_.isEmpty()) {
             call_->showSummary(std::exchange(pendingCallSummary_, {}), std::exchange(pendingCallDuration_, 0));
             pages_->setCurrentWidget(call_);
@@ -578,8 +666,9 @@ void PhoneWindow::onAsk(const QString &text) {
 }
 
 void PhoneWindow::onAskWithFiles(const QString &text, const QStringList &filePaths) {
-    client_->uploadAsk(text, filePaths, [this](Result<void> res) {
-        if (!res) chat_->addMessage(ChatPage::Kind::Error, res.error().message);
+    QPointer<PhoneWindow> self(this);
+    client_->uploadAsk(text, filePaths, [self](Result<void> res) {
+        if (self && !res) self->chat_->addMessage(ChatPage::Kind::Error, res.error().message);
     });
 }
 
@@ -644,7 +733,9 @@ void PhoneWindow::startCallListening() {
 void PhoneWindow::beginRecording() {
     // The button was let go while the permission was being asked for — unless that was a tap or an active call.
     if (!wantTalk_ && !tapRecording_ && !callListening_) return;
-    player_->stop();        // talking over a reply cuts it, as on the PC
+    callResumeTimer_.stop();
+    callSentAudio_ = false;
+    player_->stop(false);   // cut reply silently without re-entering startCallListening()
     recorder_->start();
     if (!recorder_->isRecording()) {
         callListening_ = false;
@@ -676,7 +767,9 @@ void PhoneWindow::onTalkReleased() {
 }
 
 void PhoneWindow::onRecorded(const QByteArray &pcm) {
+    callSentAudio_ = !activeCallId_.isEmpty();
     if (!client_->askAloud(pcm)) {
+        callSentAudio_ = false;
         chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
         return;
     }
@@ -684,12 +777,20 @@ void PhoneWindow::onRecorded(const QByteArray &pcm) {
 }
 
 void PhoneWindow::onRecordingStopped() {
+    const bool wasCall = callListening_;
+    const bool sent = std::exchange(callSentAudio_, false);
     tapRecording_ = false;
     callListening_ = false;
     chat_->setRecording(false);
     if (call_) call_->setRecording(false);
     if (localMode_ == CoreMode::Listening) setLocalMode(std::nullopt);
     onStateChanged(client_->state(), device_);
+    // Silent timeout during a live hands-free call: gently re-arm mic without tight looping.
+    if (wasCall && !sent && !activeCallId_.isEmpty() && pages_->currentWidget() == call_
+        && call_->phase() == CallPage::Phase::Active && !call_->isMuted() && settings_->callContinuousListen()
+        && !player_->isPlaying()) {
+        callResumeTimer_.start(450);
+    }
 }
 
 void PhoneWindow::forget() {

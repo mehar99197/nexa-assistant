@@ -22,8 +22,8 @@ CircuitTracesWidget::CircuitTracesWidget(QWidget *parent) : QWidget(parent) {
     traceColors_[u"settings"_s] = QColor(0x60, 0xA5, 0xFA);  // ice blue
 
     auto *root = new QHBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
-    root->setSpacing(26);
+    root->setContentsMargins(4, 4, 4, 4);
+    root->setSpacing(14);
 
     auto *leftCol = new QVBoxLayout();
     leftCol->setContentsMargins(0, 14, 0, 14);
@@ -65,7 +65,7 @@ QPushButton *CircuitTracesWidget::makeNodeButton(const QString &id, const QStrin
     btn->setProperty("moduleId", id);
     btn->setProperty("active", false);
     btn->setCursor(Qt::PointingHandCursor);
-    btn->setFixedSize(148, 60);
+    btn->setFixedSize(134, 56);
     connect(btn, &QPushButton::clicked, this, [this, id] { emit moduleClicked(id); });
     buttons_[id] = btn;
     return btn;

@@ -59,6 +59,7 @@ public:
     void setAvatarShape(AvatarShape shape);
     QString customAvatarPath() const { return customAvatarPath_; }
     void setCustomAvatarPath(const QString &path);
+    void setCustomAvatarPixmap(const QPixmap &pixmap);
     QString customAvatarSummary() const;
     bool hasCustomMesh() const { return !customMesh_.isEmpty(); }
     void setInteractive3d(bool enabled);

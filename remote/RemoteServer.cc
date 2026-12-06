@@ -277,6 +277,8 @@ void RemoteServer::setUpRoutes() {
                 [this](const QHttpServerRequest &request) { return uploadRoute(request); });
     http->route(u"/speech/<arg>"_s, QHttpServerRequest::Method::Get,
                 [this](const QString &file) { return speechRoute(file); });
+    http->route(u"/avatar/<arg>"_s, QHttpServerRequest::Method::Get,
+                [this](const QString &file) { return avatarRoute(file); });
     http->route(u"/twilio/voice"_s, QHttpServerRequest::Method::Post,
                 [this](const QHttpServerRequest &request) { return twilioVoiceRoute(request); });
     http->route(u"/twilio/turn"_s, QHttpServerRequest::Method::Post,
@@ -446,6 +448,18 @@ QHttpServerResponse RemoteServer::speechRoute(const QString &file) {
     const auto found = speeches_.constFind(id);
     if (found == speeches_.cend()) return QHttpServerResponse(QHttpServerResponse::StatusCode::NotFound);
     return noStore(QHttpServerResponse(QByteArrayLiteral("audio/wav"), found->wav));
+}
+
+QHttpServerResponse RemoteServer::avatarRoute(const QString &file) const {
+    if (avatarKey_.isEmpty() || avatarBytes_.isEmpty() || file != avatarKey_) {
+        return QHttpServerResponse(QHttpServerResponse::StatusCode::NotFound);
+    }
+    QHttpServerResponse res(avatarContentType_.isEmpty() ? QByteArrayLiteral("image/png") : avatarContentType_,
+                            avatarBytes_);
+    QHttpHeaders headers = res.headers();
+    headers.replaceOrAppend("Cache-Control", "private, max-age=300");
+    res.setHeaders(std::move(headers));
+    return res;
 }
 
 void RemoteServer::pruneSpeeches() {
@@ -625,6 +639,32 @@ void RemoteServer::setTheme(const remote::ThemeStyle &theme) {
     if (theme_ == theme) return;
     theme_ = theme;
     if (running_ && !theme_.isEmpty()) broadcast(remote::theme(theme_));
+}
+
+QString RemoteServer::setAvatarImage(const QByteArray &bytes, const QByteArray &contentType) {
+    if (bytes.isEmpty()) {
+        clearAvatarImage();
+        return {};
+    }
+    const QByteArray mime = contentType.isEmpty() ? QByteArrayLiteral("image/png") : contentType;
+    if (bytes == avatarBytes_ && mime == avatarContentType_ && !avatarKey_.isEmpty()) {
+        return avatarUrl();
+    }
+    const QString ext = mime.contains("jpeg") || mime.contains("jpg") ? u".jpg"_s : u".png"_s;
+    avatarBytes_ = bytes;
+    avatarContentType_ = mime;
+    avatarKey_ = randomId() + ext;
+    return avatarUrl();
+}
+
+void RemoteServer::clearAvatarImage() {
+    avatarKey_.clear();
+    avatarBytes_.clear();
+    avatarContentType_.clear();
+}
+
+QString RemoteServer::avatarUrl() const {
+    return avatarKey_.isEmpty() ? QString() : (u"/avatar/"_s + avatarKey_);
 }
 
 void RemoteServer::onReplyStarted(const QString &source) {

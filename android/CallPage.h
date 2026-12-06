@@ -6,6 +6,7 @@
 
 #include <QElapsedTimer>
 #include <QHash>
+#include <QPixmap>
 #include <QString>
 #include <QTimer>
 #include <QWidget>
@@ -41,6 +42,8 @@ public:
     void upsertTask(quint64 taskId, const QString &title, const QString &status, const QString &detail = {});
     void setLevel(double level);
     void setAvatarLook(AvatarLook look);
+    void setAvatarShape(AvatarShape shape);
+    void setCustomAvatarPixmap(const QPixmap &pixmap);
     void setMuted(bool muted);
     bool isMuted() const { return muted_; }
     Phase phase() const { return phase_; }
@@ -56,10 +59,13 @@ signals:
 
 protected:
     void paintEvent(QPaintEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private:
     void updateTimerText();
     void setPocketMode(bool on);
+    QRect waveStripRect() const;
+    void rebuildBackgroundCache();
 
     Phase phase_{Phase::Active};
     bool muted_{false};
@@ -67,7 +73,9 @@ private:
     bool recording_{false};
     double level_{0.0};
     QElapsedTimer callClock_;
+    QElapsedTimer levelPaintClock_;
     QTimer tickTimer_;
+    QPixmap bgCache_;
 
     QLabel *pcLink_{nullptr};
     QLabel *timerLabel_{nullptr};

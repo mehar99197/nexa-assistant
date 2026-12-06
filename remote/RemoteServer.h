@@ -72,6 +72,11 @@ public:
     QList<RemoteRoute> routes() const { return routes_; }
     void setTheme(const remote::ThemeStyle &theme);
     const remote::ThemeStyle &theme() const { return theme_; }
+    // Hosts the active desktop custom avatar (JPEG/PNG) behind an unguessable /avatar/<id> URL so
+    // connected phones and the mobile Web Remote render the exact same avatar as the PC.
+    QString setAvatarImage(const QByteArray &bytes, const QByteArray &contentType);
+    void clearAvatarImage();
+    QString avatarUrl() const;
     int tunnelClientCount() const;      // phones connected through a tunnel
     QString fingerprint() const;
     QString problem() const { return problem_; }
@@ -138,6 +143,7 @@ private:
     QHttpServerResponse uploadRoute(const QHttpServerRequest &request);
     QHttpServerResponse staticFile(const QString &name) const;
     QHttpServerResponse speechRoute(const QString &file);
+    QHttpServerResponse avatarRoute(const QString &file) const;
     QHttpServerResponse twilioVoiceRoute(const QHttpServerRequest &request);
     QHttpServerResponse twilioTurnRoute(const QHttpServerRequest &request);
     void handleCallStart(RemoteSession *session);
@@ -168,6 +174,9 @@ private:
     QString lanAddress_;
     QList<RemoteRoute> routes_;
     remote::ThemeStyle theme_;
+    QString avatarKey_;
+    QByteArray avatarBytes_;
+    QByteArray avatarContentType_;
     QString problem_;
     QString mode_{QStringLiteral("idle")};              // the core's state, told to a phone as it connects
     QStringList litNodes_;

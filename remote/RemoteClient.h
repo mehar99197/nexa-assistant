@@ -159,6 +159,7 @@ private:
     std::unique_ptr<QNetworkAccessManager> network_;
     QTimer ping_;
     QTimer retry_;
+    QTimer connectTimeout_;
     State state_{State::Offline};
     bool wanted_{false};
     bool welcomed_{false};

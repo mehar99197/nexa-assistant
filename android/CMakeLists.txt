@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.22)
 #   on the same machine (`./build/android/nexa-phone`);
 # - on its own with the Qt for Android kit, for the APK (README → "The phone app"):
 #     cmake -S android -B build-android -DCMAKE_TOOLCHAIN_FILE=…/android_arm64_v8a/lib/cmake/Qt6/qt.toolchain.cmake …
-project(NexaPhone VERSION 1.4.0 LANGUAGES CXX)
+project(NexaPhone VERSION 1.5.0 LANGUAGES CXX)
 
 set(NEXA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(NEXA_PHONE_STANDALONE OFF)
@@ -83,7 +83,7 @@ if(ANDROID)
         QT_ANDROID_APP_NAME "Nexa"
         QT_ANDROID_APP_ICON "@drawable/icon"
         QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
-        QT_ANDROID_VERSION_CODE 140
+        QT_ANDROID_VERSION_CODE 150
         QT_ANDROID_MIN_SDK_VERSION 28
         QT_ANDROID_TARGET_SDK_VERSION 35
     )

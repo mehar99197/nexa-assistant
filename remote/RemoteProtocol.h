@@ -45,6 +45,10 @@ struct ThemeStyle {
     QString fontFace;       // "sans" | "mono" | "serif"
     QString bubbleStyle;    // "bubbles" | "lines" | "cards"
     int radius{10};
+    QString avatarLook;     // "core" | "female_light" | "naruto" | … | "custom"
+    QString avatarShape;    // "full" | "orb" | "coin" | "bust" | "prism"
+    QString avatarName;     // active desktop persona display name (e.g. "Nexa")
+    QString avatarUrl;      // "/avatar/<id>.jpg" when custom desktop image/mesh preview is served
 
     bool isEmpty() const { return ground.isEmpty() && text.isEmpty(); }
     bool operator==(const ThemeStyle &) const = default;

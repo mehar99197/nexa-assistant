@@ -126,3 +126,23 @@ TEST_CASE("RemoteClient prioritizes the selected transport route (Tailscale / Do
     client.setPreferredRoute(u"auto"_s);
     CHECK(client.endpointInUse().host == u"192.168.1.50"_s);
 }
+
+TEST_CASE("RemoteProtocol round-trips desktop avatar metadata inside ThemeStyle") {
+    remote::ThemeStyle style;
+    style.ground = u"#0b0f17"_s;
+    style.text = u"#e7ecf2"_s;
+    style.radius = 12;
+    style.avatarLook = u"custom"_s;
+    style.avatarShape = u"full"_s;
+    style.avatarName = u"Nexa"_s;
+    style.avatarUrl = u"/avatar/deadbeef1234.jpg"_s;
+
+    const QByteArray wire = remote::theme(style);
+    const auto decoded = remote::decodeServer(wire);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded->theme.has_value());
+    CHECK(decoded->theme->avatarLook == u"custom"_s);
+    CHECK(decoded->theme->avatarShape == u"full"_s);
+    CHECK(decoded->theme->avatarName == u"Nexa"_s);
+    CHECK(decoded->theme->avatarUrl == u"/avatar/deadbeef1234.jpg"_s);
+}

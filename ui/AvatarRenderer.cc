@@ -1423,6 +1423,7 @@ QString avatarLookId(AvatarLook look) {
 }
 
 AvatarShape avatarShapeFromId(const QString &id) {
+    if (id == u"full"_s) return AvatarShape::Full;
     if (id == u"coin"_s) return AvatarShape::Coin;
     if (id == u"bust"_s) return AvatarShape::Bust;
     if (id == u"prism"_s) return AvatarShape::Prism;
@@ -1431,6 +1432,7 @@ AvatarShape avatarShapeFromId(const QString &id) {
 
 QString avatarShapeId(AvatarShape shape) {
     switch (shape) {
+    case AvatarShape::Full: return u"full"_s;
     case AvatarShape::Orb: return u"orb"_s;
     case AvatarShape::Coin: return u"coin"_s;
     case AvatarShape::Bust: return u"bust"_s;
@@ -1444,9 +1446,145 @@ void AvatarRenderer::paint(QPainter &p, const QRectF &rect, const AvatarRenderPa
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-    const QPointF c = rect.center();
-    const double R = std::min(rect.width(), rect.height()) * 0.46;
-    const double breath = 1.0 + 0.028 * std::sin(params.seconds * 1.9) + params.level * 0.055;
+    const bool isMesh = params.look == AvatarLook::CustomImage && params.customMesh && !params.customMesh->isEmpty();
+    const double breath = 1.0 + 0.022 * std::sin(params.seconds * 1.9) + params.level * 0.045;
+
+    // Full-body stage showcase for custom photos: fills the entire card area cleanly with gentle 3D
+    // parallax tilt, top-weighted head-to-toe framing, subtle holographic accents, and a soft dark
+    // bottom vignette so the compact voice dock stays effortless to read.
+    if (params.look == AvatarLook::CustomImage && !isMesh && params.shape == AvatarShape::Full) {
+        const QPixmap pix = params.customPixmap ? *params.customPixmap : QPixmap{};
+        const double w = rect.width();
+        const double h = rect.height();
+        const double minDim = std::min(w, h);
+        const bool isCompactThumb = minDim < 110.0;
+        const double cornerR = isCompactThumb ? std::min(12.0, minDim * 0.16) : 10.0;
+
+        QPainterPath frameClip;
+        frameClip.addRoundedRect(rect, cornerR, cornerR);
+        p.setClipPath(frameClip);
+
+        // Ambient holographic backdrop glowing softly behind full-body silhouettes / letterbox margins.
+        QRadialGradient bg(QPointF(rect.center().x(), rect.top() + h * 0.42), std::max(w, h) * 0.72);
+        bg.setColorAt(0.0, withAlpha(params.primary, 0.24 + params.level * 0.18));
+        bg.setColorAt(0.50, withAlpha(params.secondary, 0.10 + params.level * 0.08));
+        bg.setColorAt(1.0, QColor(5, 8, 15, 255));
+        p.fillRect(rect, bg);
+
+        const double yaw = std::sin(params.seconds * 0.55) * 0.12 + params.userYaw;
+        const double pitch = std::sin(params.seconds * 0.42) * 0.04 + params.userPitch;
+
+        if (!pix.isNull() && pix.width() > 0 && pix.height() > 0) {
+            const double imgW = pix.width();
+            const double imgH = pix.height();
+            const double rectAspect = h > 0.0 ? (w / h) : 1.0;
+            const double imgAspect = imgW / imgH;
+            // Use cover when image and card aspect ratios are close so the avatar fills the whole stage
+            // edge-to-edge; use full-height / contain when a tall full-body photo or very wide shot would
+            // otherwise chop off limbs or head.
+            const double ratioDiff = std::max(imgAspect / std::max(0.1, rectAspect),
+                                              rectAspect / std::max(0.1, imgAspect));
+            // Portrait / full-body photos fill the whole stage edge-to-edge smoothly; wide/square photos
+            // stay uncropped horizontally with soft top/bottom feathered edges instead of harsh bars or ghosting.
+            const bool useCover = (imgAspect <= 0.82 && ratioDiff <= 2.2) || (ratioDiff <= 1.55) || isCompactThumb;
+            const double baseScale = useCover ? std::max(w / imgW, h / imgH) : std::min(w / imgW, h / imgH);
+            const double zoom = (useCover ? 1.03 : 1.01) * std::clamp(breath, 0.99, 1.04);
+            const double drawW = imgW * baseScale * zoom;
+            const double drawH = imgH * baseScale * zoom;
+
+            // Slight 3D parallax offset that responds to drag-to-spin and breathing.
+            const double px = std::clamp(std::sin(yaw) * w * 0.030, -w * 0.035, w * 0.035);
+            const double py = std::clamp(std::sin(pitch) * h * 0.022, -h * 0.025, h * 0.025);
+            const double x = rect.center().x() - drawW * 0.5 + px;
+            // Anchor toward the upper half above the bottom voice dock so head & full body stay nicely framed.
+            const double usableH = isCompactThumb ? h : (h * 0.84);
+            const double slackY = (useCover ? h : usableH) - drawH;
+            const double y = useCover ? (rect.top() + slackY * 0.14 + py)
+                                      : (rect.top() + std::max(0.0, slackY * 0.44) + py);
+
+            const QRectF dstRect(x, y, drawW, drawH);
+            p.drawPixmap(dstRect, pix, QRectF(0, 0, imgW, imgH));
+
+            if (!useCover && !isCompactThumb) {
+                // Feather top and bottom edges of non-matching aspect photos seamlessly into the dark stage.
+                const double feather = std::clamp(drawH * 0.20, 24.0, 72.0);
+                if (dstRect.top() > rect.top() + 2.0) {
+                    QLinearGradient topFade(QPointF(0, dstRect.top()), QPointF(0, dstRect.top() + feather));
+                    topFade.setColorAt(0.0, QColor(5, 8, 15, 250));
+                    topFade.setColorAt(0.45, QColor(5, 8, 15, 110));
+                    topFade.setColorAt(1.0, QColor(5, 8, 15, 0));
+                    p.fillRect(QRectF(rect.left(), rect.top(), w, (dstRect.top() - rect.top()) + feather), topFade);
+                }
+                if (dstRect.bottom() < rect.bottom() - 2.0) {
+                    QLinearGradient botFade(QPointF(0, dstRect.bottom() - feather), QPointF(0, dstRect.bottom()));
+                    botFade.setColorAt(0.0, QColor(5, 8, 15, 0));
+                    botFade.setColorAt(0.55, QColor(5, 8, 15, 140));
+                    botFade.setColorAt(1.0, QColor(5, 8, 15, 252));
+                    p.fillRect(QRectF(rect.left(), dstRect.bottom() - feather, w, (rect.bottom() - dstRect.bottom()) + feather), botFade);
+                }
+                // Subtle glowing holographic floor ring beneath the framed portrait.
+                QRadialGradient glow(QPointF(rect.center().x(), dstRect.bottom() + 4.0), w * 0.42);
+                glow.setColorAt(0.0, withAlpha(params.primary, 0.24 + params.level * 0.22));
+                glow.setColorAt(1.0, QColor(0, 0, 0, 0));
+                p.setPen(Qt::NoPen);
+                p.setBrush(glow);
+                p.drawEllipse(QPointF(rect.center().x(), dstRect.bottom() + 4.0), w * 0.40, 12.0);
+            }
+        } else {
+            // Friendly placeholder silhouette before an image is picked.
+            const double r = minDim * 0.24;
+            const QPointF cc(rect.center().x(), rect.top() + h * 0.42);
+            p.setPen(QPen(withAlpha(params.primary, 0.8), 2.0));
+            p.setBrush(withAlpha(params.primary, 0.25));
+            p.drawEllipse(QPointF(cc.x(), cc.y() - r * 0.65), r * 0.45, r * 0.52);
+            p.drawRoundedRect(QRectF(cc.x() - r * 0.78, cc.y() - r * 0.02, r * 1.56, r * 1.75), r * 0.5, r * 0.5);
+        }
+
+        if (!isCompactThumb) {
+            // Subtle speaking/listening aura sweep line.
+            if (params.active && params.level > 0.04) {
+                const double sy = rect.top() + (0.15 + 0.70 * (0.5 + 0.5 * std::sin(params.seconds * 2.1))) * h;
+                QLinearGradient scan(QPointF(0, sy - 24), QPointF(0, sy + 24));
+                scan.setColorAt(0.0, QColor(0, 0, 0, 0));
+                scan.setColorAt(0.5, withAlpha(params.primary, std::min(0.24, 0.06 + params.level * 0.22)));
+                scan.setColorAt(1.0, QColor(0, 0, 0, 0));
+                p.fillRect(QRectF(rect.left(), sy - 24, w, 48), scan);
+            }
+
+            // Soft bottom gradient blend so overlaid waveform/state/caption/Talk button remain crystal clear.
+            QLinearGradient bottomFade(QPointF(0, rect.top() + h * 0.62), QPointF(0, rect.bottom()));
+            bottomFade.setColorAt(0.0, QColor(5, 8, 15, 0));
+            bottomFade.setColorAt(0.52, QColor(5, 8, 15, 130));
+            bottomFade.setColorAt(1.0, QColor(5, 8, 15, 232));
+            p.fillRect(rect, bottomFade);
+
+            // Subtle holographic corner frame brackets.
+            const double bLen = std::clamp(minDim * 0.065, 12.0, 24.0);
+            const QRectF br = rect.adjusted(8, 8, -8, -8);
+            p.setPen(QPen(withAlpha(params.primary, 0.55 + params.level * 0.35), 1.6));
+            p.setBrush(Qt::NoBrush);
+            p.drawLine(br.topLeft(), br.topLeft() + QPointF(bLen, 0));
+            p.drawLine(br.topLeft(), br.topLeft() + QPointF(0, bLen));
+            p.drawLine(br.topRight(), br.topRight() + QPointF(-bLen, 0));
+            p.drawLine(br.topRight(), br.topRight() + QPointF(0, bLen));
+            p.drawLine(br.bottomLeft(), br.bottomLeft() + QPointF(bLen, 0));
+            p.drawLine(br.bottomLeft(), br.bottomLeft() + QPointF(0, -bLen));
+            p.drawLine(br.bottomRight(), br.bottomRight() + QPointF(-bLen, 0));
+            p.drawLine(br.bottomRight(), br.bottomRight() + QPointF(0, -bLen));
+        }
+
+        // Crisp subtle reactive rim border.
+        p.setPen(QPen(withAlpha(params.primary, 0.38 + params.level * 0.42), isCompactThumb ? 1.5 : 1.2));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), cornerR, cornerR);
+        p.restore();
+        return;
+    }
+
+    const bool tallStage = rect.height() > rect.width() * 1.18 && rect.height() >= 260.0;
+    const QPointF c = tallStage ? QPointF(rect.center().x(), rect.top() + rect.height() * 0.43) : rect.center();
+    const double R = tallStage ? std::min(rect.width() * 0.485, rect.height() * 0.415)
+                               : std::min(rect.width(), rect.height()) * 0.46;
 
     // Pick signature dial/aura palette for themed 3D characters, or keep active theme palette otherwise.
     QColor dialPrimary = params.primary;
@@ -1488,7 +1626,6 @@ void AvatarRenderer::paint(QPainter &p, const QRectF &rect, const AvatarRenderPa
 
     p.translate(c);
 
-    const bool isMesh = params.look == AvatarLook::CustomImage && params.customMesh && !params.customMesh->isEmpty();
     const double autoYaw = isMesh ? (params.seconds * 0.55) : (std::sin(params.seconds * 0.65) * 0.28);
     const double autoPitch = std::sin(params.seconds * 0.48) * 0.055;
     const double yaw = autoYaw + params.userYaw;

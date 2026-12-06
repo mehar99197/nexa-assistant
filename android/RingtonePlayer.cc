@@ -40,7 +40,13 @@ RingtonePlayer::RingtonePlayer(QObject *parent) : QObject(parent), chimePcm_(gen
 }
 
 RingtonePlayer::~RingtonePlayer() {
-    stop();
+    ringing_ = false;
+    repeat_.stop();
+    if (sink_) {
+        sink_->stop();
+        sink_.reset();
+    }
+    buffer_.reset();
 }
 
 void RingtonePlayer::start() {
@@ -54,10 +60,15 @@ void RingtonePlayer::stop() {
     ringing_ = false;
     repeat_.stop();
     if (sink_) {
-        sink_->stop();
-        sink_.reset();
+        std::unique_ptr<QAudioSink> oldSink = std::move(sink_);
+        oldSink->stop();
+        oldSink.release()->deleteLater();
     }
-    buffer_.reset();
+    if (buffer_) {
+        std::unique_ptr<QBuffer> oldBuf = std::move(buffer_);
+        oldBuf->close();
+        oldBuf.release()->deleteLater();
+    }
 }
 
 void RingtonePlayer::playPulse() {
@@ -65,8 +76,14 @@ void RingtonePlayer::playPulse() {
     const QAudioDevice device = QMediaDevices::defaultAudioOutput();
     if (device.isNull()) return;
     if (sink_) {
-        sink_->stop();
-        sink_.reset();
+        std::unique_ptr<QAudioSink> oldSink = std::move(sink_);
+        oldSink->stop();
+        oldSink.release()->deleteLater();
+    }
+    if (buffer_) {
+        std::unique_ptr<QBuffer> oldBuf = std::move(buffer_);
+        oldBuf->close();
+        oldBuf.release()->deleteLater();
     }
     QAudioFormat fmt;
     fmt.setSampleRate(kSampleRate);

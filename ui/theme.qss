@@ -565,12 +565,20 @@ QFrame#coreChamber {
     border: 1px solid @accentLine@;
     border-radius: @radius@px;
 }
+QWidget#stageDock {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(5, 8, 15, 0),
+        stop:0.35 rgba(5, 8, 15, 165),
+        stop:1 rgba(5, 8, 15, 228));
+    border-bottom-left-radius: @radius@px;
+    border-bottom-right-radius: @radius@px;
+}
 QPushButton#circuitNode {
     background: @panel@;
     color: @text@;
     border: 1px solid @line@;
     border-radius: 10px;
-    padding: 10px 14px;
+    padding: 8px 10px;
     text-align: left;
     font-weight: 700;
     letter-spacing: 1px;

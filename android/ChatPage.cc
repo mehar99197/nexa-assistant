@@ -78,9 +78,8 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     more_->setPopupMode(QToolButton::InstantPopup);
     more_->setToolTip(tr("More"));
     auto *menu = new QMenu(more_);
-    menu->addAction(tr("Connect & Routes (Tailscale / Domain / ngrok)…"), this, &ChatPage::connectRequested);
+    menu->addAction(tr("Connect && Routes (Tailscale / Domain / ngrok)…"), this, &ChatPage::connectRequested);
     menu->addAction(tr("Start Live Voice Call"), this, &ChatPage::callRequested);
-    menu->addAction(tr("Call My Phone (Twilio PSTN)"), this, &ChatPage::pstnCallRequested);
     menu->addAction(tr("Last Call Summary"), this, &ChatPage::summaryRequested);
     menu->addSeparator();
     menu->addAction(tr("Forget this PC"), this, &ChatPage::forgetRequested);
@@ -197,6 +196,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     talk_ = new NexaCoreButton(talkRow_);
     talk_->setObjectName(u"talk"_s);
     talk_->setDiameter(76);
+    talk_->setAnimated(false);  // only animate while recording so mobile CPU stays cool and snappy
     talk_->setAccessibleName(tr("Talk"));
     talkHint_ = new QLabel(tr("Tap to talk. Hold for push-to-talk."), talkRow_);
     talkHint_->setObjectName(u"talkHint"_s);
@@ -210,6 +210,13 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     connect(input_, &QLineEdit::returnPressed, this, &ChatPage::submit);
     connect(talk_, &NexaCoreButton::pressed, this, &ChatPage::talkPressed);
     connect(talk_, &NexaCoreButton::released, this, &ChatPage::talkReleased);
+
+    replyLayoutTimer_.setSingleShot(true);
+    replyLayoutTimer_.setInterval(50);
+    connect(&replyLayoutTimer_, &QTimer::timeout, this, [this] {
+        messages_->doItemsLayout();
+        messages_->scrollToBottom();
+    });
 
     refreshIcons();
     layoutPresence();
@@ -291,8 +298,19 @@ void ChatPage::applyRemoteTheme(const remote::ThemeStyle &style) {
         c->setFastColor(tokens_.fast);
         c->setErrorColor(tokens_.error);
     }
+    if (core_) {
+        if (!style.avatarLook.isEmpty()) core_->setAvatarLook(avatarLookFromId(style.avatarLook));
+        if (!style.avatarShape.isEmpty()) core_->setAvatarShape(avatarShapeFromId(style.avatarShape));
+        if (style.avatarLook != u"custom"_s) core_->setCustomAvatarPixmap({});
+    }
     refreshIcons();
     setCore(mode_, NoNode, hint_->text());
+    presenceLaidOut_ = false;
+    layoutPresence();
+}
+
+void ChatPage::setCustomAvatarPixmap(const QPixmap &pixmap) {
+    if (core_) core_->setCustomAvatarPixmap(pixmap);
 }
 
 void ChatPage::refreshIcons() {
@@ -320,7 +338,11 @@ void ChatPage::setCore(CoreMode mode, CoreNodes nodes, const QString &hint) {
     talk_->setMode(mode);
     brandCore_->setMode(mode);
     title_->setText(mode == CoreMode::Idle ? tr("Ready") : mode == CoreMode::WakeWord ? tr("Wake word on") : coreModeName(mode));
-    title_->setStyleSheet(u"color: %1;"_s.arg(core_->colorFor(mode).name()));
+    const QString colHex = core_->colorFor(mode).name();
+    if (lastTitleColor_ != colHex) {
+        lastTitleColor_ = colHex;
+        title_->setStyleSheet(u"color: %1;"_s.arg(colHex));
+    }
     hint_->setText(hint);
 }
 
@@ -342,7 +364,14 @@ void ChatPage::layoutPresence() {
     presenceLayout_->setDirection(compact ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
     presenceLayout_->setContentsMargins(16, compact ? 4 : 8, 16, compact ? 8 : 12);
     presenceLayout_->setSpacing(compact ? 14 : 10);
-    core_->setDiameter(compact ? kPresenceSmall : kPresenceLarge);
+    if (!compact && core_ && core_->avatarLook() != AvatarLook::Core && core_->avatarShape() == AvatarShape::Full) {
+        const int w = width() > 0 ? std::clamp(width() - 48, 210, 310) : 240;
+        const int h = height() > 0 ? std::clamp(int(height() * 0.42), 230, 360) : 280;
+        core_->setDiameter(0);
+        core_->setFixedSize(w, h);
+    } else {
+        core_->setDiameter(compact ? kPresenceSmall : kPresenceLarge);
+    }
     presenceLayout_->setAlignment(core_, compact ? Qt::AlignVCenter : Qt::AlignHCenter);
     title_->setAlignment(compact ? Qt::AlignLeft : Qt::AlignHCenter);
     hint_->setAlignment(compact ? Qt::AlignLeft : Qt::AlignHCenter);
@@ -414,11 +443,16 @@ void ChatPage::appendReply(const QString &text) {
         return;
     }
     reply_->setText(reply_->text() + text);
-    messages_->doItemsLayout();     // the line grew: its bubble-less row needs its new height
-    messages_->scrollToBottom();
+    // Coalesce expensive full list relayouts across streamed tokens to prevent mobile frame drops.
+    if (!replyLayoutTimer_.isActive()) replyLayoutTimer_.start();
 }
 
 void ChatPage::endReply() {
+    if (replyLayoutTimer_.isActive()) {
+        replyLayoutTimer_.stop();
+        messages_->doItemsLayout();
+        messages_->scrollToBottom();
+    }
     reply_ = nullptr;
 }
 
@@ -436,10 +470,12 @@ void ChatPage::setVoiceAvailable(bool available) {
 }
 
 void ChatPage::setRecording(bool recording) {
+    if (talk_) talk_->setAnimated(recording);
     talkHint_->setText(recording ? tr("Listening… let go, or tap, to send") : tr("Tap to talk. Hold for push-to-talk."));
 }
 
 void ChatPage::clear() {
+    replyLayoutTimer_.stop();
     messages_->clear();
     reply_ = nullptr;
     layoutPresence();

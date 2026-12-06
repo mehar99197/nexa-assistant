@@ -16,6 +16,7 @@
 #include "core/ai/ProgramLookup.h"
 #include "core/ai/ProviderRegistry.h"
 #include "core/audit/AuditLog.h"
+#include "core/config/CharacterCatalog.h"
 #include "core/config/ConfigStore.h"
 #include "core/config/Portable.h"
 #include "core/intent/IntentRouter.h"
@@ -42,6 +43,9 @@
 #include "system/files/AttachmentLoader.h"
 #include "system/office/OfficeTools.h"
 #include "remote/LocalApiServer.h"
+#include "ui/NexaCoreWidget.h"
+#include <QBuffer>
+#include <QImage>
 #include "remote/PairingManager.h"
 #include "remote/RemoteServer.h"
 #include "remote/TlsIdentity.h"
@@ -822,11 +826,63 @@ int main(int argc, char *argv[]) {
                       AuditLog::defaultPath());
     QObject::connect(&remote, &RemoteServer::callStateChanged, &window, &MainWindow::setCallActive);
     if (!runDesign.isEmpty() || !runPalette.isEmpty()) window.wear(runPalette, runDesign);
-    const auto syncRemoteTheme = [&window, &remote] {
-        remote.setTheme(remoteThemeStyle(window.theme(), window.design()));
+    QString cachedAvatarSource;
+    qint64 cachedAvatarMtime = -1;
+    const auto syncRemoteTheme = [&window, &controller, &remote, &cachedAvatarSource, &cachedAvatarMtime] {
+        remote::ThemeStyle style = remoteThemeStyle(window.theme(), window.design());
+        const CharacterConfig &ch = controller.config().character;
+        style.avatarLook = ch.avatarLook.isEmpty() ? u"core"_s : ch.avatarLook;
+        style.avatarShape = ch.avatarShape.isEmpty() ? u"orb"_s : ch.avatarShape;
+        style.avatarName = ch.customName.trimmed().isEmpty() ? u"Nexa"_s : ch.customName.trimmed();
+        if (style.avatarLook == u"custom"_s && !ch.customAvatarPath.trimmed().isEmpty()) {
+            const QString path = ch.customAvatarPath.trimmed();
+            const QFileInfo fi(path);
+            const qint64 mtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : -1;
+            if (path != cachedAvatarSource || mtime != cachedAvatarMtime || remote.avatarUrl().isEmpty()) {
+                cachedAvatarSource = path;
+                cachedAvatarMtime = mtime;
+                QByteArray encoded;
+                QByteArray mime;
+                if (fi.exists()) {
+                    if (CharacterCatalog::is3dModelPath(path)) {
+                        if (NexaCoreWidget *pres = window.presence()) {
+                            QBuffer buf(&encoded);
+                            buf.open(QIODevice::WriteOnly);
+                            if (pres->snapshot(CoreMode::Idle, 512).save(&buf, "PNG")) mime = QByteArrayLiteral("image/png");
+                        }
+                    } else {
+                        QImage img(path);
+                        if (!img.isNull()) {
+                            if (img.width() > 720 || img.height() > 720) {
+                                img = img.scaled(720, 720, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                            }
+                            QBuffer buf(&encoded);
+                            buf.open(QIODevice::WriteOnly);
+                            if (img.hasAlphaChannel()) {
+                                if (img.save(&buf, "PNG")) mime = QByteArrayLiteral("image/png");
+                            } else {
+                                if (img.save(&buf, "JPEG", 85)) mime = QByteArrayLiteral("image/jpeg");
+                            }
+                        }
+                    }
+                }
+                if (!encoded.isEmpty() && !mime.isEmpty()) {
+                    remote.setAvatarImage(encoded, mime);
+                } else {
+                    remote.clearAvatarImage();
+                }
+            }
+            style.avatarUrl = remote.avatarUrl();
+        } else {
+            cachedAvatarSource.clear();
+            cachedAvatarMtime = -1;
+            remote.clearAvatarImage();
+        }
+        remote.setTheme(style);
     };
     syncRemoteTheme();
     QObject::connect(&window, &MainWindow::visualChanged, &remote, syncRemoteTheme);
+    QObject::connect(&controller, &AppController::configChanged, &remote, syncRemoteTheme);
     if (parser.isSet(sizeOption)) {
         const QStringList parts = parser.value(sizeOption).split(u'x');
         if (parts.size() == 2 && parts.at(0).toInt() > 0 && parts.at(1).toInt() > 0) {

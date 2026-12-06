@@ -1,6 +1,7 @@
 #include "ui/NexaCoreWidget.h"
 
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -36,6 +37,11 @@ NexaCoreWidget::NexaCoreWidget(QWidget *parent)
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     clock_.start();
     connect(&timer_, &QTimer::timeout, this, &NexaCoreWidget::tick);
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState) {
+            restartTimer();
+        });
+    }
     restartTimer();
 }
 
@@ -120,8 +126,13 @@ void NexaCoreWidget::setCustomAvatarPath(const QString &path) {
         } else {
             QPixmap loaded(customAvatarPath_);
             if (!loaded.isNull()) {
-                if (loaded.width() > 512 || loaded.height() > 512) {
-                    loaded = loaded.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+#ifdef Q_OS_ANDROID
+                constexpr int kMaxDim = 512;
+#else
+                constexpr int kMaxDim = 1024;
+#endif
+                if (loaded.width() > kMaxDim || loaded.height() > kMaxDim) {
+                    loaded = loaded.scaled(kMaxDim, kMaxDim, Qt::KeepAspectRatio, Qt::SmoothTransformation);
                 }
                 customAvatarPixmap_ = std::move(loaded);
                 if (avatarShape_ == AvatarShape::Bust) {
@@ -135,6 +146,29 @@ void NexaCoreWidget::setCustomAvatarPath(const QString &path) {
     update();
 }
 
+void NexaCoreWidget::setCustomAvatarPixmap(const QPixmap &pixmap) {
+    customAvatarPath_.clear();
+    customMesh_ = AvatarMesh{};
+    customLoadError_.clear();
+    reliefCloud_.clear();
+    if (!pixmap.isNull()) {
+#ifdef Q_OS_ANDROID
+        constexpr int kMaxDim = 512;
+#else
+        constexpr int kMaxDim = 1024;
+#endif
+        customAvatarPixmap_ = (pixmap.width() > kMaxDim || pixmap.height() > kMaxDim)
+                                  ? pixmap.scaled(kMaxDim, kMaxDim, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                                  : pixmap;
+        if (avatarShape_ == AvatarShape::Bust) {
+            reliefCloud_ = AvatarMesh::buildReliefCloud(customAvatarPixmap_.toImage(), 28);
+        }
+    } else {
+        customAvatarPixmap_ = QPixmap{};
+    }
+    update();
+}
+
 QString NexaCoreWidget::customAvatarSummary() const {
     if (customAvatarPath_.isEmpty()) return {};
     const QString base = QFileInfo(customAvatarPath_).fileName();
@@ -144,7 +178,8 @@ QString NexaCoreWidget::customAvatarSummary() const {
     if (!customLoadError_.isEmpty()) {
         return tr("%1 · %2").arg(base, customLoadError_);
     }
-    const QString shapeName = avatarShape_ == AvatarShape::Coin  ? tr("3D Coin")
+    const QString shapeName = avatarShape_ == AvatarShape::Full  ? tr("Full Body")
+                            : avatarShape_ == AvatarShape::Coin  ? tr("3D Coin")
                             : avatarShape_ == AvatarShape::Bust  ? tr("3D Point Bust")
                             : avatarShape_ == AvatarShape::Prism ? tr("3D Hex Shield")
                                                                  : tr("3D Orb");
@@ -216,9 +251,22 @@ void NexaCoreWidget::restartTimer() {
         timer_.stop();
         return;
     }
+#ifdef Q_OS_ANDROID
+    // Stop raster repainting whenever the Android activity leaves the foreground to save CPU & avoid ANRs.
+    if (qGuiApp && qGuiApp->applicationState() != Qt::ApplicationActive) {
+        timer_.stop();
+        return;
+    }
+#endif
     const bool fading = fadeStartMs_ >= 0;
-    const int hz = fading ? 60 : coreStyleFrameRate(style_, mode_);
-    timer_.start(1000 / hz);
+    int hz = fading ? 60 : coreStyleFrameRate(style_, mode_);
+#ifdef Q_OS_ANDROID
+    // Qt Widgets software rasterizer runs on the UI thread on Android: cap FPS so mid-range phones stay snappy.
+    if (mode_ == CoreMode::Offline) hz = std::min(hz, 4);
+    else if (!fading && (mode_ == CoreMode::Idle || mode_ == CoreMode::WakeWord)) hz = std::min(hz, 10);
+    else hz = std::min(hz, 20);
+#endif
+    timer_.start(std::max(16, 1000 / std::max(1, hz)));
 }
 
 void NexaCoreWidget::tick() {
@@ -358,7 +406,14 @@ void NexaCoreWidget::paintFrame(QPainter &painter, const QRectF &rect) const {
                                      reliefCloud_.empty() ? nullptr : &reliefCloud_, userYaw_, userPitch_);
         return;
     }
-    NexaCorePainter::paint(painter, rect, paint,
+    QRectF coreRect = rect;
+    if (rect.height() > rect.width() * 1.18 && rect.height() >= 260.0) {
+        const double side = std::min(rect.width() * 0.90, rect.height() * 0.68);
+        coreRect = QRectF(rect.center().x() - side * 0.5,
+                          rect.top() + rect.height() * 0.41 - side * 0.5,
+                          side, side);
+    }
+    NexaCorePainter::paint(painter, coreRect, paint,
                            CoreGeometry{nodes_, labels_, shape_, avatar_, avatarShape_, &customAvatarPixmap_,
                                         customMesh_.isEmpty() ? nullptr : &customMesh_,
                                         reliefCloud_.empty() ? nullptr : &reliefCloud_, userYaw_, userPitch_},

@@ -109,10 +109,21 @@ RemoteClient::RemoteClient(QObject *parent)
     });
     retry_.setSingleShot(true);
     connect(&retry_, &QTimer::timeout, this, &RemoteClient::open);
+    connectTimeout_.setSingleShot(true);
+    connectTimeout_.setInterval(12'000);
+    connect(&connectTimeout_, &QTimer::timeout, this, [this] {
+        if (!wanted_ || welcomed_) return;
+        if (socket_->state() != QAbstractSocket::UnconnectedState) {
+            socket_->abort();
+        }
+    });
 }
 
 RemoteClient::~RemoteClient() {
     wanted_ = false;
+    retry_.stop();
+    connectTimeout_.stop();
+    ping_.stop();
     socket_->abort();
 }
 
@@ -237,6 +248,7 @@ QList<RemoteEndpoint> RemoteClient::ways() const {
 
 RemoteEndpoint RemoteClient::current() const {
     const QList<RemoteEndpoint> all = ways();
+    if (all.isEmpty()) return {};
     return all.value(std::clamp(current_, 0, int(all.size()) - 1));
 }
 
@@ -249,6 +261,11 @@ bool RemoteClient::usable(const RemoteEndpoint &way) const {
 
 void RemoteClient::tryNext() {
     const int count = int(ways().size());
+    if (count <= 0) {
+        wanted_ = false;
+        setState(State::Offline, u"Not paired."_s);
+        return;
+    }
     ++triedThisRound_;
     if (triedThisRound_ < count) {
         current_ = (current_ + 1) % count;
@@ -267,6 +284,7 @@ void RemoteClient::tryNext() {
 
 void RemoteClient::connectToNexa() {
     retry_.stop();
+    connectTimeout_.stop();
     rejected_ = false;
     attempts_ = 0;
     triedThisRound_ = 0;
@@ -283,6 +301,7 @@ void RemoteClient::connectToNexa() {
 void RemoteClient::disconnectFromNexa() {
     wanted_ = false;
     retry_.stop();
+    connectTimeout_.stop();
     ping_.stop();
     welcomed_ = false;
     if (socket_->state() != QAbstractSocket::UnconnectedState) socket_->close();
@@ -313,15 +332,18 @@ void RemoteClient::open() {
     QNetworkRequest request{QUrl(current().socketUrl())};
     // ngrok's free plan shows a browser a warning page first; an app says it is not one.
     request.setRawHeader("ngrok-skip-browser-warning", "1");
+    connectTimeout_.start();
     socket_->open(request);
 }
 
 void RemoteClient::onConnected() {
+    connectTimeout_.start();    // also bound waiting for Welcome on lossy mobile networks
     socket_->sendTextMessage(QString::fromUtf8(remote::hello(token_)));
 }
 
 void RemoteClient::onSocketStateChanged() {
     if (socket_->state() != QAbstractSocket::UnconnectedState) return;
+    connectTimeout_.stop();
     ping_.stop();
     welcomed_ = false;
     if (!wanted_) {
@@ -349,6 +371,7 @@ void RemoteClient::onTextMessage(const QString &text) {
     }
     switch (message->type) {
     case remote::ServerMessage::Type::Welcome:
+        connectTimeout_.stop();
         welcomed_ = true;
         attempts_ = 0;
         triedThisRound_ = 0;

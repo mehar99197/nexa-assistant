@@ -42,6 +42,7 @@ signals:
 
 private:
     void readMore();
+    void scheduleFinish(bool keep);
     void finish(bool keep);
 
     std::unique_ptr<QAudioSource> source_;
@@ -49,8 +50,10 @@ private:
     QIODevice *device_{nullptr};
     QByteArray pcm_;
     QElapsedTimer clock_;
+    qint64 lastLevelEmitMs_{-100};
     bool stopOnSilence_{false};
     bool heardSpeech_{false};
+    bool finishing_{false};
     qint64 lastSpeechMs_{0};
 };
 

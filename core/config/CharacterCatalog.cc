@@ -139,6 +139,7 @@ const AvatarSpec *CharacterCatalog::findAvatar(const QString &id) {
 
 const QList<AvatarShapeSpec> &CharacterCatalog::allShapes() {
     static const QList<AvatarShapeSpec> list{
+        {u"full"_s, u"Full Body"_s, u"Edge-to-edge full-body portrait showcase across the entire stage"_s},
         {u"orb"_s, u"3D Orb"_s, u"Spherical glass hologram with orbital rings"_s},
         {u"coin"_s, u"3D Coin"_s, u"Rotating metallic 3D medallion slab"_s},
         {u"bust"_s, u"3D Point Bust"_s, u"True depth-relief 3D particle projection"_s},
