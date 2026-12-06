@@ -188,13 +188,14 @@ struct UiConfig {
     bool operator==(const UiConfig &) const = default;
 };
 
-// Character & persona card (Assistant, Mentor, Best Friend, Custom) + avatar look / custom portrait import.
+// Character & persona card (20 built-in personas + Custom) + 3D avatar look, 3D shape, & custom image/mesh import.
 struct CharacterConfig {
-    QString persona{QStringLiteral("assistant")};   // assistant | mentor | best_friend | custom
+    QString persona{QStringLiteral("assistant")};   // see CharacterCatalog::allPersonas()
     QString customName{QStringLiteral("Nexa")};
     QString customPrompt;
-    QString avatarLook{QStringLiteral("core")};     // core | female_light | male_hologram | custom
-    QString customAvatarPath;                       // local image path (PNG/JPG/WebP) imported by user
+    QString avatarLook{QStringLiteral("core")};     // core | female_light | male_hologram | naruto | itachi | minato | superman | ninja | ironman | hacker | custom
+    QString avatarShape{QStringLiteral("orb")};     // orb | coin | bust | prism (3D shape for custom uploaded image)
+    QString customAvatarPath;                       // local image (PNG/JPG/WebP/BMP) or 3D mesh (.obj/.stl/.glb)
 
     QJsonObject toJson() const;
     static CharacterConfig fromJson(const QJsonObject &json);

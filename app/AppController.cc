@@ -7,6 +7,7 @@
 #include "core/agent/Agent.h"
 #include "core/ai/IAiProvider.h"
 #include "core/ai/ProviderRegistry.h"
+#include "core/config/CharacterCatalog.h"
 #include "core/config/ConfigStore.h"
 #include "core/intent/IntentRouter.h"
 #include "core/memory/MemoryStore.h"
@@ -1167,14 +1168,11 @@ ProviderConfig *AppController::activeProviderConfig() {
 
 QString AppController::basePrompt(const QString &source) const {
     QString prompt = config_.systemPrompt;
-    if (config_.character.persona == u"mentor"_s) {
-        prompt += u"\n\nPersona: Act as a calm, insightful mentor who explains reasoning clearly and asks thoughtful "
-                  "guiding questions when helpful."_s;
-    } else if (config_.character.persona == u"best_friend"_s) {
-        prompt += u"\n\nPersona: Act as a warm, relaxed, encouraging best friend while staying genuinely helpful and "
-                  "concise."_s;
-    } else if (config_.character.persona == u"custom"_s && !config_.character.customPrompt.trimmed().isEmpty()) {
+    if (config_.character.persona == u"custom"_s && !config_.character.customPrompt.trimmed().isEmpty()) {
         prompt += u"\n\nPersona (%1): %2"_s.arg(config_.character.customName, config_.character.customPrompt.trimmed());
+    } else if (const PersonaSpec *persona = CharacterCatalog::findPersona(config_.character.persona);
+               persona && !persona->systemPrompt.isEmpty()) {
+        prompt += u"\n\nPersona (%1): %2"_s.arg(persona->name, persona->systemPrompt);
     }
     if (services_.voice) prompt += u"\n\n"_s + voicePromptParagraph(config_.voice.wakeName);
     if (!screenShared_) {

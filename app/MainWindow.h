@@ -284,7 +284,15 @@ private:
     QLabel *stageStateLabel_{nullptr};
     QLabel *stageTranscript_{nullptr};
     QPushButton *talkPill_{nullptr};
+    NexaCoreWidget *charPreviewCore_{nullptr};
     QLabel *charAvatarPathLabel_{nullptr};
+    QLabel *charActiveSummary_{nullptr};
+    QHash<QString, QPushButton *> charAvatarBtns_;
+    QHash<QString, QPushButton *> charShapeBtns_;
+    QHash<QString, QPushButton *> charPersonaBtns_;
+    QLineEdit *charNameEdit_{nullptr};
+    QWidget *charCustomPromptWrap_{nullptr};
+    QPlainTextEdit *charCustomPromptEdit_{nullptr};
     QListWidget *memoryList_{nullptr};
     QLineEdit *memoryInput_{nullptr};
     QLabel *visualMemCount_{nullptr};

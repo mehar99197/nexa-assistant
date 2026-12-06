@@ -1,5 +1,7 @@
 #include "core/config/Config.h"
 
+#include "core/config/CharacterCatalog.h"
+
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QRegularExpression>
@@ -335,21 +337,26 @@ QJsonObject CharacterConfig::toJson() const {
                        {u"customName"_s, customName},
                        {u"customPrompt"_s, customPrompt},
                        {u"avatarLook"_s, avatarLook},
+                       {u"avatarShape"_s, avatarShape},
                        {u"customAvatarPath"_s, customAvatarPath}};
 }
 
 CharacterConfig CharacterConfig::fromJson(const QJsonObject &json) {
     CharacterConfig config;
     const QString persona = json.value(u"persona"_s).toString(config.persona);
-    if (QStringList{u"assistant"_s, u"mentor"_s, u"best_friend"_s, u"custom"_s}.contains(persona)) {
+    if (CharacterCatalog::findPersona(persona) != nullptr) {
         config.persona = persona;
     }
     const QString customName = json.value(u"customName"_s).toString(config.customName).trimmed();
     if (!customName.isEmpty() && customName.size() <= 40) config.customName = customName;
     config.customPrompt = json.value(u"customPrompt"_s).toString().left(2000);
     const QString look = json.value(u"avatarLook"_s).toString(config.avatarLook);
-    if (QStringList{u"core"_s, u"female_light"_s, u"male_hologram"_s, u"custom"_s}.contains(look)) {
+    if (CharacterCatalog::findAvatar(look) != nullptr) {
         config.avatarLook = look;
+    }
+    const QString shape = json.value(u"avatarShape"_s).toString(config.avatarShape);
+    if (CharacterCatalog::isValidShape(shape)) {
+        config.avatarShape = shape;
     }
     config.customAvatarPath = json.value(u"customAvatarPath"_s).toString().trimmed();
     return config;

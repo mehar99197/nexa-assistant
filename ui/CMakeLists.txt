@@ -2,6 +2,8 @@
 # stylesheet, and painted icons. Shared by the desktop (app/) and the phone app (android/), so it
 # depends on Qt Widgets alone: nothing of core/ or system/.
 qt_add_library(nexa_ui STATIC
+    AvatarMesh.h AvatarMesh.cc
+    AvatarRenderer.h AvatarRenderer.cc
     BackdropWidget.h BackdropWidget.cc
     ChromeFrame.h ChromeFrame.cc
     ElidedLabel.h ElidedLabel.cc

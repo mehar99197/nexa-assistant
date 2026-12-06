@@ -15,6 +15,7 @@
 
 #include "core/account/AccountManager.h"
 #include "core/ai/IAiProvider.h"
+#include "core/config/CharacterCatalog.h"
 #include "app/GlobalShortcuts.h"
 #include "remote/PairingManager.h"
 #include "remote/QrCode.h"
@@ -317,7 +318,9 @@ void SettingsDialog::accept() {
         const QString nm = characterNameEdit_->text().trimmed();
         if (!nm.isEmpty()) config_.character.customName = nm;
     }
+    if (customPersonaEdit_) config_.character.customPrompt = customPersonaEdit_->toPlainText().trimmed().left(2000);
     if (avatarLookCombo_) config_.character.avatarLook = avatarLookCombo_->currentData().toString();
+    if (avatarShapeCombo_) config_.character.avatarShape = avatarShapeCombo_->currentData().toString();
     config_.character.customAvatarPath = customAvatarPath_;
     storeConnector();
     if (const QString name = wakeNameEdit_->text().trimmed(); !name.isEmpty()) {
@@ -2124,52 +2127,61 @@ QWidget *SettingsDialog::buildGeneralTab() {
         showTheme(NexaDesigns::resolve(current->data(Qt::UserRole).toString()).palette);
     });
 
-    // Character persona & Custom Avatar import.
-    auto *avatarBox = new QGroupBox(tr("Character && Custom Avatar"), page);
+    // Character persona & 3D Avatar import.
+    auto *avatarBox = new QGroupBox(tr("Character && 3D Avatar"), page);
     auto *avatarForm = new QFormLayout(avatarBox);
     personaCombo_ = new QComboBox(avatarBox);
-    personaCombo_->addItem(tr("Assistant — Clear & dependable"), u"assistant"_s);
-    personaCombo_->addItem(tr("Mentor — Thoughtful coach"), u"mentor"_s);
-    personaCombo_->addItem(tr("Best Friend — Warm & relaxed"), u"best_friend"_s);
-    personaCombo_->addItem(tr("Custom persona"), u"custom"_s);
+    for (const PersonaSpec &spec : CharacterCatalog::allPersonas()) {
+        personaCombo_->addItem(u"%1 (%2) — %3"_s.arg(spec.name, spec.category, spec.tagline), spec.id);
+    }
     selectData(personaCombo_, config_.character.persona);
     characterNameEdit_ = new QLineEdit(config_.character.customName, avatarBox);
     characterNameEdit_->setPlaceholderText(tr("Nexa"));
+    customPersonaEdit_ = new QPlainTextEdit(config_.character.customPrompt, avatarBox);
+    customPersonaEdit_->setPlaceholderText(tr("Custom persona prompt (used when Custom Persona is selected)…"));
+    customPersonaEdit_->setMaximumHeight(64);
     avatarLookCombo_ = new QComboBox(avatarBox);
-    avatarLookCombo_->addItem(tr("Orbital Core (Sci-Fi Ring)"), u"core"_s);
-    avatarLookCombo_->addItem(tr("Female Light-Form"), u"female_light"_s);
-    avatarLookCombo_->addItem(tr("Male Hologram"), u"male_hologram"_s);
-    avatarLookCombo_->addItem(tr("Custom Imported Avatar"), u"custom"_s);
+    for (const AvatarSpec &spec : CharacterCatalog::allAvatars()) {
+        avatarLookCombo_->addItem(u"%1 — %2"_s.arg(spec.name, spec.subtitle), spec.id);
+    }
     selectData(avatarLookCombo_, config_.character.avatarLook);
+    avatarShapeCombo_ = new QComboBox(avatarBox);
+    for (const AvatarShapeSpec &sh : CharacterCatalog::allShapes()) {
+        avatarShapeCombo_->addItem(u"%1 — %2"_s.arg(sh.name, sh.subtitle), sh.id);
+    }
+    selectData(avatarShapeCombo_, config_.character.avatarShape);
     customAvatarPath_ = config_.character.customAvatarPath;
 
     auto *avatarPreview = new NexaCoreWidget(avatarBox);
-    avatarPreview->setDiameter(64);
+    avatarPreview->setDiameter(78);
     avatarPreview->setShowNodes(false);
-    avatarPreview->setAnimated(false);
+    avatarPreview->setAnimated(true);
+    avatarPreview->setInteractive3d(true);
+    avatarPreview->setToolTip(tr("Drag to rotate 3D avatar · Double-click to reset"));
     const auto syncPreview = [this, avatarPreview] {
         const QString look = avatarLookCombo_->currentData().toString();
-        const AvatarLook av = look == u"female_light"_s  ? AvatarLook::FemaleLight
-                            : look == u"male_hologram"_s ? AvatarLook::MaleHologram
-                            : look == u"custom"_s        ? AvatarLook::CustomImage
-                                                         : AvatarLook::Core;
+        const QString shape = avatarShapeCombo_->currentData().toString();
+        avatarPreview->setAvatarShape(avatarShapeFromId(shape));
         avatarPreview->setCustomAvatarPath(customAvatarPath_);
-        avatarPreview->setAvatarLook(av);
-        avatarPathLabel_->setText(customAvatarPath_.isEmpty()
-                                      ? tr("No custom image selected (PNG / JPG / WebP)")
-                                      : QFileInfo(customAvatarPath_).fileName());
+        avatarPreview->setAvatarLook(avatarLookFromId(look));
+        const QString summary = avatarPreview->customAvatarSummary();
+        avatarPathLabel_->setText(summary.isEmpty()
+                                      ? tr("No file selected (PNG / JPG / WebP in 3D, or .OBJ / .STL / .GLB)")
+                                      : summary);
     };
     avatarPathLabel_ = new QLabel(avatarBox);
     avatarPathLabel_->setObjectName(u"sectionNote"_s);
     avatarPathLabel_->setWordWrap(true);
-    auto *importAvatarBtn = new QPushButton(tr("Import Custom Avatar…"), avatarBox);
+    auto *importAvatarBtn = new QPushButton(tr("Upload 3D / Image Avatar…"), avatarBox);
     importAvatarBtn->setAutoDefault(false);
     auto *clearAvatarBtn = new QPushButton(tr("Clear"), avatarBox);
     clearAvatarBtn->setAutoDefault(false);
     connect(importAvatarBtn, &QPushButton::clicked, this, [this, syncPreview] {
         const QString file = QFileDialog::getOpenFileName(
-            this, tr("Import Custom Avatar Image"), QDir::homePath(),
-            tr("Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"));
+            this, tr("Import Custom Avatar (Image or 3D Model)"), QDir::homePath(),
+            tr("Avatars — Images & 3D Models (*.png *.jpg *.jpeg *.webp *.bmp *.obj *.stl *.glb);;"
+               "3D Models (*.obj *.stl *.glb);;"
+               "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"));
         if (file.isEmpty()) return;
         customAvatarPath_ = file;
         selectData(avatarLookCombo_, u"custom"_s);
@@ -2181,6 +2193,7 @@ QWidget *SettingsDialog::buildGeneralTab() {
         syncPreview();
     });
     connect(avatarLookCombo_, &QComboBox::currentIndexChanged, this, syncPreview);
+    connect(avatarShapeCombo_, &QComboBox::currentIndexChanged, this, syncPreview);
     syncPreview();
 
     auto *avatarRow = new QHBoxLayout;
@@ -2199,8 +2212,10 @@ QWidget *SettingsDialog::buildGeneralTab() {
     pttKeyEdit_->setPlaceholderText(u"`"_s);
     avatarForm->addRow(tr("Persona:"), personaCombo_);
     avatarForm->addRow(tr("Assistant name:"), characterNameEdit_);
-    avatarForm->addRow(tr("Avatar style:"), avatarLookCombo_);
-    avatarForm->addRow(tr("Custom avatar:"), avatarRow);
+    avatarForm->addRow(tr("Custom prompt:"), customPersonaEdit_);
+    avatarForm->addRow(tr("3D Avatar:"), avatarLookCombo_);
+    avatarForm->addRow(tr("Custom 3D shape:"), avatarShapeCombo_);
+    avatarForm->addRow(tr("Custom upload:"), avatarRow);
     avatarForm->addRow(tr("Push-to-talk badge:"), pttKeyEdit_);
 #ifdef Q_OS_WIN
     startWithWindowsCheck_ = new QCheckBox(tr("Start Nexa automatically when I sign in to Windows"), avatarBox);

@@ -26,6 +26,7 @@ public:
 
     void setCoreMode(CoreMode mode);
     void setAvatarLook(AvatarLook look);
+    void setAvatarShape(AvatarShape shape);
     void setCustomAvatarPath(const QString &path);
     void setLevel(double level);
     void setAccent(const QColor &primary, const QColor &secondary);

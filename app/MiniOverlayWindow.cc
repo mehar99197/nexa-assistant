@@ -159,6 +159,11 @@ void MiniOverlayWindow::setAvatarLook(AvatarLook look) {
     orbCore_->setAvatarLook(look);
 }
 
+void MiniOverlayWindow::setAvatarShape(AvatarShape shape) {
+    pillCore_->setAvatarShape(shape);
+    orbCore_->setAvatarShape(shape);
+}
+
 void MiniOverlayWindow::setCustomAvatarPath(const QString &path) {
     pillCore_->setCustomAvatarPath(path);
     orbCore_->setCustomAvatarPath(path);

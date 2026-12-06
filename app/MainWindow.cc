@@ -26,6 +26,7 @@
 #include "app/PhonePanel.h"
 #include "app/SettingsDialog.h"
 #include "core/briefing/BriefingStore.h"
+#include "core/config/CharacterCatalog.h"
 #include "core/history/HistoryStore.h"
 #include "core/memory/MemoryStore.h"
 #include "core/memory/VisualMemoryStore.h"
@@ -45,6 +46,7 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -60,6 +62,8 @@
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHash>
+#include <QIcon>
 #include <QInputDialog>
 #include <QJsonObject>
 #include <QKeyEvent>
@@ -68,6 +72,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScreen>
@@ -2051,6 +2056,8 @@ void MainWindow::buildHud() {
     hudCore_->setDiameter(188);
     hudCore_->setShowNodes(true);
     hudCore_->setShape(design_.shape);
+    hudCore_->setInteractive3d(true);
+    hudCore_->setToolTip(tr("Drag to rotate 3D avatar · Double-click to reset angle"));
     chl->addWidget(hudCore_, 0, Qt::AlignHCenter);
 
     waveform_ = new WaveformWidget(chamber);
@@ -2114,56 +2121,120 @@ void MainWindow::buildHud() {
         return row;
     };
 
-    // Page 1: CHARACTER drawer (Personas, Avatar Looks + Custom Avatar Import, 4 Mission Control Themes)
+    // Page 1: CHARACTER drawer (Live 3D preview, 11 3D Avatars + .OBJ/.STL/.GLB / 3D Image Import, 20 Personas, 4 Themes)
     auto *charCard = new QFrame(centerViewStack_);
     charCard->setObjectName(u"hudCard"_s);
-    auto *charLay = new QVBoxLayout(charCard);
-    charLay->setContentsMargins(16, 16, 16, 16);
+    auto *charOuter = new QVBoxLayout(charCard);
+    charOuter->setContentsMargins(16, 14, 16, 14);
+    charOuter->setSpacing(10);
+    charOuter->addLayout(makeDrawerHeader(charCard, tr("CHARACTER"), tr("3D Avatars, Personas & Themes")));
+
+    auto *charScroll = new QScrollArea(charCard);
+    charScroll->setWidgetResizable(true);
+    charScroll->setFrameShape(QFrame::NoFrame);
+    charScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    charScroll->viewport()->setAutoFillBackground(false);
+    auto *charBody = new QWidget(charScroll);
+    auto *charLay = new QVBoxLayout(charBody);
+    charLay->setContentsMargins(0, 2, 6, 8);
     charLay->setSpacing(12);
-    charLay->addLayout(makeDrawerHeader(charCard, tr("CHARACTER"), tr("Persona, Avatar & Mission Control Theme")));
 
-    auto *personaTag = new QLabel(tr("PERSONA"), charCard);
-    personaTag->setObjectName(u"sectionTag"_s);
-    charLay->addWidget(personaTag);
-    auto *personaRow = new QHBoxLayout;
-    for (const auto &[id, label] : std::initializer_list<std::pair<QString, QString>>{
-             {u"assistant"_s, tr("Assistant")},
-             {u"mentor"_s, tr("Mentor")},
-             {u"best_friend"_s, tr("Best Friend")},
-             {u"custom"_s, tr("Custom")},
-         }) {
-        auto *btn = new QPushButton(label, charCard);
-        btn->setObjectName(u"personaCard"_s);
-        btn->setCheckable(true);
-        btn->setAutoExclusive(true);
-        btn->setChecked(cfg.character.persona == id);
-        btn->setCursor(Qt::PointingHandCursor);
-        connect(btn, &QPushButton::clicked, this, [this, id] {
-            Config next = controller_->config();
-            next.character.persona = id;
-            controller_->updateConfig(next);
-        });
-        personaRow->addWidget(btn);
-    }
-    charLay->addLayout(personaRow);
+    const auto escapeAmp = [](QString s) { return s.replace(u'&', u"&&"_s); };
 
-    auto *avatarTag = new QLabel(tr("AVATAR & CUSTOM PORTRAIT"), charCard);
+    // Top live interactive 3D preview card + assistant name.
+    auto *heroRow = new QHBoxLayout;
+    heroRow->setSpacing(14);
+    charPreviewCore_ = new NexaCoreWidget(charBody);
+    charPreviewCore_->setDiameter(108);
+    charPreviewCore_->setShowNodes(false);
+    charPreviewCore_->setInteractive3d(true);
+    charPreviewCore_->setToolTip(tr("Drag to spin 3D avatar · Double-click to reset"));
+    heroRow->addWidget(charPreviewCore_, 0, Qt::AlignVCenter);
+
+    auto *heroMeta = new QVBoxLayout;
+    heroMeta->setSpacing(6);
+    charActiveSummary_ = new QLabel(charBody);
+    charActiveSummary_->setObjectName(u"mutedCaption"_s);
+    charActiveSummary_->setWordWrap(true);
+    heroMeta->addWidget(charActiveSummary_);
+
+    auto *nameRow = new QHBoxLayout;
+    nameRow->setSpacing(6);
+    auto *nameLbl = new QLabel(tr("Name:"), charBody);
+    nameLbl->setObjectName(u"mutedCaption"_s);
+    charNameEdit_ = new QLineEdit(cfg.character.customName, charBody);
+    charNameEdit_->setPlaceholderText(tr("Nexa"));
+    charNameEdit_->setMaximumWidth(200);
+    auto *saveNameBtn = new QPushButton(tr("Save"), charBody);
+    saveNameBtn->setObjectName(u"topChip"_s);
+    saveNameBtn->setCursor(Qt::PointingHandCursor);
+    const auto commitName = [this] {
+        if (!charNameEdit_) return;
+        const QString nm = charNameEdit_->text().trimmed();
+        if (nm.isEmpty() || nm == controller_->config().character.customName) return;
+        Config next = controller_->config();
+        next.character.customName = nm.left(40);
+        controller_->updateConfig(next);
+    };
+    connect(saveNameBtn, &QPushButton::clicked, this, commitName);
+    connect(charNameEdit_, &QLineEdit::returnPressed, this, commitName);
+    nameRow->addWidget(nameLbl);
+    nameRow->addWidget(charNameEdit_);
+    nameRow->addWidget(saveNameBtn);
+    nameRow->addStretch(1);
+    heroMeta->addLayout(nameRow);
+
+    auto *dragHint = new QLabel(tr("Tip: drag the 3D avatar above (or on Core stage) to rotate · double-click to reset."),
+                                charBody);
+    dragHint->setObjectName(u"mutedCaption"_s);
+    dragHint->setWordWrap(true);
+    heroMeta->addWidget(dragHint);
+    heroRow->addLayout(heroMeta, 1);
+    charLay->addLayout(heroRow);
+
+    // Built-in 3D Avatars grid (with live miniature rendered icons!).
+    auto *avatarTag = new QLabel(tr("3D AVATARS (%1 BUILT-IN + CUSTOM 3D)")
+                                     .arg(CharacterCatalog::allAvatars().size() - 1),
+                                 charBody);
     avatarTag->setObjectName(u"sectionTag"_s);
     charLay->addWidget(avatarTag);
-    auto *avatarRow = new QHBoxLayout;
-    for (const auto &[id, label] : std::initializer_list<std::pair<QString, QString>>{
-             {u"core"_s, tr("Orbital Core")},
-             {u"female_light"_s, tr("Female Light")},
-             {u"male_hologram"_s, tr("Male Hologram")},
-             {u"custom"_s, tr("Custom Image")},
-         }) {
-        auto *btn = new QPushButton(label, charCard);
+
+    auto *avatarGroup = new QButtonGroup(charBody);
+    avatarGroup->setExclusive(true);
+    auto *avatarGrid = new QGridLayout;
+    avatarGrid->setSpacing(8);
+    int avIdx = 0;
+    for (const AvatarSpec &spec : CharacterCatalog::allAvatars()) {
+        auto *btn = new QPushButton(escapeAmp(spec.name), charBody);
         btn->setObjectName(u"personaCard"_s);
         btn->setCheckable(true);
-        btn->setAutoExclusive(true);
-        btn->setChecked(cfg.character.avatarLook == id);
+        btn->setAutoExclusive(false);
+        btn->setChecked(cfg.character.avatarLook == spec.id);
         btn->setCursor(Qt::PointingHandCursor);
-        connect(btn, &QPushButton::clicked, this, [this, id] {
+        btn->setToolTip(u"%1 — %2"_s.arg(spec.category, spec.subtitle));
+        btn->setIconSize(QSize(34, 34));
+        if (spec.id != u"core"_s) {
+            QPixmap thumb(68, 68);
+            thumb.fill(Qt::transparent);
+            QPainter tp(&thumb);
+            AvatarRenderParams rp;
+            rp.look = avatarLookFromId(spec.id);
+            rp.shape = avatarShapeFromId(cfg.character.avatarShape);
+            rp.primary = QColor(spec.primaryHex);
+            rp.secondary = QColor(spec.secondaryHex);
+            rp.seconds = 0.0;
+            AvatarRenderer::paint(tp, QRectF(1, 1, 66, 66), rp);
+            btn->setIcon(QIcon(thumb));
+        } else {
+            NexaCoreWidget tmp;
+            tmp.setAnimated(false);
+            tmp.setShowNodes(false);
+            tmp.setIdleColor(QColor(spec.primaryHex));
+            btn->setIcon(QIcon(tmp.snapshot(CoreMode::Idle, 34, false, 2.0)));
+        }
+        avatarGroup->addButton(btn);
+        charAvatarBtns_.insert(spec.id, btn);
+        connect(btn, &QPushButton::clicked, this, [this, id = spec.id] {
             if (id == u"custom"_s && controller_->config().character.customAvatarPath.isEmpty()) {
                 importCustomAvatar();
                 return;
@@ -2172,16 +2243,20 @@ void MainWindow::buildHud() {
             next.character.avatarLook = id;
             controller_->updateConfig(next);
         });
-        avatarRow->addWidget(btn);
+        avatarGrid->addWidget(btn, avIdx / 3, avIdx % 3);
+        ++avIdx;
     }
-    charLay->addLayout(avatarRow);
+    charLay->addLayout(avatarGrid);
 
+    // Custom upload row (supports PNG/JPG/WebP/BMP as 3D shapes AND real 3D .OBJ / .STL / .GLB meshes).
     auto *importRow = new QHBoxLayout;
-    auto *importBtn = new QPushButton(tr("Import Custom Avatar…"), charCard);
+    importRow->setSpacing(6);
+    auto *importBtn = new QPushButton(tr("Upload 3D / Image Avatar…"), charBody);
     importBtn->setObjectName(u"topChip"_s);
     importBtn->setCursor(Qt::PointingHandCursor);
+    importBtn->setToolTip(tr("Import a photo (PNG/JPG/WebP — rendered in 3D!) or a 3D model (.OBJ / .STL / .GLB)"));
     connect(importBtn, &QPushButton::clicked, this, &MainWindow::importCustomAvatar);
-    auto *clearBtn = new QPushButton(tr("Clear Custom Avatar"), charCard);
+    auto *clearBtn = new QPushButton(tr("Clear"), charBody);
     clearBtn->setObjectName(u"topChip"_s);
     clearBtn->setCursor(Qt::PointingHandCursor);
     connect(clearBtn, &QPushButton::clicked, this, [this] {
@@ -2190,25 +2265,153 @@ void MainWindow::buildHud() {
         if (next.character.avatarLook == u"custom"_s) next.character.avatarLook = u"core"_s;
         controller_->updateConfig(next);
     });
-    charAvatarPathLabel_ = new QLabel(charCard);
+    charAvatarPathLabel_ = new QLabel(charBody);
     charAvatarPathLabel_->setObjectName(u"mutedCaption"_s);
+    charAvatarPathLabel_->setWordWrap(true);
     importRow->addWidget(importBtn);
     importRow->addWidget(clearBtn);
     importRow->addWidget(charAvatarPathLabel_, 1);
     charLay->addLayout(importRow);
 
-    auto *themeTag = new QLabel(tr("MISSION CONTROL THEMES"), charCard);
+    // 3D Shape selector for uploaded avatar images.
+    auto *shapeRow = new QHBoxLayout;
+    shapeRow->setSpacing(6);
+    auto *shapeLbl = new QLabel(tr("3D Shape:"), charBody);
+    shapeLbl->setObjectName(u"mutedCaption"_s);
+    shapeRow->addWidget(shapeLbl);
+    auto *shapeGroup = new QButtonGroup(charBody);
+    shapeGroup->setExclusive(true);
+    for (const AvatarShapeSpec &sh : CharacterCatalog::allShapes()) {
+        auto *sb = new QPushButton(escapeAmp(sh.name), charBody);
+        sb->setObjectName(u"topChip"_s);
+        sb->setCheckable(true);
+        sb->setAutoExclusive(false);
+        sb->setChecked(cfg.character.avatarShape == sh.id);
+        sb->setCursor(Qt::PointingHandCursor);
+        sb->setToolTip(sh.subtitle);
+        shapeGroup->addButton(sb);
+        charShapeBtns_.insert(sh.id, sb);
+        connect(sb, &QPushButton::clicked, this, [this, id = sh.id] {
+            Config next = controller_->config();
+            next.character.avatarShape = id;
+            controller_->updateConfig(next);
+        });
+        shapeRow->addWidget(sb);
+    }
+    shapeRow->addStretch(1);
+    charLay->addLayout(shapeRow);
+
+    // Expanded Character / Persona List (20 personas + category filter bar).
+    auto *personaTag = new QLabel(tr("CHARACTER PERSONAS (%1)").arg(CharacterCatalog::allPersonas().size()), charBody);
+    personaTag->setObjectName(u"sectionTag"_s);
+    charLay->addWidget(personaTag);
+
+    auto *catRow = new QGridLayout;
+    catRow->setSpacing(5);
+    auto *catGroup = new QButtonGroup(charBody);
+    catGroup->setExclusive(true);
+    const QStringList cats = CharacterCatalog::personaCategories();
+
+    auto *personaGroup = new QButtonGroup(charBody);
+    personaGroup->setExclusive(true);
+    auto *personaGrid = new QGridLayout;
+    personaGrid->setSpacing(7);
+
+    auto *personaWrap = new QWidget(charBody);
+    personaWrap->setLayout(personaGrid);
+
+    const auto rebuildPersonaVisibility = [this, personaGrid](const QString &category) {
+        while (personaGrid->count() > 0) personaGrid->takeAt(0);
+        int idx = 0;
+        for (const PersonaSpec &spec : CharacterCatalog::allPersonas()) {
+            QPushButton *btn = charPersonaBtns_.value(spec.id);
+            if (!btn) continue;
+            const bool show = (category == u"All"_s || spec.category == category);
+            btn->setVisible(show);
+            if (show) {
+                personaGrid->addWidget(btn, idx / 2, idx % 2);
+                ++idx;
+            }
+        }
+    };
+
+    for (const PersonaSpec &spec : CharacterCatalog::allPersonas()) {
+        const QString title = u"%1\n%2"_s.arg(escapeAmp(spec.name), escapeAmp(spec.tagline));
+        auto *btn = new QPushButton(title, personaWrap);
+        btn->setObjectName(u"personaCard"_s);
+        btn->setCheckable(true);
+        btn->setAutoExclusive(false);
+        btn->setChecked(cfg.character.persona == spec.id);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setToolTip(u"[%1] %2 — %3"_s.arg(spec.category, spec.name, spec.tagline));
+        personaGroup->addButton(btn);
+        charPersonaBtns_.insert(spec.id, btn);
+        connect(btn, &QPushButton::clicked, this, [this, id = spec.id] {
+            Config next = controller_->config();
+            next.character.persona = id;
+            controller_->updateConfig(next);
+            if (charCustomPromptWrap_) charCustomPromptWrap_->setVisible(id == u"custom"_s);
+        });
+    }
+
+    for (int ci = 0; ci < cats.size(); ++ci) {
+        const QString &cat = cats[ci];
+        auto *cb = new QPushButton(escapeAmp(cat), charBody);
+        cb->setObjectName(u"topChip"_s);
+        cb->setCheckable(true);
+        cb->setAutoExclusive(false);
+        cb->setChecked(ci == 0);
+        cb->setCursor(Qt::PointingHandCursor);
+        catGroup->addButton(cb);
+        connect(cb, &QPushButton::clicked, this, [rebuildPersonaVisibility, cat] { rebuildPersonaVisibility(cat); });
+        catRow->addWidget(cb, ci / 5, ci % 5);
+    }
+    charLay->addLayout(catRow);
+    rebuildPersonaVisibility(u"All"_s);
+    charLay->addWidget(personaWrap);
+
+    // Custom persona prompt editor (shown when "Custom Persona" is selected).
+    charCustomPromptWrap_ = new QWidget(charBody);
+    auto *cpLay = new QVBoxLayout(charCustomPromptWrap_);
+    cpLay->setContentsMargins(0, 2, 0, 2);
+    cpLay->setSpacing(6);
+    auto *cpLbl = new QLabel(tr("CUSTOM PERSONA INSTRUCTIONS"), charCustomPromptWrap_);
+    cpLbl->setObjectName(u"sectionTag"_s);
+    charCustomPromptEdit_ = new QPlainTextEdit(cfg.character.customPrompt, charCustomPromptWrap_);
+    charCustomPromptEdit_->setPlaceholderText(
+        tr("Describe personality, tone, expertise, or roleplay instructions…"));
+    charCustomPromptEdit_->setFixedHeight(74);
+    auto *cpSave = new QPushButton(tr("Save Custom Persona"), charCustomPromptWrap_);
+    cpSave->setObjectName(u"topChip"_s);
+    cpSave->setCursor(Qt::PointingHandCursor);
+    connect(cpSave, &QPushButton::clicked, this, [this] {
+        Config next = controller_->config();
+        next.character.persona = u"custom"_s;
+        next.character.customPrompt = charCustomPromptEdit_->toPlainText().trimmed().left(2000);
+        controller_->updateConfig(next);
+    });
+    cpLay->addWidget(cpLbl);
+    cpLay->addWidget(charCustomPromptEdit_);
+    cpLay->addWidget(cpSave, 0, Qt::AlignLeft);
+    charCustomPromptWrap_->setVisible(cfg.character.persona == u"custom"_s);
+    charLay->addWidget(charCustomPromptWrap_);
+
+    // Mission Control Themes (strictly the 4 dark sci-fi packs: Halo, Nebula, Pulse, Eclipse).
+    auto *themeTag = new QLabel(tr("MISSION CONTROL THEMES"), charBody);
     themeTag->setObjectName(u"sectionTag"_s);
     charLay->addWidget(themeTag);
+    auto *themeGroup = new QButtonGroup(charBody);
+    themeGroup->setExclusive(true);
     auto *themeRow = new QHBoxLayout;
     for (const ThemePack &pack : NexaThemes::all()) {
-        auto *sw = new QPushButton(pack.name, charCard);
+        auto *sw = new QPushButton(escapeAmp(pack.name), charBody);
         sw->setObjectName(u"themeSwatch"_s);
         sw->setCheckable(true);
-        sw->setAutoExclusive(true);
+        sw->setAutoExclusive(false);
         sw->setChecked(pack.id == pack_.id);
         sw->setCursor(Qt::PointingHandCursor);
         sw->setToolTip(pack.blurb);
+        themeGroup->addButton(sw);
         connect(sw, &QPushButton::clicked, this, [this, id = pack.id] {
             Config next = controller_->config();
             next.ui.theme = id;
@@ -2219,6 +2422,9 @@ void MainWindow::buildHud() {
     }
     charLay->addLayout(themeRow);
     charLay->addStretch(1);
+
+    charScroll->setWidget(charBody);
+    charOuter->addWidget(charScroll, 1);
     centerViewStack_->addWidget(charCard);
 
     // Page 2: MEMORY drawer
@@ -2487,30 +2693,60 @@ void MainWindow::buildHud() {
 
 void MainWindow::applyAvatarFromConfig() {
     const CharacterConfig &ch = controller_->config().character;
-    const AvatarLook look = ch.avatarLook == u"female_light"_s  ? AvatarLook::FemaleLight
-                          : ch.avatarLook == u"male_hologram"_s ? AvatarLook::MaleHologram
-                          : ch.avatarLook == u"custom"_s        ? AvatarLook::CustomImage
-                                                                : AvatarLook::Core;
-    for (NexaCoreWidget *core : {presence_, hudCore_, coreCard_ ? coreCard_->core() : nullptr}) {
+    const AvatarLook look = avatarLookFromId(ch.avatarLook);
+    const AvatarShape shape = avatarShapeFromId(ch.avatarShape);
+    for (NexaCoreWidget *core : {presence_, hudCore_, charPreviewCore_, coreCard_ ? coreCard_->core() : nullptr}) {
         if (!core) continue;
+        core->setAvatarShape(shape);
         core->setCustomAvatarPath(ch.customAvatarPath);
         core->setAvatarLook(look);
     }
     if (miniOverlay_) {
+        miniOverlay_->setAvatarShape(shape);
         miniOverlay_->setCustomAvatarPath(ch.customAvatarPath);
         miniOverlay_->setAvatarLook(look);
     }
     if (charAvatarPathLabel_) {
-        charAvatarPathLabel_->setText(ch.customAvatarPath.isEmpty()
-                                          ? tr("No custom image imported")
-                                          : QFileInfo(ch.customAvatarPath).fileName());
+        const QString summary = hudCore_ ? hudCore_->customAvatarSummary() : QString();
+        charAvatarPathLabel_->setText(summary.isEmpty()
+                                          ? tr("PNG/JPG/WebP (3D-shaped) or .OBJ / .STL / .GLB")
+                                          : summary);
+    }
+    if (charActiveSummary_) {
+        const PersonaSpec *pSpec = CharacterCatalog::findPersona(ch.persona);
+        const AvatarSpec *aSpec = CharacterCatalog::findAvatar(ch.avatarLook);
+        charActiveSummary_->setText(
+            tr("Active: %1 · Persona: %2 · Avatar: %3")
+                .arg(ch.customName, pSpec ? pSpec->name : ch.persona, aSpec ? aSpec->name : ch.avatarLook));
+    }
+    for (auto it = charAvatarBtns_.cbegin(); it != charAvatarBtns_.cend(); ++it) {
+        const QSignalBlocker b(it.value());
+        it.value()->setChecked(it.key() == ch.avatarLook);
+    }
+    for (auto it = charShapeBtns_.cbegin(); it != charShapeBtns_.cend(); ++it) {
+        const QSignalBlocker b(it.value());
+        it.value()->setChecked(it.key() == ch.avatarShape);
+    }
+    for (auto it = charPersonaBtns_.cbegin(); it != charPersonaBtns_.cend(); ++it) {
+        const QSignalBlocker b(it.value());
+        it.value()->setChecked(it.key() == ch.persona);
+    }
+    if (charNameEdit_ && !charNameEdit_->hasFocus() && charNameEdit_->text() != ch.customName) {
+        charNameEdit_->setText(ch.customName);
+    }
+    if (charCustomPromptWrap_) charCustomPromptWrap_->setVisible(ch.persona == u"custom"_s);
+    if (charCustomPromptEdit_ && !charCustomPromptEdit_->hasFocus()
+        && charCustomPromptEdit_->toPlainText() != ch.customPrompt) {
+        charCustomPromptEdit_->setPlainText(ch.customPrompt);
     }
 }
 
 void MainWindow::importCustomAvatar() {
     const QString file = QFileDialog::getOpenFileName(
-        this, tr("Import Custom Avatar Image"), QDir::homePath(),
-        tr("Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"));
+        this, tr("Import Custom Avatar (Image or 3D Model)"), QDir::homePath(),
+        tr("Avatars — Images & 3D Models (*.png *.jpg *.jpeg *.webp *.bmp *.obj *.stl *.glb);;"
+           "3D Models (*.obj *.stl *.glb);;"
+           "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"));
     if (file.isEmpty()) return;
     Config next = controller_->config();
     next.character.customAvatarPath = file;

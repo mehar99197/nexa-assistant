@@ -1,5 +1,6 @@
 #include "ui/NexaCoreWidget.h"
 
+#include <QFileInfo>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -95,20 +96,69 @@ void NexaCoreWidget::setAvatarLook(AvatarLook look) {
     update();
 }
 
+void NexaCoreWidget::setAvatarShape(AvatarShape shape) {
+    if (avatarShape_ == shape) return;
+    avatarShape_ = shape;
+    if (avatarShape_ == AvatarShape::Bust && reliefCloud_.empty() && !customAvatarPixmap_.isNull()) {
+        reliefCloud_ = AvatarMesh::buildReliefCloud(customAvatarPixmap_.toImage(), 34);
+    }
+    update();
+}
+
 void NexaCoreWidget::setCustomAvatarPath(const QString &path) {
     const QString trimmed = path.trimmed();
-    if (customAvatarPath_ == trimmed && !trimmed.isEmpty() && !customAvatarPixmap_.isNull()) return;
+    const bool alreadyLoaded = !trimmed.isEmpty() && (!customAvatarPixmap_.isNull() || !customMesh_.isEmpty());
+    if (customAvatarPath_ == trimmed && alreadyLoaded) return;
     customAvatarPath_ = trimmed;
     customAvatarPixmap_ = QPixmap{};
+    customMesh_ = AvatarMesh{};
+    customLoadError_.clear();
+    reliefCloud_.clear();
     if (!customAvatarPath_.isEmpty()) {
-        QPixmap loaded(customAvatarPath_);
-        if (!loaded.isNull()) {
-            if (loaded.width() > 512 || loaded.height() > 512) {
-                loaded = loaded.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        if (AvatarMesh::isSupportedModelExtension(customAvatarPath_)) {
+            customMesh_ = AvatarMesh::loadFromFile(customAvatarPath_, &customLoadError_);
+        } else {
+            QPixmap loaded(customAvatarPath_);
+            if (!loaded.isNull()) {
+                if (loaded.width() > 512 || loaded.height() > 512) {
+                    loaded = loaded.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                }
+                customAvatarPixmap_ = std::move(loaded);
+                if (avatarShape_ == AvatarShape::Bust) {
+                    reliefCloud_ = AvatarMesh::buildReliefCloud(customAvatarPixmap_.toImage(), 34);
+                }
+            } else {
+                customLoadError_ = tr("Could not decode image file.");
             }
-            customAvatarPixmap_ = std::move(loaded);
         }
     }
+    update();
+}
+
+QString NexaCoreWidget::customAvatarSummary() const {
+    if (customAvatarPath_.isEmpty()) return {};
+    const QString base = QFileInfo(customAvatarPath_).fileName();
+    if (!customMesh_.isEmpty()) {
+        return tr("%1 · 3D %2 (%3 tris)").arg(base, customMesh_.format).arg(customMesh_.sourceTriangleCount);
+    }
+    if (!customLoadError_.isEmpty()) {
+        return tr("%1 · %2").arg(base, customLoadError_);
+    }
+    const QString shapeName = avatarShape_ == AvatarShape::Coin  ? tr("3D Coin")
+                            : avatarShape_ == AvatarShape::Bust  ? tr("3D Point Bust")
+                            : avatarShape_ == AvatarShape::Prism ? tr("3D Hex Shield")
+                                                                 : tr("3D Orb");
+    return tr("%1 · %2").arg(base, shapeName);
+}
+
+void NexaCoreWidget::setInteractive3d(bool enabled) {
+    interactive3d_ = enabled;
+    setCursor(enabled ? Qt::OpenHandCursor : Qt::ArrowCursor);
+}
+
+void NexaCoreWidget::resetViewAngle() {
+    userYaw_ = 0.0;
+    userPitch_ = 0.0;
     update();
 }
 
@@ -197,6 +247,49 @@ void NexaCoreWidget::hideEvent(QHideEvent *event) {
     timer_.stop();
 }
 
+void NexaCoreWidget::mousePressEvent(QMouseEvent *event) {
+    if (interactive3d_ && avatar_ != AvatarLook::Core && event->button() == Qt::LeftButton) {
+        orbitDragging_ = true;
+        lastDragPos_ = event->pos();
+        setCursor(Qt::ClosedHandCursor);
+        event->accept();
+        return;
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void NexaCoreWidget::mouseMoveEvent(QMouseEvent *event) {
+    if (orbitDragging_) {
+        const QPoint delta = event->pos() - lastDragPos_;
+        lastDragPos_ = event->pos();
+        userYaw_ += delta.x() * 0.014;
+        userPitch_ = std::clamp(userPitch_ + delta.y() * 0.011, -0.78, 0.78);
+        update();
+        event->accept();
+        return;
+    }
+    QWidget::mouseMoveEvent(event);
+}
+
+void NexaCoreWidget::mouseReleaseEvent(QMouseEvent *event) {
+    if (orbitDragging_ && event->button() == Qt::LeftButton) {
+        orbitDragging_ = false;
+        setCursor(interactive3d_ ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        event->accept();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
+}
+
+void NexaCoreWidget::mouseDoubleClickEvent(QMouseEvent *event) {
+    if (interactive3d_ && avatar_ != AvatarLook::Core && event->button() == Qt::LeftButton) {
+        resetViewAngle();
+        event->accept();
+        return;
+    }
+    QWidget::mouseDoubleClickEvent(event);
+}
+
 CoreNodes NexaCoreWidget::litFor(CoreMode mode) const {
     switch (mode) {
     case CoreMode::Listening:
@@ -260,10 +353,15 @@ void NexaCoreWidget::paintFrame(QPainter &painter, const QRectF &rect) const {
     if (avatar_ != AvatarLook::Core) {
         const bool active = mode_ != CoreMode::Idle && mode_ != CoreMode::Offline;
         NexaCorePainter::paintAvatar(painter, rect, avatar_, paint.accent, paint.act, shownLevel_, t, active,
-                                     customAvatarPixmap_);
+                                     customAvatarPixmap_, avatarShape_,
+                                     customMesh_.isEmpty() ? nullptr : &customMesh_,
+                                     reliefCloud_.empty() ? nullptr : &reliefCloud_, userYaw_, userPitch_);
         return;
     }
-    NexaCorePainter::paint(painter, rect, paint, CoreGeometry{nodes_, labels_, shape_, avatar_, &customAvatarPixmap_},
+    NexaCorePainter::paint(painter, rect, paint,
+                           CoreGeometry{nodes_, labels_, shape_, avatar_, avatarShape_, &customAvatarPixmap_,
+                                        customMesh_.isEmpty() ? nullptr : &customMesh_,
+                                        reliefCloud_.empty() ? nullptr : &reliefCloud_, userYaw_, userPitch_},
                            lit, coreScale, layers);
 }
 
@@ -296,11 +394,16 @@ QPixmap NexaCoreWidget::snapshot(CoreMode mode, int size, bool nodes, qreal devi
     if (avatar_ != AvatarLook::Core) {
         const bool active = mode != CoreMode::Idle && mode != CoreMode::Offline;
         NexaCorePainter::paintAvatar(painter, bounds, avatar_, paint.accent, paint.act, 0.0, 0.0, active,
-                                     customAvatarPixmap_);
+                                     customAvatarPixmap_, avatarShape_,
+                                     customMesh_.isEmpty() ? nullptr : &customMesh_,
+                                     reliefCloud_.empty() ? nullptr : &reliefCloud_, userYaw_, userPitch_);
         return pixmap;
     }
     NexaCorePainter::paint(painter, bounds, paint,
-                           CoreGeometry{nodes, false, shape_, avatar_, &customAvatarPixmap_}, litFor(mode), 1.0, layers);
+                           CoreGeometry{nodes, false, shape_, avatar_, avatarShape_, &customAvatarPixmap_,
+                                        customMesh_.isEmpty() ? nullptr : &customMesh_,
+                                        reliefCloud_.empty() ? nullptr : &reliefCloud_, userYaw_, userPitch_},
+                           litFor(mode), 1.0, layers);
     return pixmap;
 }
 

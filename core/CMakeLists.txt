@@ -4,6 +4,7 @@ add_library(nexa_core STATIC
     ProcessUtils.h ProcessUtils.cc
     account/Entitlements.h account/Entitlements.cc
     account/Obfuscation.h
+    config/CharacterCatalog.h config/CharacterCatalog.cc
     config/Config.h config/Config.cc
     config/ConfigStore.h config/ConfigStore.cc
     config/Portable.h config/Portable.cc

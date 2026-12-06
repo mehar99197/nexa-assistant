@@ -257,7 +257,9 @@ private:
     QListWidget *designGallery_{nullptr};
     QComboBox *personaCombo_{nullptr};
     QLineEdit *characterNameEdit_{nullptr};
+    QPlainTextEdit *customPersonaEdit_{nullptr};
     QComboBox *avatarLookCombo_{nullptr};
+    QComboBox *avatarShapeCombo_{nullptr};
     QLabel *avatarPathLabel_{nullptr};
     QString customAvatarPath_;
     QLineEdit *pttKeyEdit_{nullptr};
