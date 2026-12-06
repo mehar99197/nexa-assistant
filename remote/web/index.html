@@ -14,7 +14,11 @@
 <body>
 <header>
   <span class="brand"><span id="brand-core" class="core core-mark" aria-hidden="true"></span>Nexa</span>
-  <span id="status" class="pill"><span class="dot" aria-hidden="true"></span><span id="status-text">connecting…</span></span>
+  <div class="header-actions">
+    <button id="routes-btn" type="button" class="route-chip" title="Connection routes & call options">Routes</button>
+    <button id="call-btn" type="button" class="call-chip" hidden>Call</button>
+    <span id="status" class="pill"><span class="dot" aria-hidden="true"></span><span id="status-text">connecting…</span></span>
+  </div>
 </header>
 
 <section id="pair" hidden>
@@ -37,8 +41,18 @@
       <p id="hint">Say a request, or type one.</p>
     </div>
   </section>
+  <section id="lock-bar" hidden role="alert">
+    <p id="lock-text">Your PC's keyboard and mouse are locked.</p>
+    <button id="unlock" type="button" class="danger">Unlock PC</button>
+  </section>
+  <ol id="approvals" aria-live="assertive"></ol>
   <ol id="messages" aria-live="polite"></ol>
+  <div id="file-chips" hidden aria-live="polite"></div>
   <form id="ask" autocomplete="off">
+    <input id="file-input" type="file" multiple hidden>
+    <button id="attach" type="button" aria-label="Attach files" title="Attach files">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.5 8.49a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
     <textarea id="text" rows="1" placeholder="Type a request" aria-label="Request"></textarea>
     <button id="send" type="submit" aria-label="Send">
       <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -50,5 +64,74 @@
     <p id="talk-hint">Tap to talk. Hold for push-to-talk.</p>
   </div>
 </main>
+
+<section id="call-overlay" hidden role="dialog" aria-label="Nexa Voice Call">
+  <div class="call-card">
+    <div class="call-top">
+      <p class="call-tag">● PC LINK · VOICE CALL</p>
+      <span id="call-timer" class="call-timer">00:00</span>
+    </div>
+    <div id="call-live-body">
+      <div id="call-core" class="core core-call mode-listen" aria-hidden="true"></div>
+      <h2 id="call-title">Nexa Assistant</h2>
+      <p id="call-sub">Calling…</p>
+      <p id="call-caption" class="call-caption" hidden></p>
+      <div id="call-tasks-wrap" class="call-tasks-wrap" hidden>
+        <p id="call-tasks-title" class="call-tag">SIDE-BY-SIDE TASKS</p>
+        <ul id="call-tasks" class="call-tasks"></ul>
+      </div>
+    </div>
+    <div id="call-summary-box" class="call-summary-box" hidden>
+      <h2>Call Summary</h2>
+      <p id="call-summary-meta" class="call-summary-meta"></p>
+      <pre id="call-summary-text" class="call-summary-text"></pre>
+      <div class="call-actions">
+        <button id="call-summary-copy" type="button" class="call-chip">Copy</button>
+        <button id="call-summary-close" type="button" class="call-answer">Back to Chat</button>
+      </div>
+    </div>
+    <div id="call-incoming-actions" class="call-actions" hidden>
+      <button id="call-answer" type="button" class="call-answer">Answer</button>
+      <button id="call-decline" type="button" class="call-end">Decline</button>
+    </div>
+    <div id="call-active-actions" class="call-actions" hidden>
+      <button id="call-mute" type="button" class="call-chip">Mute</button>
+      <button id="call-speak" type="button" class="call-chip">Speak</button>
+      <button id="call-recap" type="button" class="call-chip">Recap</button>
+      <button id="call-end" type="button" class="call-end">End</button>
+    </div>
+  </div>
+</section>
+
+<section id="routes-overlay" hidden role="dialog" aria-label="Connect and Call Options">
+  <div class="call-card routes-card">
+    <div class="call-top">
+      <p class="call-tag">CONNECT &amp; CALL SYSTEM</p>
+      <button id="routes-close" type="button" class="route-chip">Close</button>
+    </div>
+    <p class="routes-label">PC-detected routes (Wi-Fi / Tailscale / Domain / ngrok):</p>
+    <div id="routes-list" class="routes-list"></div>
+    <p class="routes-label">Quick jump to saved address:</p>
+    <div class="routes-fields">
+      <input id="rt-tailscale" type="url" placeholder="Tailscale: https://100.x.x.x:7777" aria-label="Tailscale URL">
+      <input id="rt-domain" type="url" placeholder="Domain / Cloudflare: https://nexa.yourdomain.com" aria-label="Domain URL">
+      <input id="rt-ngrok" type="url" placeholder="ngrok: https://your-name.ngrok-free.app" aria-label="ngrok URL">
+    </div>
+    <div class="routes-jump">
+      <button id="go-tailscale" type="button" class="route-chip">Open Tailscale</button>
+      <button id="go-domain" type="button" class="route-chip">Open Domain</button>
+      <button id="go-ngrok" type="button" class="route-chip">Open ngrok</button>
+    </div>
+    <div class="routes-checks">
+      <label><input id="opt-continuous" type="checkbox" checked> Continuous voice during call</label>
+      <label><input id="opt-parallel" type="checkbox" checked> Run work tasks side-by-side</label>
+      <label><input id="opt-summary" type="checkbox" checked> Auto-summarize call on end</label>
+    </div>
+    <div class="call-actions routes-calls">
+      <button id="rt-call-inapp" type="button" class="call-answer">Live Call</button>
+      <button id="rt-last-summary" type="button" class="call-chip">Last Recap</button>
+    </div>
+  </div>
+</section>
 </body>
 </html>

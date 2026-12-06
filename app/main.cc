@@ -1,36 +1,55 @@
 #include "app/AppController.h"
 #include "app/GlobalShortcuts.h"
 #include "app/MainWindow.h"
+#include "app/MiniOverlayWindow.h"
 #include "app/PhoneLink.h"
+#include "app/RemoteAccess.h"
 #include "app/RemoteBridge.h"
 #include "app/SingleInstance.h"
 #include "app/TrayIcon.h"
 #include "app/SystemStatus.h"
 #include "app/UnixSignals.h"
-#include "core/agent/Agent.h"
+#include "core/account/AccountManager.h"
+#include "core/account/UpdateChecker.h"
 #include "core/agent/AppContext.h"
 #include "core/Logging.h"
+#include "core/ai/ProgramLookup.h"
 #include "core/ai/ProviderRegistry.h"
 #include "core/audit/AuditLog.h"
+#include "core/config/CharacterCatalog.h"
 #include "core/config/ConfigStore.h"
+#include "core/config/Portable.h"
 #include "core/intent/IntentRouter.h"
 #include "core/intent/MemoryIntents.h"
+#include "core/intent/MissionIntents.h"
 #include "core/intent/PcIntents.h"
 #include "core/intent/PhoneIntents.h"
 #include "core/net/HttpClient.h"
 #include "core/policy/PanicController.h"
 #include "core/memory/MemoryStore.h"
 #include "core/memory/MemoryTools.h"
+#include "core/memory/VisualMemoryStore.h"
+#include "core/briefing/BriefingStore.h"
+#include "core/history/HistoryStore.h"
+#include "core/notes/NotesStore.h"
+#include "core/notes/NotesTools.h"
 #include "core/policy/PolicyEngine.h"
 #include "core/skills/SkillCatalog.h"
 #include "core/skills/SkillTools.h"
+#include "core/tools/FunctionTool.h"
 #include "core/tools/ToolExecutor.h"
 #include "core/tools/ToolRegistry.h"
 #include "system/SystemTools.h"
+#include "system/files/AttachmentLoader.h"
 #include "system/office/OfficeTools.h"
+#include "remote/LocalApiServer.h"
+#include "ui/NexaCoreWidget.h"
+#include <QBuffer>
+#include <QImage>
 #include "remote/PairingManager.h"
 #include "remote/RemoteServer.h"
 #include "remote/TlsIdentity.h"
+#include "remote/TwilioCallService.h"
 #include "system/android/AdbClient.h"
 #include "system/android/AdbDiscovery.h"
 #include "system/android/MdnsBrowser.h"
@@ -43,33 +62,48 @@
 #include "system/commands/LocalCommandRunner.h"
 #include "system/commands/RootCommandRunner.h"
 #include "system/helper/HelperClient.h"
+#include "system/input/HelperInputLock.h"
+#include "system/input/WinInputLock.h"
 #include "system/input/IInputBackend.h"
 #include "system/input/InputBackendSelector.h"
 #include "system/input/RemoteDesktopSession.h"
 #include "system/files/FileAccess.h"
 #include "system/info/SystemInfo.h"
 #include "system/media/MprisController.h"
+#include "system/a11y/AtspiBus.h"
+#include "system/a11y/AtspiScreenReader.h"
+#include "system/a11y/ScreenTools.h"
+#include "system/screen/ScreenAwake.h"
+#include "system/setup/AssetDownloader.h"
 #include "system/screen/ScreenCapture.h"
 #include "core/mcp/McpConnectors.h"
 #include "ui/NexaDesigns.h"
 #include "ui/NexaTheme.h"
 #include "ui/NexaThemes.h"
+#include "voice/EngineLocator.h"
 #include "voice/VoiceTools.h"
 #include "voice/Wav.h"
 #include "voice/capture/AudioCapture.h"
 #include "voice/capture/AudioConverter.h"
+#include "voice/capture/RecordedAudioInput.h"
+#include "voice/listen/SpeakerGate.h"
 #include "voice/pipeline/VoicePipeline.h"
+#include "voice/wake/SherpaRuntime.h"
+
 
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFile>
 #include <QFileInfo>
-#include <QMessageBox>
-#include <QStandardPaths>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QJsonValue>
+#include <QMessageBox>
+#include <QStandardPaths>
 #include <QTimer>
+#include <cstdio>
+#include <string_view>
 
 #include <functional>
 
@@ -92,18 +126,28 @@ Config loadConfig(const ConfigStore &store, QString &warning) {
                               "settings will overwrite it.")
                       .arg(loaded.error().message);
     }
-    if (config.providers.isEmpty()) {
-        config.providers.append(ProviderRegistry::defaultProvider());
-        config.activeProvider = config.providers.first().id;
+    // The programs installed for this user are what a first start offers (and what an upgrade puts
+    // into a list an older Nexa left empty). A list the user empties stays empty.
+    const auto installed = [](const QString &program) { return !findProgram(program).isEmpty(); };
+    if (!QFile::exists(store.path()) && warning.isEmpty()) {
+        config.providers = ProviderRegistry::defaultProviders(installed);
+        if (!config.providers.isEmpty()) config.activeProvider = config.providers.first().id;
     }
     if (config.version < Config::kVersion && warning.isEmpty()) {
-        ProviderRegistry::upgrade(config);
+        ProviderRegistry::upgrade(config, installed);
         if (const Result<void> saved = store.save(config); !saved) qCWarning(lcConfig) << saved.error().message;
     }
     return config;
 }
 
 // A WAV file → 16 kHz mono PCM, as the microphone would have delivered it.
+// --attach paths as the running copy (whose working folder is another) will find them.
+QStringList absolutePaths(const QStringList &paths) {
+    QStringList absolute;
+    for (const QString &path : paths) absolute.append(QFileInfo(path).absoluteFilePath());
+    return absolute;
+}
+
 Result<QByteArray> loadRecording(const QString &path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return Error{ErrorCode::NotFound, file.errorString()};
@@ -135,8 +179,12 @@ public:
         InputBackendSelector::Choice choice = InputBackendSelector::choose(helper_, remoteDesktop_);
         summary_ = choice.summary;
         notes_ = choice.notes;
-        current_ = choice.backend.get();
-        if (choice.backend) kept_.push_back(std::move(choice.backend));
+        if (choice.backend) {
+            kept_.push_back(std::move(choice.backend));
+            current_ = kept_.back().get();
+        } else {
+            current_ = nullptr;
+        }
     }
 
 private:
@@ -148,6 +196,36 @@ private:
     QStringList notes_;
 };
 
+remote::ThemeStyle remoteThemeStyle(const ThemePack &pack, const DesignSpec &design) {
+    remote::ThemeStyle style;
+    style.themeId = pack.id;
+    style.designId = design.id;
+    style.ground = pack.tokens.ground.name(QColor::HexRgb);
+    style.panel = pack.tokens.panel.name(QColor::HexRgb);
+    style.panelRaised = pack.tokens.panelRaised.name(QColor::HexRgb);
+    style.line = pack.tokens.line.name(QColor::HexRgb);
+    style.text = pack.tokens.text.name(QColor::HexRgb);
+    style.muted = pack.tokens.muted.name(QColor::HexRgb);
+    style.idle = pack.tokens.idle.name(QColor::HexRgb);
+    style.wake = pack.tokens.wake.name(QColor::HexRgb);
+    style.listen = pack.tokens.listen.name(QColor::HexRgb);
+    style.stt = pack.tokens.stt.name(QColor::HexRgb);
+    style.think = pack.tokens.think.name(QColor::HexRgb);
+    style.act = pack.tokens.act.name(QColor::HexRgb);
+    style.speak = pack.tokens.speak.name(QColor::HexRgb);
+    style.fast = pack.tokens.fast.name(QColor::HexRgb);
+    style.error = pack.tokens.error.name(QColor::HexRgb);
+    style.onAccent = pack.tokens.onAccent.name(QColor::HexRgb);
+    style.fontFace = design.font == FontFace::Mono  ? u"mono"_s
+                   : design.font == FontFace::Serif ? u"serif"_s
+                                                    : u"sans"_s;
+    style.bubbleStyle = design.bubbles == BubbleStyle::Lines ? u"lines"_s
+                      : design.bubbles == BubbleStyle::Cards ? u"cards"_s
+                                                             : u"bubbles"_s;
+    style.radius = design.radius;
+    return style;
+}
+
 bool programExists(const QString &program) {
     if (program.contains(u'/')) return QFileInfo(program).isExecutable();
     return !QStandardPaths::findExecutable(program).isEmpty();
@@ -158,12 +236,18 @@ bool programExists(const QString &program) {
 // Composition root: every object is created here and wired by constructor injection.
 // Declaration order matters: users are declared after (and so destroyed before) what they use.
 int main(int argc, char *argv[]) {
+    // Before any window system is asked for: a package's smoke test and a shell ask this with no display.
+    if (argc == 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-v")) {
+        std::puts("nexa-assistant " NEXA_VERSION);
+        return 0;
+    }
     QApplication app(argc, argv);
     QApplication::setApplicationName(u"nexa"_s);
     QApplication::setApplicationVersion(QString::fromLatin1(NEXA_VERSION));
     // Never "nexa": that desktop id (and /usr/bin/nexa) belongs to Nexa Download Manager. The
     // reverse-DNS form is also what the portal needs to grant global hotkeys.
     QApplication::setDesktopFileName(u"org.nexa.Assistant"_s);
+    portable::initialise();
     // The installed theme icon when there is one, else the copy built into Nexa.
     QApplication::setWindowIcon(QIcon::fromTheme(u"org.nexa.Assistant"_s, QIcon(u":/nexa/nexa.svg"_s)));
 
@@ -175,11 +259,20 @@ int main(int argc, char *argv[]) {
                                        u"Send <text> on start-up as if it were typed (repeatable; runs in order)."_s,
                                        u"text"_s);
     parser.addOption(askOption);
+    const QCommandLineOption attachOption(
+        u"attach"_s, u"Give <file> with the first --ask, as if attached in the window (repeatable)."_s, u"file"_s);
+    parser.addOption(attachOption);
     const QCommandLineOption voiceFileOption(
         u"voice-file"_s, u"Treat the WAV <file> as a spoken request (repeatable; runs before --ask)."_s, u"file"_s);
     parser.addOption(voiceFileOption);
     const QCommandLineOption sayOption(u"say"_s, u"Say <text> aloud on start-up (tests the voice)."_s, u"text"_s);
     parser.addOption(sayOption);
+    const QCommandLineOption hearOption(
+        u"hear"_s,
+        u"Play the WAV <file> into Nexa as if the microphone heard it, with the wake word on (repeatable; this run "
+        "only, in a copy of its own)."_s,
+        u"file"_s);
+    parser.addOption(hearOption);
     const QCommandLineOption newInstanceOption(
         u"new-instance"_s, u"Start even when Nexa is already running (for testing); this copy takes no requests from later ones."_s);
     parser.addOption(newInstanceOption);
@@ -187,6 +280,13 @@ int main(int argc, char *argv[]) {
         u"screenshot"_s, u"Save a picture of the window to <file> once the start-up requests are done, then quit."_s,
         u"file"_s);
     parser.addOption(screenshotOption);
+    const QCommandLineOption screenshotMiniOption(
+        u"screenshot-mini"_s, u"Save a picture of the floating mini-overlay pill to <file>, then quit."_s,
+        u"file"_s);
+    parser.addOption(screenshotMiniOption);
+    const QCommandLineOption sizeOption(
+        u"size"_s, u"Open the window at <width>x<height> for this run (to see a design at a given size)."_s, u"size"_s);
+    parser.addOption(sizeOption);
     const QCommandLineOption themeOption(
         u"theme"_s, u"Palette for this run only: system, dark, light, or a palette's id (ocean-dark)."_s, u"palette"_s);
     parser.addOption(themeOption);
@@ -200,18 +300,26 @@ int main(int argc, char *argv[]) {
         u"pair-phone"_s,
         u"Pair Nexa Phone on the phone connected through adb: a pairing code is started here and handed to the app over adb."_s);
     parser.addOption(pairPhoneOption);
+    const QCommandLineOption hardcoreOption(
+        u"hardcore"_s,
+        u"Switch hardcore mode on without asking: the requests of this run lock the laptop's keyboard and mouse while "
+        "they run."_s);
+    parser.addOption(hardcoreOption);
     parser.process(app);
 
     // One Nexa per user: a second start hands what it was asked to do to the running one and
     // leaves, before building anything heavy.
     SingleInstance instance(u"nexa-assistant"_s);
-    if (!parser.isSet(newInstanceOption)) {
+    // --hear replaces the microphone, so it never goes to the copy already running.
+    if (!parser.isSet(newInstanceOption) && !parser.isSet(hearOption)) {
         QJsonArray voiceFiles;
         for (const QString &file : parser.values(voiceFileOption)) voiceFiles.append(QFileInfo(file).absoluteFilePath());
         const QJsonObject handOver{{u"say"_s, QJsonArray::fromStringList(parser.values(sayOption))},
                                    {u"voiceFile"_s, voiceFiles},
                                    {u"ask"_s, QJsonArray::fromStringList(parser.values(askOption))},
-                                   {u"pairPhone"_s, parser.isSet(pairPhoneOption)}};
+                                   {u"attach"_s, QJsonArray::fromStringList(absolutePaths(parser.values(attachOption)))},
+                                   {u"pairPhone"_s, parser.isSet(pairPhoneOption)},
+                                   {u"hardcore"_s, parser.isSet(hardcoreOption)}};
         if (instance.handOver(handOver)) {
             qCInfo(lcApp) << "Nexa is already running: handed over to it";
             return 0;
@@ -237,10 +345,23 @@ int main(int argc, char *argv[]) {
     if (!runDesign.isEmpty() && runPalette.isEmpty()) runPalette = NexaDesigns::resolve(runDesign).palette;
     const ThemePack startingTheme = NexaThemes::resolve(runPalette.isEmpty() ? config.ui.theme : runPalette);
     const DesignSpec startingDesign = NexaDesigns::resolve(runDesign.isEmpty() ? config.ui.design : runDesign);
-    NexaTheme::apply(&app, startingTheme.tokens, startingTheme.style, startingDesign);
+    NexaTheme::apply(&app, startingTheme.tokens, startingTheme.style, startingDesign, startingTheme.chrome);
 
-    // AI providers
+    // AI providers & account/licence manager
     HttpClient http;
+    AccountManager account;
+    QObject::connect(&http, &HttpClient::nexaRemaining, &account, &AccountManager::noteUsageRemaining);
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &account, &AccountManager::releaseSeat);
+    account.start();
+
+    UpdateChecker updater;
+    QObject::connect(&updater, &UpdateChecker::checkFailed, [](const QString &reason) {
+        qCDebug(lcApp) << "update check:" << reason;
+    });
+    if (updater.isConfigured() && !parser.isSet(settingsShotsOption) && !parser.isSet(screenshotOption)) {
+        QTimer::singleShot(5000, &updater, [&updater] { updater.check(QCoreApplication::applicationVersion()); });
+    }
+
     ProviderRegistry providers(&http);
 
     // Tools, policy, audit
@@ -256,6 +377,13 @@ int main(int argc, char *argv[]) {
     DesktopEntryIndex apps;
     apps.refresh();
     WpctlAudioController audio;
+    WpctlAudioController microphoneVolume(WpctlAudioController::Target::Microphone);   // "Lower it" only
+    // sherpa-onnx (scripts/download-sherpa.sh): the wake-name spotter, Silero and noise reduction, loaded when used.
+    // The speech engines: the user's own copies (scripts/download-*.sh) first, the package's second; the models
+    // are the user's and download from Settings → Voice.
+    EngineLocator engines;
+    SherpaRuntime sherpa(engines.sherpaModelsDir(), engines.sherpaLibraryDir());
+    AssetDownloader assets(engines.userDataDir());
     MprisController media;
     FileAccess files;
     ScreenCapture screen;
@@ -271,6 +399,14 @@ int main(int argc, char *argv[]) {
     panic.addHandler([&remoteDesktop] { remoteDesktop.close(); });
     QObject::connect(&helperClient, &HelperClient::readyChanged, &app, [&input] { input.reselect(); });
     panic.addHandler([&helperClient] { helperClient.cancelAllJobs(); });
+    // Hardcore mode's lock on the laptop's own keyboard and mouse, through the same helper; the screen stays on
+    // while it is held.
+    ScreenAwake screenAwake;
+#ifdef Q_OS_WIN
+    WinInputLock inputLock;
+#else
+    HelperInputLock inputLock(&helperClient, &screenAwake);
+#endif
 
     // The phone, through adb: over USB, or over Wi-Fi once paired in Settings → Android. Nothing
     // here starts adb until a phone is remembered or a phone tool is used.
@@ -310,10 +446,32 @@ int main(int argc, char *argv[]) {
                                               .appClosed = [&appContext](const OpenedApp &app) { appContext.noteClosed(app); }});
     // Documents, presentations and spreadsheets as files for LibreOffice.
     registerOfficeTools(tools, OfficeServices{.files = &files, .commands = &commands, .appOpened = appOpened});
+    // The screen as text (M27): the desktop's accessibility bus — what a screen reader uses — read while Share screen
+    // is on, so a model that cannot see images still works the window in front. The controller, built later, says
+    // whether the screen is shared.
+    AtspiBus a11y;
+    AtspiScreenReader screenReader(&a11y);
+    AppController *screenGate = nullptr;
+    registerScreenTools(tools, ScreenServices{.reader = &screenReader,
+                                              .input = [&input] { return input.current(); },
+                                              .allowed = [&screenGate] { return screenGate && screenGate->isScreenShared(); }});
 
-    // Voice: microphone → recognition → requests; replies → speech (backends built by AppController)
-    AudioCapture microphone;
-    VoicePipeline voice(&microphone);
+    // Voice: microphone → recognition → requests; replies → speech (backends built by AppController).
+    // With --hear, recordings stand in for the microphone.
+    const QStringList heard = parser.values(hearOption);
+    RecordedAudioInput *recording = nullptr;
+    std::unique_ptr<IAudioInput> microphone;
+    if (heard.isEmpty()) {
+        microphone = std::make_unique<AudioCapture>();
+    } else {
+        auto played = std::make_unique<RecordedAudioInput>();
+        recording = played.get();
+        microphone = std::move(played);
+    }
+    VoicePipeline voice(microphone.get());
+    // Whose voice it is: hands-free requests go on only in the owner's, once it is enrolled (Settings → Voice).
+    SpeakerGate speakerGate(&sherpa);
+    voice.setSpeakerGate(&speakerGate);
     registerVoiceTools(tools, &voice);
     panic.addHandler([&voice] { voice.cancel(); });
 
@@ -335,12 +493,22 @@ int main(int argc, char *argv[]) {
     MemoryStore memory;
     if (const Result<void> loaded = memory.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
     syncMemoryTools(tools, &memory, config.memory);
+    VisualMemoryStore visualMemory;
+    if (const Result<void> loaded = visualMemory.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    NotesStore notes;
+    if (const Result<void> loaded = notes.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    registerNotesTools(tools, &notes);
+    BriefingStore briefing;
+    if (const Result<void> loaded = briefing.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    HistoryStore history;
+    if (const Result<void> loaded = history.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
     SkillCatalog skills;
     syncSkillTools(tools, &skills, config.skills);
 
     // Fast path (no model) for common phrases; order = priority
     IntentRouter router([&tools](const QString &tool) { return tools.contains(tool); });
     router.add(std::make_unique<ControlIntent>());
+    router.add(std::make_unique<TaskIntent>());      // the mission board: "pause task two", "approve", "status"
     router.add(std::make_unique<MemoryIntent>());    // after the stops: "forget it" stays one
     router.add(std::make_unique<PhoneIntent>());     // before the PC's: "open youtube on my phone"
     router.add(std::make_unique<MediaIntent>());
@@ -350,8 +518,6 @@ int main(int argc, char *argv[]) {
     router.add(std::make_unique<CommandIntent>(&apps, programExists));
     router.add(std::make_unique<InputIntent>());
 
-    Agent agent(&executor, &tools);
-    agent.setMaxSteps(config.agent.maxToolRounds);
 
     AppController controller(
         AppServices{.store = &store,
@@ -359,11 +525,13 @@ int main(int argc, char *argv[]) {
                     .tools = &tools,
                     .executor = &executor,
                     .router = &router,
-                    .agent = &agent,
                     .panic = &panic,
                     .policy = &policy,
                     .voice = &voice,
                     .http = &http,
+                    .microphoneVolume = &microphoneVolume,
+                    .sherpa = &sherpa,
+                    .speakerGate = &speakerGate,
                     .context = &appContext,
                     // Typing goes to the window with the keyboard: when that is Nexa's own, it
                     // must not be done.
@@ -371,17 +539,139 @@ int main(int argc, char *argv[]) {
                     .canType = [&input] { return input.current() != nullptr; },
                     .memory = &memory,
                     .skills = &skills,
-                    .browserTarget = [&browser] { return browser.targetPhrase(); }},
+                    .browserTarget = [&browser] { return browser.targetPhrase(); },
+                    .inputLock = &inputLock,
+                    .account = &account},
         std::move(config), SystemInfo::summary());
+    screenGate = &controller;
     QObject::connect(&browser, &BrowserService::notice, &controller, &AppController::notify);
 
     // The web remote: a phone's browser talks to Nexa. Off until Settings → Remote switches it on;
     // then every request it makes goes through the controller like one typed here.
     PairingManager pairing(PairingManager::defaultPath());
     TlsIdentity tlsIdentity(TlsIdentity::defaultDirectory());
-    RemoteBridge remoteBridge(&controller, &http);
+    RemoteBridge remoteBridge(&controller, &http, &sherpa);
+    controller.setPhonePaired([&pairing] { return !pairing.devices().isEmpty(); });
     RemoteServer remote(&pairing, &remoteBridge, &tlsIdentity);
-    QObject::connect(&controller, &AppController::userMessageAccepted, &remote, &RemoteServer::onUserMessage);
+    TwilioCallService twilio;
+    const auto placePstnCall = [&twilio, &controller](const QString &reason,
+                                                      std::function<void(Result<QString>)> done) {
+        (void)reason;
+        const CallConfig &calls = controller.config().calls;
+        if (!calls.twilioEnabled || calls.userPhoneNumber.isEmpty()) {
+            done(Error{ErrorCode::NotFound,
+                       QObject::tr("Twilio phone calling is not configured yet. Open Settings → Remote → Phone Calling.")});
+            return;
+        }
+        const QString token = QString::number(QDateTime::currentMSecsSinceEpoch());
+        twilio.placeCall(calls, calls.userPhoneNumber, token, [done = std::move(done)](Result<QString> sid) {
+            if (!sid) {
+                done(sid.error());
+            } else {
+                done(QObject::tr("Calling your phone number via Twilio (SID %1).").arg(sid.value()));
+            }
+        });
+    };
+    remoteBridge.setPstnCaller(placePstnCall);
+    remoteBridge.setCallSummaryHandler([&notes, &history, &controller](const QString &title, const QString &summary,
+                                                                       const QString &transcript) {
+        if (const auto added = notes.add(u"[%1]\n%2"_s.arg(title, summary), false); !added) {
+            qCWarning(lcApp).noquote() << "call summary note save failed:" << added.error().message;
+        }
+        QList<HistoryMessage> msgs;
+        msgs.append(HistoryMessage{u"assistant"_s, summary, u"phone-call"_s});
+        if (!transcript.trimmed().isEmpty()) {
+            msgs.append(HistoryMessage{u"step"_s, transcript, u"phone-call"_s});
+        }
+        history.saveSession(title, msgs);
+        controller.notify(title + u"\n"_s + summary);
+    });
+    const auto initiatePhoneCall = [&remote, &controller, placePstnCall](const QString &reason,
+                                                                         std::function<void(Result<QString>)> done) {
+        const CallConfig &calls = controller.config().calls;
+        if (calls.inAppCallsEnabled && remote.isRunning() && remote.clientCount() > 0) {
+            const Result<QString> started = remote.initiateCall(reason);
+            if (started) {
+                done(QObject::tr("Ringing your paired phone in Nexa Phone (call %1).").arg(started.value()));
+                return;
+            }
+        }
+        if (calls.twilioEnabled && !calls.userPhoneNumber.isEmpty()) {
+            placePstnCall(reason, std::move(done));
+            return;
+        }
+        done(Error{ErrorCode::NotFound,
+                   QObject::tr("No paired phone is online and Twilio PSTN is not configured. Open Settings → Remote.")});
+    };
+    tools.add(std::make_unique<FunctionTool>(
+        ToolSpec{.name = u"call_my_phone"_s,
+                 .description =
+                     u"Call the user's phone (rings Nexa Phone / Web Remote in-app, or dials their real phone number via Twilio)."_s,
+                 .parameters = schema::object(
+                     {{u"reason"_s, schema::string(u"Optional short reason shown on the incoming call screen"_s)}}),
+                 .mutating = true,
+                 .privileged = false},
+        [initiatePhoneCall](const QJsonObject &args, ITool::Done done) {
+            initiatePhoneCall(args.value(u"reason"_s).toString().trimmed(),
+                              [done = std::move(done)](Result<QString> res) {
+                                  if (!res) {
+                                      done(res.error());
+                                  } else {
+                                      done(ToolResult{.text = res.value()});
+                                  }
+                              });
+        }));
+    // Away from home: Tailscale watched, the Cloudflare and ngrok tunnels run as Settings → Remote says (Pro / Team).
+    RemoteAccess remoteAccess(&remote);
+    remoteAccess.setEntitled(account.verifiedFeatures().awayFromHome);
+    const auto syncAwayEntitlement = [&remoteAccess, &account] {
+        remoteAccess.setEntitled(account.verifiedFeatures().awayFromHome);
+    };
+    QObject::connect(&account, &AccountManager::entitlementChanged, &remoteAccess, syncAwayEntitlement);
+    QObject::connect(&account, &AccountManager::featuresChanged, &remoteAccess, syncAwayEntitlement);
+    QObject::connect(&controller, &AppController::userMessageAccepted, &remote,
+                     [&remote](const QString &text, const QString &source, const QString &attachments) {
+                         const QString wireSource = source.startsWith(u"phone"_s) ? source : u"pc"_s;
+                         remote.onUserMessageFrom(text, wireSource, attachments);
+                     });
+    // Hardcore mode's lock and the questions tasks wait on: the phone shows them, unlocks and answers.
+    if (HardcoreMode *hardcore = controller.hardcore()) {
+        QObject::connect(hardcore, &HardcoreMode::stateChanged, &remote, [&remote, &remoteBridge] {
+            remote.onLockChanged(remoteBridge.isLocked(), remoteBridge.lockText());
+        });
+    }
+    QObject::connect(controller.mission(), &MissionControl::approvalRequested, &remote,
+                     [&remote, &controller](quint64, quint64 actionId) {
+        for (const Approval &approval : controller.mission()->approvals()) {
+            if (approval.actionId == actionId) {
+                remote.onApprovalAsked(actionId, approval.agentId, approval.tool, approval.question);
+            }
+        }
+    });
+    QObject::connect(controller.mission(), &MissionControl::approvalSettled, &remote,
+                     [&remote](quint64, quint64 actionId, bool allowed) { remote.onApprovalSettled(actionId, allowed); });
+    // Live side-by-side task completion/failure notifications pushed back into any active phone call.
+    QObject::connect(controller.mission(), &MissionControl::taskReplyFinished, &remote,
+                     [&remote, &controller](quint64 id, FinishReason reason, bool) {
+        const Task *task = controller.mission()->task(id);
+        if (!task) return;
+        const QString status = (task->state == TaskState::Done && reason == FinishReason::Stop) ? u"done"_s : u"failed"_s;
+        QString detail;
+        if (const TaskTranscript *tr = controller.mission()->transcript(id)) {
+            for (auto it = tr->events().crbegin(); it != tr->events().crend(); ++it) {
+                if (it->kind == TranscriptEvent::Kind::Delta && !it->text.trimmed().isEmpty()) {
+                    detail.prepend(it->text);
+                    if (detail.size() > 160) break;
+                }
+            }
+        }
+        remote.onBackgroundTaskUpdate(id, task->title, status, detail.trimmed());
+    });
+    QObject::connect(controller.mission(), &MissionControl::taskReplyFailed, &remote,
+                     [&remote, &controller](quint64 id, const Error &error) {
+        const Task *task = controller.mission()->task(id);
+        remote.onBackgroundTaskUpdate(id, task ? task->title : QString(), u"failed"_s, error.message);
+    });
     QObject::connect(&controller, &AppController::replyStarted, &remote, &RemoteServer::onReplyStarted);
     QObject::connect(&controller, &AppController::replyDelta, &remote, &RemoteServer::onReplyDelta);
     QObject::connect(&controller, &AppController::replyStep, &remote, &RemoteServer::onReplyStep);
@@ -404,8 +694,10 @@ int main(int argc, char *argv[]) {
                                : reason == FinishReason::Cancelled ? u"cancelled"_s
                                                                    : u"other"_s);
     });
-    const auto applyRemote = [&remote, &remoteBridge, &phone](const Config &updated) {
-        remoteBridge.applyConfig(updated);
+    const auto applyRemote = [&remote, &remoteBridge, &remoteAccess, &phone, &controller](const Config &updated) {
+        remoteBridge.applyConfig(controller.runtimeConfig());
+        remoteAccess.apply(updated.remote);
+        remote.setCallConfig(updated.calls);
         if (!updated.remote.enabled) {
             remote.stop();
             return;
@@ -418,11 +710,44 @@ int main(int argc, char *argv[]) {
     };
     applyRemote(controller.config());
 
+    // M15 Part B: Loopback-only (127.0.0.1) OpenAI-compatible HTTP proxy (off by default, no PC tools).
+    LocalApiServer localApi(&providers);
+    localApi.setConfigTransform([&account](const Config &cfg) -> Result<Config> {
+        Config copy = cfg;
+        const ProviderConfig *active = copy.active();
+        if (active && ProviderRegistry::isNexaManaged(*active) && !account.verifiedFeatures().nexaAi) {
+            return Error{ErrorCode::Unauthorized, QObject::tr("Nexa AI requires a Pro or Team plan.")};
+        }
+        for (ProviderConfig &p : copy.providers) {
+            if (ProviderRegistry::isNexaManaged(p)) {
+                p.apiKey = account.licenseToken();
+                if (p.baseUrl.isEmpty() || p.baseUrl == u"https://nexadownloadmanager.com/api/assistant/v1"_s) {
+                    p.baseUrl = account.nexaAiBaseUrl();
+                }
+            }
+        }
+        return copy;
+    });
+    const auto applyLocalApi = [&localApi, &controller](const Config &updated) {
+        if (!updated.localApi.enabled) {
+            localApi.stop();
+            return;
+        }
+        if (updated.localApi.bearerToken.trimmed().isEmpty()) {
+            Config withToken = updated;
+            withToken.localApi.bearerToken = LocalApiServer::generateBearerToken();
+            controller.updateConfig(withToken);
+            return;
+        }
+        localApi.updateConfig(updated);
+    };
+    applyLocalApi(controller.config());
+
     QObject::connect(&controller, &AppController::configChanged, &app,
-                     [applyAndroid, applyRemote, &agent, &mcp, &browser, &tools, &memory, &skills](const Config &updated) {
-                         agent.setMaxSteps(updated.agent.maxToolRounds);
+                     [applyAndroid, applyRemote, applyLocalApi, &mcp, &browser, &tools, &memory, &skills](const Config &updated) {
                          applyAndroid(updated.android);
                          applyRemote(updated);
+                         applyLocalApi(updated);
                          mcp.apply(updated.mcp.servers);
                          browser.apply(updated.browser);
                          syncMemoryTools(tools, &memory, updated.memory);
@@ -455,15 +780,115 @@ int main(int argc, char *argv[]) {
                                    .phone = &phone,
                                    .discovery = &discovery,
                                    .remote = &remote,
+                                   .remoteAccess = &remoteAccess,
                                    .pairing = &pairing,
                                    .phoneLink = &phoneLink,
                                    .mcp = &mcp,
                                    .shortcuts = &shortcuts,
                                    .browser = &browser,
                                    .memory = &memory,
-                                   .skills = &skills},
+                                   .skills = &skills,
+                                   .a11y = &a11y,
+                                   .assets = &assets,
+                                   .sherpa = &sherpa,
+                                   .voice = &voice,
+                                   .speakerGate = &speakerGate,
+                                   .microphoneSummary =
+                                       [&voice] {
+                                           const QString trouble = voice.microphoneTrouble();
+                                           return trouble.isEmpty() ? QObject::tr("fine")
+                                                                    : trouble.section(u". "_s, 0, 0) + u'.';
+                                       },
+                                   .lowerMicrophone = [&controller] { controller.lowerMicrophone(); },
+                                   .replyRunning = [&controller] { return controller.isBusy(); },
+                                   .providersChanged = [&controller] { controller.reloadProviders(); },
+                                   .account = &account,
+                                   .updater = &updater,
+                                   .notes = &notes,
+                                   .briefing = &briefing,
+                                   .history = &history,
+                                   .visualMemory = &visualMemory,
+                                   .twilio = &twilio,
+                                   .callPhone = [&controller, initiatePhoneCall] {
+                                       initiatePhoneCall(QObject::tr("Voice call from Nexa PC"),
+                                                         [&controller](Result<QString> res) {
+                                                             controller.report(res ? res.value() : res.error().message,
+                                                                               !res.isOk());
+                                                         });
+                                   },
+                                   .callPhonePstn = [&controller, placePstnCall] {
+                                       placePstnCall(QObject::tr("Direct phone call from Nexa PC"),
+                                                     [&controller](Result<QString> res) {
+                                                         controller.report(res ? res.value() : res.error().message,
+                                                                           !res.isOk());
+                                                     });
+                                   }},
                       AuditLog::defaultPath());
+    QObject::connect(&remote, &RemoteServer::callStateChanged, &window, &MainWindow::setCallActive);
     if (!runDesign.isEmpty() || !runPalette.isEmpty()) window.wear(runPalette, runDesign);
+    QString cachedAvatarSource;
+    qint64 cachedAvatarMtime = -1;
+    const auto syncRemoteTheme = [&window, &controller, &remote, &cachedAvatarSource, &cachedAvatarMtime] {
+        remote::ThemeStyle style = remoteThemeStyle(window.theme(), window.design());
+        const CharacterConfig &ch = controller.config().character;
+        style.avatarLook = ch.avatarLook.isEmpty() ? u"core"_s : ch.avatarLook;
+        style.avatarShape = ch.avatarShape.isEmpty() ? u"orb"_s : ch.avatarShape;
+        style.avatarName = ch.customName.trimmed().isEmpty() ? u"Nexa"_s : ch.customName.trimmed();
+        if (style.avatarLook == u"custom"_s && !ch.customAvatarPath.trimmed().isEmpty()) {
+            const QString path = ch.customAvatarPath.trimmed();
+            const QFileInfo fi(path);
+            const qint64 mtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : -1;
+            if (path != cachedAvatarSource || mtime != cachedAvatarMtime || remote.avatarUrl().isEmpty()) {
+                cachedAvatarSource = path;
+                cachedAvatarMtime = mtime;
+                QByteArray encoded;
+                QByteArray mime;
+                if (fi.exists()) {
+                    if (CharacterCatalog::is3dModelPath(path)) {
+                        if (NexaCoreWidget *pres = window.presence()) {
+                            QBuffer buf(&encoded);
+                            buf.open(QIODevice::WriteOnly);
+                            if (pres->snapshot(CoreMode::Idle, 512).save(&buf, "PNG")) mime = QByteArrayLiteral("image/png");
+                        }
+                    } else {
+                        QImage img(path);
+                        if (!img.isNull()) {
+                            if (img.width() > 720 || img.height() > 720) {
+                                img = img.scaled(720, 720, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                            }
+                            QBuffer buf(&encoded);
+                            buf.open(QIODevice::WriteOnly);
+                            if (img.hasAlphaChannel()) {
+                                if (img.save(&buf, "PNG")) mime = QByteArrayLiteral("image/png");
+                            } else {
+                                if (img.save(&buf, "JPEG", 85)) mime = QByteArrayLiteral("image/jpeg");
+                            }
+                        }
+                    }
+                }
+                if (!encoded.isEmpty() && !mime.isEmpty()) {
+                    remote.setAvatarImage(encoded, mime);
+                } else {
+                    remote.clearAvatarImage();
+                }
+            }
+            style.avatarUrl = remote.avatarUrl();
+        } else {
+            cachedAvatarSource.clear();
+            cachedAvatarMtime = -1;
+            remote.clearAvatarImage();
+        }
+        remote.setTheme(style);
+    };
+    syncRemoteTheme();
+    QObject::connect(&window, &MainWindow::visualChanged, &remote, syncRemoteTheme);
+    QObject::connect(&controller, &AppController::configChanged, &remote, syncRemoteTheme);
+    if (parser.isSet(sizeOption)) {
+        const QStringList parts = parser.value(sizeOption).split(u'x');
+        if (parts.size() == 2 && parts.at(0).toInt() > 0 && parts.at(1).toInt() > 0) {
+            window.resize(parts.at(0).toInt(), parts.at(1).toInt());
+        }
+    }
     window.show();
     // Nexa in the top bar where the desktop shows tray icons; then closing the window only hides
     // it, and the hotkeys, wake word and web remote keep working.
@@ -481,10 +906,12 @@ int main(int argc, char *argv[]) {
     });
 
     if (!startupWarning.isEmpty()) QMessageBox::warning(&window, QObject::tr("Nexa settings"), startupWarning);
+    if (parser.isSet(hardcoreOption)) window.setHardcore(true, false);
+    if (recording) controller.setWakeWordForced(true);     // --hear: the room is listened to, this run only
     QTimer::singleShot(0, &controller, &AppController::start);
 
-    // Scripted requests (--say, --voice-file, --ask, from this start or handed over by a later
-    // one): one step at a time, each once Nexa is idle again — reply finished and spoken.
+    // Scripted requests (--say, --voice-file, --ask, --hear, from this start or handed over by a later
+    // one): one step at a time, each once Nexa is idle again — reply finished and spoken, recording played.
     QList<std::function<void()>> steps;
     // --screenshot: once everything queued is done and Nexa is idle again, a picture of the
     // window (it also works offscreen: QT_QPA_PLATFORM=offscreen), then quit.
@@ -494,27 +921,34 @@ int main(int argc, char *argv[]) {
         if (screenshotPath.isEmpty() || screenshotTaken) return;
         screenshotTaken = true;
         QTimer::singleShot(700, &window, [&window, screenshotPath] {
+            qCInfo(lcApp) << "window" << window.size() << "smallest" << window.minimumSizeHint();
             const bool saved = window.grab().save(screenshotPath);
             qCInfo(lcApp).noquote() << (saved ? u"Saved %1"_s.arg(screenshotPath) : u"Could not save %1"_s.arg(screenshotPath));
             QCoreApplication::quit();
         });
     };
-    std::function<void()> runNext = [&controller, &voice, &steps, takeScreenshot] {
+    std::function<void()> runNext;
+    const std::function<void()> later = [&runNext] { QTimer::singleShot(250, runNext); };
+    runNext = [&controller, &voice, &steps, takeScreenshot, recording, &later] {
         if (controller.isBusy() || voice.state() != VoiceState::Idle) return;
+        if (recording && recording->playing()) return;
         if (!steps.isEmpty()) {
             steps.takeFirst()();
+            // A request answered on the spot ("share my screen") is never busy, so nothing else would call again.
+            later();
         } else {
             takeScreenshot();
         }
     };
-    const auto later = [&runNext] { QTimer::singleShot(250, runNext); };
     QObject::connect(&controller, &AppController::busyChanged, &controller, [later](bool busy) {
         if (!busy) later();
     });
     QObject::connect(&voice, &VoicePipeline::stateChanged, &controller, [later](VoiceState state) {
         if (state == VoiceState::Idle) later();
     });
-    const auto queue = [&](const QStringList &say, const QStringList &voiceFiles, const QStringList &ask, int delayMs) {
+    if (recording) QObject::connect(recording, &RecordedAudioInput::drained, &controller, later);
+    const auto queue = [&](const QStringList &say, const QStringList &voiceFiles, const QStringList &ask,
+                           const QStringList &attach, int delayMs) {
         for (const QString &text : say) steps.append([&voice, text] { voice.speak(text); });
         for (const QString &file : voiceFiles) {
             steps.append([&voice, &window, file] {
@@ -527,11 +961,66 @@ int main(int argc, char *argv[]) {
                 }
             });
         }
-        for (const QString &text : ask) steps.append([&controller, text] { controller.submit(text); });
+        QStringList files = attach;         // --attach: with the first request
+        for (const QString &text : ask) {
+            // A command about Nexa itself ("unlock", "stop everything", "pause all") acts at once: queued behind the
+            // task it is about, it would wait for that task to end.
+            if (const std::optional<IntentMatch> match = router.route(text);
+                match && (match->panic || match->control != Control::None)) {
+                QTimer::singleShot(0, &controller, [&controller, text] { controller.submit(text); });
+                continue;
+            }
+            if (files.isEmpty()) {
+                steps.append([&controller, text] { controller.submit(text); });
+                continue;
+            }
+            // Read here and now (a scripted run; the window reads them on a worker): the request follows at once,
+            // so the next step waits for it like for any other.
+            steps.append([&controller, &window, text, files = std::exchange(files, {})] {
+                QList<PreparedAttachment> prepared;
+                for (const QString &path : files) {
+                    const Result<Attachment> file = attachments::describe(path);
+                    if (!file) {
+                        QMessageBox::warning(&window, QObject::tr("Nexa"), file.error().message);
+                        continue;
+                    }
+                    prepared.append(AttachmentLoader::prepareOne(file.value(), AttachmentLoader::defaultKeepDir(),
+                                                                 QStandardPaths::findExecutable(u"soffice"_s),
+                                                                 QStandardPaths::findExecutable(u"pdftotext"_s)));
+                }
+                controller.submit(text, u"gui"_s, prepared);
+            });
+        }
         if (!steps.isEmpty()) QTimer::singleShot(delayMs, runNext);
     };
-    queue(parser.values(sayOption), parser.values(voiceFileOption), parser.values(askOption), 800);
+    queue(parser.values(sayOption), parser.values(voiceFileOption), parser.values(askOption),
+          absolutePaths(parser.values(attachOption)), 800);
+    // --hear: each recording played into the microphone, as if the room said it.
+    for (const QString &file : heard) {
+        steps.append([recording, &window, file] {
+            const Result<QByteArray> pcm = loadRecording(file);
+            if (pcm) {
+                recording->play(pcm.value());
+            } else {
+                QMessageBox::warning(&window, QObject::tr("Nexa"), QObject::tr("Cannot read %1: %2").arg(file, pcm.error().message));
+            }
+        });
+    }
+    if (!heard.isEmpty()) QTimer::singleShot(1500, runNext);
     if (steps.isEmpty() && !screenshotPath.isEmpty()) QTimer::singleShot(1500, runNext);
+    if (parser.isSet(screenshotMiniOption)) {
+        const QString miniPath = parser.value(screenshotMiniOption);
+        QTimer::singleShot(900, &window, [&window, miniPath] {
+            window.showFloating(true, false);
+            QTimer::singleShot(400, &window, [&window, miniPath] {
+                if (MiniOverlayWindow *mini = window.miniOverlay()) {
+                    const bool saved = mini->grab().save(miniPath);
+                    qCInfo(lcApp).noquote() << (saved ? u"Saved %1"_s.arg(miniPath) : u"Could not save %1"_s.arg(miniPath));
+                }
+                QCoreApplication::quit();
+            });
+        });
+    }
     if (parser.isSet(settingsShotsOption)) {
         const QString directory = parser.value(settingsShotsOption);
         // Quits once the pictures are taken: a slow start (loading a whisper model) must not cut them short.
@@ -548,8 +1037,10 @@ int main(int argc, char *argv[]) {
             for (const QJsonValue &value : message.value(key).toArray()) values.append(value.toString());
             return values;
         };
-        const QStringList say = strings(u"say"_s), voiceFiles = strings(u"voiceFile"_s), asks = strings(u"ask"_s);
+        const QStringList say = strings(u"say"_s), voiceFiles = strings(u"voiceFile"_s), asks = strings(u"ask"_s),
+                          attach = strings(u"attach"_s);
         const bool pairThePhone = message.value(u"pairPhone"_s).toBool();
+        if (message.value(u"hardcore"_s).toBool()) window.setHardcore(true, false);
         if (say.isEmpty() && voiceFiles.isEmpty() && asks.isEmpty() && !pairThePhone) {
             window.show();
             window.raise();
@@ -558,7 +1049,7 @@ int main(int argc, char *argv[]) {
         }
         if (!window.isVisible()) window.show();
         if (pairThePhone) pairPhone();
-        queue(say, voiceFiles, asks, 250);
+        queue(say, voiceFiles, asks, attach, 250);
     });
     return app.exec();
 }

@@ -747,8 +747,44 @@ double NexaCorePainter::polygonRadiusAt(double degrees, double radius, int sides
     return apothem / std::cos(theta);
 }
 
+void NexaCorePainter::paintAvatar(QPainter &p, const QRectF &rect, AvatarLook look, const QColor &primary,
+                                  const QColor &secondary, double level, double seconds, bool active,
+                                  const QPixmap &customAvatar, AvatarShape avatarShape, const AvatarMesh *customMesh,
+                                  const std::vector<AvatarMesh::ReliefPoint> *reliefCloud, double userYaw,
+                                  double userPitch) {
+    AvatarRenderParams params;
+    params.look = look;
+    params.shape = avatarShape;
+    params.primary = primary;
+    params.secondary = secondary;
+    params.level = level;
+    params.seconds = seconds;
+    params.active = active;
+    params.userYaw = userYaw;
+    params.userPitch = userPitch;
+    params.customPixmap = customAvatar.isNull() ? nullptr : &customAvatar;
+    params.customMesh = customMesh;
+    params.reliefCloud = reliefCloud;
+    AvatarRenderer::paint(p, rect, params);
+}
+
 void NexaCorePainter::paint(QPainter &p, const QRectF &rect, const CorePaint &paint, const CoreGeometry &geometry,
                             CoreNodes lit, double coreScale, std::span<const CoreLayer> layers) {
+    if (geometry.avatar != AvatarLook::Core) {
+        double level = 0.0;
+        double seconds = 0.0;
+        bool active = false;
+        for (const CoreLayer &layer : layers) {
+            level = std::max(level, layer.frame.tickSwell);
+            seconds = layer.frame.ringAngle / 5.0;
+            if (layer.mode != CoreMode::Idle && layer.mode != CoreMode::Offline) active = true;
+        }
+        const QPixmap custom = geometry.customAvatar ? *geometry.customAvatar : QPixmap{};
+        paintAvatar(p, rect, geometry.avatar, paint.accent, paint.act, level, seconds, active, custom,
+                    geometry.avatarShape, geometry.customMesh, geometry.reliefCloud, geometry.userYaw,
+                    geometry.userPitch);
+        return;
+    }
     const Geometry g = layout(rect, geometry);
     const std::unique_ptr<Shape> shape = shapeFor(g, paint, geometry);
     p.setRenderHint(QPainter::Antialiasing, true);

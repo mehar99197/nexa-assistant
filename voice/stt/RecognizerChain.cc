@@ -56,11 +56,14 @@ void RecognizerChain::cancel() {
 void RecognizerChain::attempt(size_t link, const QByteArray &pcm16k, const QString &prompt, quint64 generation) {
     links_[link]->transcribe(pcm16k, prompt, [this, link, pcm16k, prompt, generation](Result<QString> text) {
         if (generation != generation_ || !done_) return;
-        if (!text && text.error().code != ErrorCode::Cancelled && link + 1 < links_.size()) {
+        const bool emptyCloud = text.isOk() && text.value().trimmed().isEmpty() && !links_[link]->isLocal();
+        const bool failed = !text && text.error().code != ErrorCode::Cancelled;
+        if ((failed || emptyCloud) && link + 1 < links_.size()) {
             const size_t next = firstUsable(link + 1);
-            qCInfo(lcVoice) << links_[link]->name() << "failed (" << text.error().message << ") — trying"
+            const QString why = failed ? text.error().message : u"empty cloud transcript"_s;
+            qCInfo(lcVoice) << links_[link]->name() << "failed (" << why << ") — trying"
                             << links_[next]->name();
-            skipUntil_[link] = QDeadlineTimer(kSkipFailedMs);
+            if (failed) skipUntil_[link] = QDeadlineTimer(kSkipFailedMs);
             attempt(next, pcm16k, prompt, generation);
             return;
         }

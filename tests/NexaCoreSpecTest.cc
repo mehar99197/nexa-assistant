@@ -11,6 +11,7 @@
 
 #include <QImage>
 #include <QSet>
+#include <QTemporaryDir>
 #include <QTest>
 
 #include <catch2/catch_approx.hpp>
@@ -245,4 +246,37 @@ TEST_CASE("The widget paints a state in its colour, and a change cross-fades") {
     CHECK(core.mode() == CoreMode::FastPath);
     core.setMode(CoreMode::Listening);
     CHECK(core.mode() == CoreMode::Listening);
+}
+
+TEST_CASE("NexaCoreWidget renders FemaleLight, MaleHologram, and CustomImage avatars distinctly") {
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    QImage customImg(64, 64, QImage::Format_ARGB32);
+    customImg.fill(QColor(0xE1, 0x1D, 0x48));
+    const QString avatarPath = dir.filePath(u"custom-avatar.png"_s);
+    REQUIRE(customImg.save(avatarPath));
+
+    NexaCoreWidget core;
+    core.setAnimated(false);
+    const QImage orbital = core.snapshot(CoreMode::Idle, 96).toImage();
+
+    core.setAvatarLook(AvatarLook::FemaleLight);
+    const QImage female = core.snapshot(CoreMode::Idle, 96).toImage();
+
+    core.setAvatarLook(AvatarLook::MaleHologram);
+    const QImage male = core.snapshot(CoreMode::Idle, 96).toImage();
+
+    core.setCustomAvatarPath(avatarPath);
+    core.setAvatarLook(AvatarLook::CustomImage);
+    const QImage custom = core.snapshot(CoreMode::Idle, 96).toImage();
+
+    CHECK(orbital != female);
+    CHECK(female != male);
+    CHECK(custom != orbital);
+    CHECK(custom != female);
+    // Center of circularly clipped custom portrait preserves the imported magenta-red hue.
+    const QColor center = custom.pixelColor(48, 48);
+    CHECK(center.red() > 200);
+    CHECK(center.green() < 60);
+    CHECK(core.customAvatarPath() == avatarPath);
 }

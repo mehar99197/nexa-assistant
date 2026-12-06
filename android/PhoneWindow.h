@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QString>
+#include <QTimer>
 
 #include <optional>
 
@@ -14,10 +15,13 @@ class QStackedWidget;
 
 namespace nexa {
 
+class CallPage;
 class ChatPage;
+class ConnectPage;
 class PairPage;
 class PhoneSettings;
 class Recorder;
+class RingtonePlayer;
 class SpeechPlayer;
 
 // The app's one window (Mediator): it decides which page shows, turns what the client receives
@@ -49,10 +53,17 @@ private:
     void onReceived(const remote::ServerMessage &message);
     void onUnauthorized(const QString &reason);
     void onCertificateRejected(const QString &fingerprint);
+    // What the PC said of the ways to it: kept, tried in turn; its certificate taken while connected over adb.
+    void onRoutesLearned(const QList<nexa::RemoteRoute> &routes, const QString &fingerprint);
+    void useLearnedRoutes();
     void onAsk(const QString &text);
+    void onAskWithFiles(const QString &text, const QStringList &filePaths);
     void onTalkPressed();
     void onTalkReleased();
     void beginRecording();
+    void startCallListening();
+    void openConnectPage();
+    void syncConnectPage();
     void onRecorded(const QByteArray &pcm);
     void onRecordingStopped();
     void forget();
@@ -66,9 +77,21 @@ private:
     QStackedWidget *pages_{nullptr};
     PairPage *pair_{nullptr};
     ChatPage *chat_{nullptr};
+    CallPage *call_{nullptr};
+    ConnectPage *connect_{nullptr};
+    RingtonePlayer *ringtone_{nullptr};
+    QString activeCallId_;
+    QString activeVia_;
+    QString activePersonaName_;
+    QString syncedAvatarUrl_;
+    QString pendingCallSummary_;
+    int pendingCallDuration_{0};
     QString device_;
     bool wantTalk_{false};
     bool tapRecording_{false};          // a tap started it: it ends at the pause, or at the next tap
+    bool callListening_{false};         // continuous hands-free capture while on a live voice call
+    bool callSentAudio_{false};         // distinguishes submitted speech from silent timeout inside a call
+    QTimer callResumeTimer_;
     QElapsedTimer pressClock_;
     CoreMode pcMode_{CoreMode::Idle};
     CoreNodes pcNodes_{NoNode};

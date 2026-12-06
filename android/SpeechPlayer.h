@@ -20,7 +20,7 @@ public:
     ~SpeechPlayer() override;
 
     void play(const QByteArray &wav);
-    void stop();
+    void stop(bool emitFinished = true);
     bool isPlaying() const { return sink_ != nullptr; }
 
 signals:
@@ -30,7 +30,7 @@ signals:
 
 private:
     std::unique_ptr<QAudioSink> sink_;
-    QBuffer buffer_;
+    std::unique_ptr<QBuffer> buffer_;
 };
 
 } // namespace nexa

@@ -49,6 +49,17 @@ TEST_CASE("Nexa's own skills come from the resource, and a user's skill of the s
     CHECK(browsing->document.body.contains(u"browser_snapshot"_s));
     CHECK(catalog.extraFiles(*browsing).isEmpty());
 
+    const Skill *desktop = catalog.find(u"desktop-control"_s);
+    REQUIRE(desktop != nullptr);
+    CHECK(desktop->builtIn);
+    CHECK(desktop->document.body.contains(u"screen_snapshot"_s));
+    CHECK(desktop->document.body.contains(u"mouse_click"_s));
+
+    const Skill *docs = catalog.find(u"documents-and-research"_s);
+    REQUIRE(docs != nullptr);
+    CHECK(docs->builtIn);
+    CHECK(docs->document.body.contains(u"create_document"_s));
+
     writeFile(user.filePath(u"web-browsing/SKILL.md"_s), skillText(u"web-browsing"_s, u"Mine instead."_s));
     writeFile(user.filePath(u"groceries/SKILL.md"_s), skillText(u"groceries"_s, u"Orders the weekly shopping."_s));
     writeFile(user.filePath(u"groceries/list.txt"_s), "milk\n");
@@ -59,7 +70,7 @@ TEST_CASE("Nexa's own skills come from the resource, and a user's skill of the s
     REQUIRE(catalog.find(u"web-browsing"_s) != nullptr);
     CHECK_FALSE(catalog.find(u"web-browsing"_s)->builtIn);
     CHECK(catalog.find(u"web-browsing"_s)->document.description == u"Mine instead."_s);
-    CHECK(catalog.skills().size() == 2);
+    CHECK(catalog.skills().size() == 4);
     CHECK(catalog.problems().size() == 2);
     const Skill *groceries = catalog.find(u"groceries"_s);
     REQUIRE(groceries != nullptr);
@@ -110,11 +121,19 @@ TEST_CASE("Writing, copying, importing and removing the user's skills") {
     writeFile(source.filePath(u"pdf/SKILL.md"_s), skillText(u"pdf"_s, u"PDF jobs."_s));
     writeFile(source.filePath(u"pdf/scripts/fill.py"_s), "print('x')\n");
     writeFile(source.filePath(u"secret.txt"_s), "do not copy");
+#ifdef Q_OS_WIN
+    REQUIRE(QFile::link(source.filePath(u"secret.txt"_s), source.filePath(u"pdf/linked.lnk"_s)));
+    const auto imported = catalog.importFolder(source.filePath(u"pdf"_s));
+    REQUIRE(imported.isOk());
+    CHECK(QFile::exists(user.filePath(u"skills/pdf/scripts/fill.py"_s)));
+    CHECK_FALSE(QFile::exists(user.filePath(u"skills/pdf/linked.lnk"_s)));
+#else
     QFile::link(source.filePath(u"secret.txt"_s), source.filePath(u"pdf/linked.txt"_s));
     const auto imported = catalog.importFolder(source.filePath(u"pdf"_s));
     REQUIRE(imported.isOk());
     CHECK(QFile::exists(user.filePath(u"skills/pdf/scripts/fill.py"_s)));
     CHECK_FALSE(QFile::exists(user.filePath(u"skills/pdf/linked.txt"_s)));
+#endif
     CHECK_FALSE(catalog.importFolder(source.filePath(u"pdf"_s)).isOk());          // already there
     CHECK(catalog.importFolder(source.filePath(u"pdf"_s), true).isOk());          // unless replacing
     CHECK_FALSE(catalog.importFolder(source.path()).isOk());                       // no SKILL.md

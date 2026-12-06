@@ -1,0 +1,79 @@
+#pragma once
+
+#include "remote/RemoteRoutes.h"
+
+#include <QHash>
+#include <QList>
+#include <QString>
+#include <QWidget>
+
+class QCheckBox;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QPushButton;
+
+namespace nexa {
+
+// Full mobile "Connect & Call" hub (360px-friendly): lets the user select between Auto, Wi-Fi/LAN,
+// USB (adb), Tailscale, Custom Domain (Cloudflare), ngrok, and the Call System (In-App live voice
+// call, Twilio PSTN callback, or direct system phone dialer), configure call options (continuous
+// listen, side-by-side tasks, auto summary), and read/copy the latest call summary.
+class ConnectPage : public QWidget {
+    Q_OBJECT
+public:
+    struct State {
+        QString preferredRoute{QStringLiteral("auto")};
+        QString activeVia;
+        bool online{false};
+        QString primaryAddress;
+        QString fingerprint;
+        QList<RemoteRoute> learnedRoutes;
+        QString customTailscale;
+        QString customDomain;
+        QString customNgrok;
+        QString callNumber;
+        bool continuousListen{true};
+        bool parallelWork{true};
+        bool autoSummary{true};
+        QString lastSummary;
+    };
+
+    explicit ConnectPage(QWidget *parent = nullptr);
+
+    void load(const State &state);
+    void setLastSummary(const QString &summary);
+    void setConnectionStatus(bool online, const QString &via);
+
+signals:
+    void backClicked();
+    void applyConnectionRequested(const QString &preferredRoute, const QString &tailscaleUrl,
+                                  const QString &domainUrl, const QString &ngrokUrl, const QString &callNumber,
+                                  bool continuousListen, bool parallelWork, bool autoSummary);
+    void startInAppCallRequested();
+    void startPstnCallRequested();
+    void dialNumberRequested(const QString &number);
+    void summarizeNowRequested();
+
+private:
+    QString selectedRoute() const;
+    void emitApply();
+
+    QLabel *statusBanner_{nullptr};
+    QLabel *learnedLabel_{nullptr};
+    QLabel *fpLabel_{nullptr};
+    QHash<QString, QPushButton *> routeBtns_;
+    QLineEdit *tailscaleEdit_{nullptr};
+    QLineEdit *domainEdit_{nullptr};
+    QLineEdit *ngrokEdit_{nullptr};
+    QLineEdit *callNumberEdit_{nullptr};
+    QCheckBox *continuousCheck_{nullptr};
+    QCheckBox *parallelCheck_{nullptr};
+    QCheckBox *autoSummaryCheck_{nullptr};
+    QPushButton *inAppCallBtn_{nullptr};
+    QPushButton *pstnCallBtn_{nullptr};
+    QPushButton *dialBtn_{nullptr};
+    QPlainTextEdit *summaryView_{nullptr};
+};
+
+} // namespace nexa

@@ -3,14 +3,18 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(QRENCODE REQUIRED IMPORTED_TARGET libqrencode)
 
 add_library(nexa_remote STATIC
+    CallSession.h CallSession.cc
     IRemoteHost.h
+    LocalApiServer.h LocalApiServer.cc
     PairingManager.h PairingManager.cc
     QrCode.h QrCode.cc
     RemoteClient.h RemoteClient.cc
     RemoteProtocol.h RemoteProtocol.cc
+    RemoteRoutes.h RemoteRoutes.cc
     RemoteServer.h RemoteServer.cc
     RemoteSession.h RemoteSession.cc
     TlsIdentity.h TlsIdentity.cc
+    TwilioCallService.h TwilioCallService.cc
 )
 
 # The page, built in: the server hands out these files and nothing from the disk. The icon is the

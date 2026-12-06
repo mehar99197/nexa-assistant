@@ -1,17 +1,24 @@
 #include "PhoneWindow.h"
 
+#include "CallPage.h"
 #include "ChatPage.h"
+#include "ConnectPage.h"
 #include "PairPage.h"
 #include "PhoneSettings.h"
 #include "Recorder.h"
+#include "RingtonePlayer.h"
 #include "SpeechPlayer.h"
 #include "core/Logging.h"
 
 #include <QApplication>
+#include <QDesktopServices>
 #include <QMessageBox>
 #include <QPermissions>
+#include <QPixmap>
+#include <QPointer>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QUrl>
 
 using namespace Qt::StringLiterals;
 
@@ -38,38 +45,267 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     pages_ = new QStackedWidget(this);
     pair_ = new PairPage(pages_);
     chat_ = new ChatPage(pages_);
+    call_ = new CallPage(pages_);
+    connect_ = new ConnectPage(pages_);
+    ringtone_ = new RingtonePlayer(this);
     pages_->addWidget(pair_);
     pages_->addWidget(chat_);
+    pages_->addWidget(call_);
+    pages_->addWidget(connect_);
     setCentralWidget(pages_);
 
     connect(pair_, &PairPage::pairRequested, this, &PhoneWindow::onPairRequested);
     connect(chat_, &ChatPage::askRequested, this, &PhoneWindow::onAsk);
+    connect(chat_, &ChatPage::askWithFilesRequested, this, &PhoneWindow::onAskWithFiles);
     connect(chat_, &ChatPage::cancelRequested, client_, &RemoteClient::cancel);
+    connect(chat_, &ChatPage::unlockRequested, client_, &RemoteClient::unlock);
+    connect(chat_, &ChatPage::approvalAnswered, client_, &RemoteClient::answer);
     connect(chat_, &ChatPage::talkPressed, this, &PhoneWindow::onTalkPressed);
     connect(chat_, &ChatPage::talkReleased, this, &PhoneWindow::onTalkReleased);
     connect(chat_, &ChatPage::forgetRequested, this, &PhoneWindow::forget);
+    connect(chat_, &ChatPage::callRequested, this, [this] {
+        if (!client_->isOnline()) {
+            openConnectPage();
+            return;
+        }
+        client_->sendCallMode(settings_->callParallelWork(), settings_->callAutoSummary());
+        client_->startCall();
+    });
+    connect(chat_, &ChatPage::pstnCallRequested, this, [this] {
+        if (!client_->isOnline()) {
+            chat_->addMessage(ChatPage::Kind::Error, tr("Connect to your PC first to request a Twilio phone call."));
+            return;
+        }
+        client_->requestPstnCall(tr("Requested from Nexa Phone"));
+    });
+    connect(chat_, &ChatPage::connectRequested, this, &PhoneWindow::openConnectPage);
+    connect(chat_, &ChatPage::summaryRequested, this, [this] {
+        const QString last = settings_->lastCallSummary();
+        if (!last.isEmpty()) {
+            call_->showSummary(last);
+            pages_->setCurrentWidget(call_);
+        } else if (client_->isOnline()) {
+            client_->requestCallSummary();
+        } else {
+            openConnectPage();
+        }
+    });
+
+    connect(connect_, &ConnectPage::backClicked, this, [this] {
+        pages_->setCurrentWidget(settings_->isPaired() ? static_cast<QWidget *>(chat_) : static_cast<QWidget *>(pair_));
+    });
+    connect(connect_, &ConnectPage::applyConnectionRequested, this,
+            [this](const QString &preferred, const QString &ts, const QString &dom, const QString &ng,
+                   const QString &num, bool continuous, bool parallel, bool autoSum) {
+                const bool routeChanged = preferred != settings_->preferredRoute()
+                                          || ts != settings_->customTailscaleUrl()
+                                          || dom != settings_->customDomainUrl()
+                                          || ng != settings_->customNgrokUrl();
+                settings_->setPreferredRoute(preferred);
+                settings_->setCustomTailscaleUrl(ts);
+                settings_->setCustomDomainUrl(dom);
+                settings_->setCustomNgrokUrl(ng);
+                settings_->setCallPhoneNumber(num);
+                settings_->setCallContinuousListen(continuous);
+                settings_->setCallParallelWork(parallel);
+                settings_->setCallAutoSummary(autoSum);
+                useLearnedRoutes();
+                if (client_->isOnline()) {
+                    client_->sendCallMode(parallel, autoSum);
+                }
+                if (settings_->isPaired()) {
+                    if (routeChanged || !client_->isOnline()) client_->connectToNexa();
+                    pages_->setCurrentWidget(chat_);
+                }
+            });
+    connect(connect_, &ConnectPage::startInAppCallRequested, this, [this] {
+        if (!client_->isOnline()) {
+            chat_->addMessage(ChatPage::Kind::Error, tr("Connect to your PC first to start a live voice call."));
+            return;
+        }
+        client_->sendCallMode(settings_->callParallelWork(), settings_->callAutoSummary());
+        client_->startCall();
+    });
+    connect(connect_, &ConnectPage::startPstnCallRequested, this, [this] {
+        if (client_->isOnline()) client_->requestPstnCall(tr("Requested from Nexa Phone"));
+    });
+    connect(connect_, &ConnectPage::dialNumberRequested, this, [this](const QString &number) {
+        if (number.isEmpty()) return;
+        QString cleaned;
+        for (const QChar ch : number) {
+            if (ch.isDigit() || ch == u'+' || ch == u'*' || ch == u'#') cleaned.append(ch);
+        }
+        if (!cleaned.isEmpty()) QDesktopServices::openUrl(QUrl(u"tel:"_s + cleaned));
+    });
+    connect(connect_, &ConnectPage::summarizeNowRequested, this, [this] {
+        if (client_->isOnline()) client_->requestCallSummary(activeCallId_);
+    });
+
+    connect(call_, &CallPage::answerClicked, this, [this] {
+        ringtone_->stop();
+        client_->sendCallMode(settings_->callParallelWork(), settings_->callAutoSummary());
+        if (!activeCallId_.isEmpty()) client_->acceptCall(activeCallId_);
+    });
+    connect(call_, &CallPage::declineClicked, this, [this] {
+        callResumeTimer_.stop();
+        ringtone_->stop();
+        callListening_ = false;
+        const QString cid = std::exchange(activeCallId_, {});
+        if (!cid.isEmpty()) client_->declineCall(cid);
+        pages_->setCurrentWidget(chat_);
+    });
+    connect(call_, &CallPage::endClicked, this, [this] {
+        callResumeTimer_.stop();
+        ringtone_->stop();
+        callListening_ = false;
+        const QString cid = std::exchange(activeCallId_, {});
+        recorder_->discard();
+        player_->stop(false);
+        if (!cid.isEmpty()) {
+            client_->endCall(cid);
+        }
+        if (!pendingCallSummary_.isEmpty()) {
+            call_->showSummary(std::exchange(pendingCallSummary_, {}), std::exchange(pendingCallDuration_, 0));
+            pages_->setCurrentWidget(call_);
+        } else if (cid.isEmpty()) {
+            pages_->setCurrentWidget(chat_);
+        }
+    });
+    connect(call_, &CallPage::muteToggled, this, [this](bool muted) {
+        if (!activeCallId_.isEmpty()) client_->setCallMuted(activeCallId_, muted);
+        if (muted) {
+            callResumeTimer_.stop();
+            callListening_ = false;
+            recorder_->discard();
+            call_->setCallState(tr("Muted"), CoreMode::Idle);
+        } else if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_) {
+            startCallListening();
+        }
+    });
+    connect(call_, &CallPage::speakClicked, this, [this] {
+        if (activeCallId_.isEmpty()) return;
+        callResumeTimer_.stop();
+        if (recorder_->isRecording()) {
+            recorder_->stop();
+            call_->setCallState(tr("Transcribing…"), CoreMode::Transcribing);
+            return;
+        }
+        player_->stop(false);
+        if (call_->isMuted()) call_->setMuted(false);
+        startCallListening();
+    });
+    connect(call_, &CallPage::summarizeClicked, this, [this] {
+        if (!activeCallId_.isEmpty()) {
+            callResumeTimer_.stop();
+            callListening_ = false;
+            recorder_->discard();
+            call_->setCallState(tr("Summarizing call…"), CoreMode::Thinking);
+            client_->requestCallSummary(activeCallId_);
+        }
+    });
+    connect(call_, &CallPage::summaryDoneClicked, this, [this] {
+        pages_->setCurrentWidget(chat_);
+    });
 
     connect(client_, &RemoteClient::stateChanged, this, &PhoneWindow::onStateChanged);
     connect(client_, &RemoteClient::welcomed, this, &PhoneWindow::onWelcomed);
+    connect(client_, &RemoteClient::themeChanged, this, [this](const remote::ThemeStyle &style) {
+        chat_->applyRemoteTheme(style);
+        if (!style.avatarName.trimmed().isEmpty()) activePersonaName_ = style.avatarName.trimmed();
+        if (call_) {
+            if (!style.avatarLook.isEmpty()) call_->setAvatarLook(avatarLookFromId(style.avatarLook));
+            if (!style.avatarShape.isEmpty()) call_->setAvatarShape(avatarShapeFromId(style.avatarShape));
+            if (style.avatarLook != u"custom"_s) call_->setCustomAvatarPixmap({});
+        }
+        if (style.avatarLook == u"custom"_s && !style.avatarUrl.isEmpty()) {
+            if (style.avatarUrl != syncedAvatarUrl_) {
+                const QString requestedUrl = style.avatarUrl;
+                syncedAvatarUrl_ = requestedUrl;
+                QPointer<PhoneWindow> self(this);
+                client_->fetch(requestedUrl, [self, requestedUrl](Result<QByteArray> bytes) {
+                    if (!self || self->syncedAvatarUrl_ != requestedUrl) return;
+                    if (!bytes) {
+                        self->syncedAvatarUrl_.clear();
+                        return;
+                    }
+                    QPixmap pix;
+                    if (pix.loadFromData(bytes.value()) && !pix.isNull()) {
+                        self->chat_->setCustomAvatarPixmap(pix);
+                        if (self->call_) self->call_->setCustomAvatarPixmap(pix);
+                    }
+                });
+            }
+        } else {
+            syncedAvatarUrl_.clear();
+            chat_->setCustomAvatarPixmap({});
+            if (call_) call_->setCustomAvatarPixmap({});
+        }
+    });
     connect(client_, &RemoteClient::received, this, &PhoneWindow::onReceived);
     connect(client_, &RemoteClient::unauthorized, this, &PhoneWindow::onUnauthorized);
     connect(client_, &RemoteClient::certificateRejected, this, &PhoneWindow::onCertificateRejected);
+    connect(client_, &RemoteClient::routesLearned, this, &PhoneWindow::onRoutesLearned);
+    connect(client_, &RemoteClient::connectedVia, this, [this](const QString &via) {
+        activeVia_ = via;
+        // At home (adb, the Wi-Fi) it is simply connected; away, it says how.
+        const bool away = !via.isEmpty() && via != u"adb"_s && via != u"Wi-Fi"_s;
+        chat_->setStatus(away ? tr("Your PC · connected · via %1").arg(via) : tr("Your PC · connected"), ChatPage::Status::Ok);
+        if (call_) call_->setRouteLabel(via);
+        if (connect_) connect_->setConnectionStatus(true, via);
+    });
+
+    callResumeTimer_.setSingleShot(true);
+    callResumeTimer_.setInterval(350);
+    connect(&callResumeTimer_, &QTimer::timeout, this, [this] {
+        if (activeCallId_.isEmpty() || pages_->currentWidget() != call_ || call_->phase() != CallPage::Phase::Active) {
+            return;
+        }
+        if (!call_->isMuted() && settings_->callContinuousListen() && !recorder_->isRecording()
+            && !player_->isPlaying() && localMode_ != CoreMode::Transcribing && localMode_ != CoreMode::Speaking) {
+            startCallListening();
+        }
+    });
 
     connect(recorder_, &Recorder::recorded, this, &PhoneWindow::onRecorded);
     connect(recorder_, &Recorder::stopped, this, &PhoneWindow::onRecordingStopped);
-    connect(recorder_, &Recorder::level, chat_, &ChatPage::setLevel);
+    connect(recorder_, &Recorder::level, this, [this](double lvl) {
+        if (pages_->currentWidget() == call_ && call_) {
+            call_->setLevel(lvl);
+        } else {
+            chat_->setLevel(lvl);
+        }
+    });
     connect(recorder_, &Recorder::failed, this, [this](const QString &reason) {
+        callResumeTimer_.stop();
         tapRecording_ = false;
+        callListening_ = false;
         chat_->setRecording(false);
+        if (call_) call_->setRecording(false);
         setLocalMode(std::nullopt);
         chat_->addMessage(ChatPage::Kind::Error, reason);
     });
-    connect(player_, &SpeechPlayer::started, this, [this] { setLocalMode(CoreMode::Speaking); });
+    connect(player_, &SpeechPlayer::started, this, [this] {
+        callResumeTimer_.stop();
+        setLocalMode(CoreMode::Speaking);
+    });
     connect(player_, &SpeechPlayer::finished, this, [this] {
         if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
+        if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_ && call_->phase() == CallPage::Phase::Active) {
+            client_->sendCallAudioDone(activeCallId_);
+            if (!call_->isMuted() && settings_->callContinuousListen()) {
+                callResumeTimer_.start(250);
+            } else {
+                call_->setCallState(call_->isMuted() ? tr("Muted") : tr("Tap Speak to talk"), CoreMode::Idle);
+            }
+        }
     });
     connect(player_, &SpeechPlayer::failed, this, [this](const QString &reason) {
+        if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
         chat_->addMessage(ChatPage::Kind::Error, reason);
+        if (!activeCallId_.isEmpty() && pages_->currentWidget() == call_ && call_->phase() == CallPage::Phase::Active) {
+            client_->sendCallAudioDone(activeCallId_);
+            if (!call_->isMuted() && settings_->callContinuousListen()) callResumeTimer_.start(350);
+        }
     });
 }
 
@@ -91,8 +327,68 @@ void PhoneWindow::start() {
     client_->setEndpoint(endpoint);
     client_->setPinnedFingerprint(settings_->fingerprint());
     client_->setToken(settings_->token());
+    useLearnedRoutes();
     pages_->setCurrentWidget(chat_);
     client_->connectToNexa();
+}
+
+void PhoneWindow::useLearnedRoutes() {
+    QList<RemoteEndpoint> ways;
+    const auto addCustom = [&ways](const QString &raw, const QString &via, bool isTunnel) {
+        if (raw.trimmed().isEmpty()) return;
+        if (std::optional<RemoteEndpoint> ep = RemoteEndpoint::parse(raw)) {
+            ep->via = via;
+            ep->tunnel = isTunnel;
+            ways.append(*ep);
+        }
+    };
+    // User-saved custom route URLs on the phone work even before the PC broadcasts them.
+    addCustom(settings_->customTailscaleUrl(), u"Tailscale"_s, false);
+    addCustom(settings_->customDomainUrl(), u"Cloudflare"_s, true);
+    addCustom(settings_->customNgrokUrl(), u"ngrok"_s, true);
+    for (const RemoteRoute &route : settings_->routes()) {
+        if (const std::optional<RemoteEndpoint> way = RemoteEndpoint::fromRoute(route)) ways.append(*way);
+    }
+    client_->setPreferredRoute(settings_->preferredRoute());
+    client_->setAlternates(ways);
+}
+
+void PhoneWindow::syncConnectPage() {
+    if (!connect_) return;
+    ConnectPage::State st;
+    st.preferredRoute = settings_->preferredRoute();
+    st.activeVia = activeVia_;
+    st.online = client_->isOnline();
+    const RemoteEndpoint ep = settings_->endpoint();
+    if (ep.isValid()) st.primaryAddress = ep.url();
+    st.fingerprint = settings_->fingerprint();
+    st.learnedRoutes = settings_->routes();
+    st.customTailscale = settings_->customTailscaleUrl();
+    st.customDomain = settings_->customDomainUrl();
+    st.customNgrok = settings_->customNgrokUrl();
+    st.callNumber = settings_->callPhoneNumber();
+    st.continuousListen = settings_->callContinuousListen();
+    st.parallelWork = settings_->callParallelWork();
+    st.autoSummary = settings_->callAutoSummary();
+    st.lastSummary = settings_->lastCallSummary();
+    connect_->load(st);
+}
+
+void PhoneWindow::openConnectPage() {
+    syncConnectPage();
+    pages_->setCurrentWidget(connect_);
+}
+
+void PhoneWindow::onRoutesLearned(const QList<RemoteRoute> &routes, const QString &fingerprint) {
+    if (!routes.isEmpty()) settings_->setRoutes(routes);
+    // Nexa's own certificate, for the direct ways (Tailscale, the Wi-Fi): taken only while connected over adb — the
+    // phone's own loopback, which no one on a network or at a tunnel stands in — and only if none is trusted yet.
+    if (!fingerprint.isEmpty() && settings_->fingerprint().isEmpty() && !client_->endpointInUse().tls) {
+        settings_->setFingerprint(fingerprint);
+        client_->setPinnedFingerprint(fingerprint);
+        qWarning().noquote() << "nexa routes: took the PC's certificate over adb";
+    }
+    useLearnedRoutes();
 }
 
 void PhoneWindow::pairWith(const QString &address, const QString &code, const QString &name) {
@@ -126,18 +422,20 @@ void PhoneWindow::onPairRequested(const QString &address, const QString &code, c
 // Nexa's certificate is its own, so no authority vouches for it: the user does, once, by comparing
 // the fingerprint with the one Settings → Remote shows. The same fingerprint again needs no asking.
 void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &code, const QString &name) {
-    client_->probe([this, endpoint, code, name](Result<RemoteClient::Certificate> probed) {
+    QPointer<PhoneWindow> self(this);
+    client_->probe([self, endpoint, code, name](Result<RemoteClient::Certificate> probed) {
+        if (!self) return;
         if (!probed) {
-            showPairPage(tr("Nexa could not be reached at %1: %2").arg(endpoint.host, probed.error().message));
+            self->showPairPage(tr("Nexa could not be reached at %1: %2").arg(endpoint.host, probed.error().message));
             return;
         }
         const RemoteClient::Certificate &certificate = probed.value();
-        if (certificate.trusted || certificate.fingerprint == settings_->fingerprint()) {
-            client_->setPinnedFingerprint(certificate.fingerprint);
-            pairNow(endpoint, code, name);
+        if (certificate.trusted || certificate.fingerprint == self->settings_->fingerprint()) {
+            self->client_->setPinnedFingerprint(certificate.fingerprint);
+            self->pairNow(endpoint, code, name);
             return;
         }
-        QMessageBox ask(this);
+        QMessageBox ask(self);
         ask.setIcon(QMessageBox::Question);
         ask.setWindowTitle(tr("Is this your Nexa?"));
         ask.setText(tr("Nexa at %1 shows this certificate:").arg(endpoint.host));
@@ -147,29 +445,32 @@ void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &
         QPushButton *trust = ask.addButton(tr("They match — trust it"), QMessageBox::AcceptRole);
         ask.addButton(QMessageBox::Cancel);
         ask.exec();
+        if (!self) return;
         if (ask.clickedButton() != trust) {
-            showPairPage();
+            self->showPairPage();
             return;
         }
-        client_->setPinnedFingerprint(certificate.fingerprint);
-        pairNow(endpoint, code, name);
+        self->client_->setPinnedFingerprint(certificate.fingerprint);
+        self->pairNow(endpoint, code, name);
     });
 }
 
 void PhoneWindow::pairNow(const RemoteEndpoint &endpoint, const QString &code, const QString &name) {
     qWarning().noquote() << "nexa pairing: asking" << endpoint.url(u"/api/pair"_s);
-    client_->pair(code, name, [this, endpoint](Result<QString> token) {
+    QPointer<PhoneWindow> self(this);
+    client_->pair(code, name, [self, endpoint](Result<QString> token) {
+        if (!self) return;
         if (!token) {
-            showPairPage(token.error().message);
+            self->showPairPage(token.error().message);
             return;
         }
         qWarning().noquote() << "nexa pairing: paired with" << endpoint.host;
-        settings_->save(endpoint, token.value(), client_->pinnedFingerprint());
-        pair_->setBusy(false);
-        pair_->setError({});
-        chat_->clear();
-        pages_->setCurrentWidget(chat_);
-        client_->connectToNexa();
+        self->settings_->save(endpoint, token.value(), self->client_->pinnedFingerprint());
+        self->pair_->setBusy(false);
+        self->pair_->setError({});
+        self->chat_->clear();
+        self->pages_->setCurrentWidget(self->chat_);
+        self->client_->connectToNexa();
     });
 }
 
@@ -183,9 +484,11 @@ void PhoneWindow::onStateChanged(RemoteClient::State state, const QString &detai
         break;
     case RemoteClient::State::Waiting:
         chat_->setStatus(detail, ChatPage::Status::Warn);
+        if (connect_) connect_->setConnectionStatus(false, activeVia_);
         break;
     case RemoteClient::State::Offline:
         chat_->setStatus(detail.isEmpty() ? tr("offline") : detail, ChatPage::Status::Warn);
+        if (connect_) connect_->setConnectionStatus(false, activeVia_);
         break;
     }
     showCore();
@@ -193,11 +496,17 @@ void PhoneWindow::onStateChanged(RemoteClient::State state, const QString &detai
 
 void PhoneWindow::onWelcomed(const QString &device, bool voice, bool busy, const QString &mode) {
     device_ = device;
-    chat_->setStatus(tr("Your PC · connected · %1").arg(device), ChatPage::Status::Ok);
+    // The phone's own name (as it was paired) says nothing here; the pill keeps to what the phone is connected to.
+    chat_->setStatus(tr("Your PC · connected"), ChatPage::Status::Ok);
     chat_->setVoiceAvailable(voice);
+    // The PC sends its lock and what waits right after the welcome: whatever was shown before is out of date.
+    chat_->setLocked(false, {});
+    chat_->clearApprovals();
     chat_->setBusy(busy);
     pcMode_ = coreModeFromKey(mode).value_or(busy ? CoreMode::Thinking : CoreMode::Idle);
     pcNodes_ = NoNode;
+    client_->sendCallMode(settings_->callParallelWork(), settings_->callAutoSummary());
+    if (connect_) connect_->setConnectionStatus(true, activeVia_);
     showCore();
 }
 
@@ -206,7 +515,8 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
     switch (message.type) {
     case Type::Accepted:
         chat_->endReply();
-        chat_->addMessage(message.source == u"pc"_s ? ChatPage::Kind::FromPc : ChatPage::Kind::User, message.text);
+        chat_->addMessage(message.source == u"pc"_s ? ChatPage::Kind::FromPc : ChatPage::Kind::User,
+                          message.text, message.attachments);
         break;
     case Type::Delta:
         chat_->appendReply(message.text);
@@ -227,11 +537,14 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         chat_->addMessage(ChatPage::Kind::Heard, u"“%1”"_s.arg(message.text));
         if (localMode_ == CoreMode::Transcribing) setLocalMode(std::nullopt);
         break;
-    case Type::Speech:
-        client_->fetch(message.url, [this](Result<QByteArray> wav) {
-            if (wav) player_->play(wav.value());
+    case Type::Speech: {
+        QPointer<PhoneWindow> self(this);
+        client_->fetch(message.url, [self](Result<QByteArray> wav) {
+            if (!self) return;
+            if (wav) self->player_->play(wav.value());
         });
         break;
+    }
     case Type::Busy:
         chat_->setBusy(message.busy);
         break;
@@ -244,8 +557,94 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         chat_->addMessage(ChatPage::Kind::Error, message.text);
         if (localMode_ == CoreMode::Transcribing) setLocalMode(std::nullopt);
         break;
+    case Type::Lock:
+        chat_->setLocked(message.locked, message.text);
+        break;
+    case Type::Approval:
+        chat_->addApproval(message.id, message.agent, message.tool, message.text);
+        break;
+    case Type::Settled:
+        chat_->settleApproval(message.id);
+        break;
+    case Type::CallIncoming:
+        activeCallId_ = message.callId;
+        call_->showIncoming(message.caller.isEmpty()
+                                ? (activePersonaName_.isEmpty() ? tr("Nexa") : activePersonaName_)
+                                : message.caller,
+                            message.reason);
+        pages_->setCurrentWidget(call_);
+        ringtone_->start();
+        break;
+    case Type::CallAccepted:
+        ringtone_->stop();
+        activeCallId_ = message.callId;
+        pendingCallSummary_.clear();
+        pendingCallDuration_ = 0;
+        call_->showActive(activePersonaName_.isEmpty() ? tr("Nexa") : activePersonaName_, activeVia_);
+        pages_->setCurrentWidget(call_);
+        if (!call_->isMuted() && settings_->callContinuousListen()) {
+            startCallListening();
+        } else {
+            call_->setCallState(tr("Tap Speak to talk"), CoreMode::Idle);
+        }
+        break;
+    case Type::CallEnded:
+        callResumeTimer_.stop();
+        ringtone_->stop();
+        callListening_ = false;
+        activeCallId_.clear();
+        recorder_->discard();
+        player_->stop(false);
+        if (!pendingCallSummary_.isEmpty()) {
+            call_->showSummary(std::exchange(pendingCallSummary_, {}), std::exchange(pendingCallDuration_, 0));
+            pages_->setCurrentWidget(call_);
+        } else {
+            pages_->setCurrentWidget(chat_);
+        }
+        break;
+    case Type::CallState:
+        if (pages_->currentWidget() == call_ && call_->phase() == CallPage::Phase::Active) {
+            const QString s = message.callState;
+            const CoreMode m = s == u"speaking"_s  ? CoreMode::Speaking
+                             : s == u"thinking"_s  ? CoreMode::Thinking
+                             : s == u"listening"_s ? CoreMode::Listening
+                                                   : CoreMode::Idle;
+            call_->setCallState(s == u"listening"_s ? tr("Listening…")
+                              : s == u"thinking"_s  ? tr("Thinking…")
+                              : s == u"speaking"_s  ? tr("Speaking…")
+                              : s.isEmpty()         ? tr("Connected")
+                                                    : s,
+                                m);
+            if (s == u"listening"_s && !call_->isMuted() && settings_->callContinuousListen()
+                && !recorder_->isRecording() && localMode_ != CoreMode::Speaking) {
+                startCallListening();
+            }
+        }
+        break;
+    case Type::CallTranscript:
+        if (call_) call_->setCaption(message.source, message.text);
+        break;
+    case Type::CallTask:
+        if (call_) call_->upsertTask(message.id, message.title, message.status, message.text);
+        break;
+    case Type::CallSummary:
+        if (!message.summary.trimmed().isEmpty()) {
+            settings_->setLastCallSummary(message.summary);
+            if (connect_) connect_->setLastSummary(message.summary);
+            chat_->addMessage(ChatPage::Kind::Nexa, message.summary);
+            if (!activeCallId_.isEmpty()) {
+                pendingCallSummary_ = message.summary;
+                pendingCallDuration_ = message.durationSec;
+            } else if (pages_->currentWidget() == connect_ || pages_->currentWidget() == call_) {
+                call_->showSummary(message.summary, message.durationSec);
+                pages_->setCurrentWidget(call_);
+            }
+        }
+        break;
     case Type::Welcome:
     case Type::Pong:
+    case Type::Routes:      // the client says them (routesLearned)
+    case Type::Theme:       // handled by RemoteClient::themeChanged
         break;
     }
 }
@@ -264,6 +663,13 @@ void PhoneWindow::onCertificateRejected(const QString &fingerprint) {
 
 void PhoneWindow::onAsk(const QString &text) {
     if (!client_->ask(text)) chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
+}
+
+void PhoneWindow::onAskWithFiles(const QString &text, const QStringList &filePaths) {
+    QPointer<PhoneWindow> self(this);
+    client_->uploadAsk(text, filePaths, [self](Result<void> res) {
+        if (self && !res) self->chat_->addMessage(ChatPage::Kind::Error, res.error().message);
+    });
 }
 
 void PhoneWindow::onTalkPressed() {
@@ -296,14 +702,51 @@ void PhoneWindow::onTalkPressed() {
     beginRecording();
 }
 
+void PhoneWindow::startCallListening() {
+    if (activeCallId_.isEmpty() || !call_ || call_->isMuted() || call_->phase() != CallPage::Phase::Active) return;
+    if (recorder_->isRecording()) return;
+    callListening_ = true;
+#if QT_CONFIG(permissions)
+    QMicrophonePermission microphone;
+    switch (qApp->checkPermission(microphone)) {
+    case Qt::PermissionStatus::Undetermined:
+        qApp->requestPermission(microphone, this, [this](const QPermission &permission) {
+            if (permission.status() == Qt::PermissionStatus::Granted) {
+                beginRecording();
+            } else {
+                callListening_ = false;
+                call_->setCallState(tr("Mic permission denied"), CoreMode::Offline);
+            }
+        });
+        return;
+    case Qt::PermissionStatus::Denied:
+        callListening_ = false;
+        call_->setCallState(tr("Allow microphone in Settings"), CoreMode::Offline);
+        return;
+    case Qt::PermissionStatus::Granted:
+        break;
+    }
+#endif
+    beginRecording();
+}
+
 void PhoneWindow::beginRecording() {
-    // The button was let go while the permission was being asked for — unless that was a tap.
-    if (!wantTalk_ && !tapRecording_) return;
-    player_->stop();        // talking over a reply cuts it, as on the PC
+    // The button was let go while the permission was being asked for — unless that was a tap or an active call.
+    if (!wantTalk_ && !tapRecording_ && !callListening_) return;
+    callResumeTimer_.stop();
+    callSentAudio_ = false;
+    player_->stop(false);   // cut reply silently without re-entering startCallListening()
     recorder_->start();
-    if (!recorder_->isRecording()) return;
-    if (tapRecording_) recorder_->setStopOnSilence(true);
+    if (!recorder_->isRecording()) {
+        callListening_ = false;
+        return;
+    }
+    if (tapRecording_ || callListening_) recorder_->setStopOnSilence(true);
     chat_->setRecording(true);
+    if (call_ && callListening_) {
+        call_->setRecording(true);
+        call_->setCallState(tr("Listening…"), CoreMode::Listening);
+    }
     chat_->setStatus(tr("listening…"), ChatPage::Status::Recording);
     setLocalMode(CoreMode::Listening);
 }
@@ -324,7 +767,9 @@ void PhoneWindow::onTalkReleased() {
 }
 
 void PhoneWindow::onRecorded(const QByteArray &pcm) {
+    callSentAudio_ = !activeCallId_.isEmpty();
     if (!client_->askAloud(pcm)) {
+        callSentAudio_ = false;
         chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
         return;
     }
@@ -332,10 +777,20 @@ void PhoneWindow::onRecorded(const QByteArray &pcm) {
 }
 
 void PhoneWindow::onRecordingStopped() {
+    const bool wasCall = callListening_;
+    const bool sent = std::exchange(callSentAudio_, false);
     tapRecording_ = false;
+    callListening_ = false;
     chat_->setRecording(false);
+    if (call_) call_->setRecording(false);
     if (localMode_ == CoreMode::Listening) setLocalMode(std::nullopt);
     onStateChanged(client_->state(), device_);
+    // Silent timeout during a live hands-free call: gently re-arm mic without tight looping.
+    if (wasCall && !sent && !activeCallId_.isEmpty() && pages_->currentWidget() == call_
+        && call_->phase() == CallPage::Phase::Active && !call_->isMuted() && settings_->callContinuousListen()
+        && !player_->isPlaying()) {
+        callResumeTimer_.start(450);
+    }
 }
 
 void PhoneWindow::forget() {
@@ -355,15 +810,19 @@ void PhoneWindow::showCore() {
     const bool online = client_->isOnline();
     const CoreMode mode = !online ? CoreMode::Offline : localMode_.value_or(pcMode_);
     const CoreNodes nodes = online && !localMode_ ? pcNodes_ : NoNode;
+    // The phone's own listening, recognising and reading aloud say what to do here; the PC's say it is the PC.
+    const bool mine = localMode_.has_value();
     QString hint;
     switch (mode) {
     case CoreMode::Idle: hint = tr("Say a request, or type one."); break;
-    case CoreMode::WakeWord: hint = tr("The PC is listening for “Hey Nexa”."); break;
-    case CoreMode::Listening: hint = tapRecording_ ? tr("Tap again, or pause, to send.") : tr("Let go to send."); break;
-    case CoreMode::Transcribing: hint = tr("Recognising what you said…"); break;
+    case CoreMode::WakeWord: hint = tr("The PC is listening for its name."); break;
+    case CoreMode::Listening:
+        hint = !mine ? tr("The PC is listening.") : tapRecording_ ? tr("Tap again, or pause, to send.") : tr("Let go to send.");
+        break;
+    case CoreMode::Transcribing: hint = mine ? tr("Recognising what you said…") : tr("The PC is recognising what it heard…"); break;
     case CoreMode::Thinking: hint = tr("Nexa is writing a reply…"); break;
     case CoreMode::Acting: hint = tr("Running tools on the PC…"); break;
-    case CoreMode::Speaking: hint = tr("Reading the reply aloud."); break;
+    case CoreMode::Speaking: hint = mine ? tr("Reading the reply aloud.") : tr("The PC is reading the reply aloud."); break;
     case CoreMode::FastPath: hint = tr("Done directly, without the model."); break;
     case CoreMode::Offline: hint = online ? tr("The PC cannot reach its AI provider.") : tr("Not connected to the PC."); break;
     }

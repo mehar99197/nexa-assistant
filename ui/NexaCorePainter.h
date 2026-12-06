@@ -1,8 +1,10 @@
 #pragma once
 
+#include "ui/AvatarRenderer.h"
 #include "ui/NexaCoreSpec.h"
 
 #include <QColor>
+#include <QPixmap>
 #include <QPointF>
 #include <QRectF>
 
@@ -29,6 +31,13 @@ struct CoreGeometry {
     bool nodes{true};       // the four satellites on the dotted ring
     bool labels{false};     // their names (the presence has room for them, the button does not)
     CoreShape shape{CoreShape::Ring};
+    AvatarLook avatar{AvatarLook::Core};
+    AvatarShape avatarShape{AvatarShape::Orb};
+    const QPixmap *customAvatar{nullptr};  // optional user-imported portrait when avatar == CustomImage
+    const AvatarMesh *customMesh{nullptr}; // optional user-imported .obj/.stl/.glb 3D mesh
+    const std::vector<AvatarMesh::ReliefPoint> *reliefCloud{nullptr};
+    double userYaw{0.0};
+    double userPitch{0.0};
 };
 
 // One state's moving parts at some opacity; two of them overlap during a cross-fade.
@@ -56,6 +65,14 @@ public:
     static void paintNodeIcon(QPainter &p, CoreNode node, const QPointF &centre, double size, const QColor &colour);
     // A colour turned around the hue circle (the Aurora style), saturation and lightness kept.
     static QColor shiftedHue(const QColor &colour, double degrees);
+    // Procedural 3D character avatars (Naruto, Itachi, Minato, Superman, Ninja, Ironman, Hacker, FemaleLight,
+    // MaleHologram) or a user-imported 3D-shaped portrait / .obj/.stl/.glb mesh (CustomImage).
+    static void paintAvatar(QPainter &p, const QRectF &rect, AvatarLook look, const QColor &primary,
+                            const QColor &secondary, double level, double seconds, bool active,
+                            const QPixmap &customAvatar = {}, AvatarShape avatarShape = AvatarShape::Orb,
+                            const AvatarMesh *customMesh = nullptr,
+                            const std::vector<AvatarMesh::ReliefPoint> *reliefCloud = nullptr,
+                            double userYaw = 0.0, double userPitch = 0.0);
 };
 
 } // namespace nexa

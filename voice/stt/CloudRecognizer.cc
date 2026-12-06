@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QNetworkReply>
 #include <QRegularExpression>
 #include <QUrl>
@@ -35,7 +36,7 @@ QString unwrap(QString text) {
                                           QRegularExpression::CaseInsensitiveOption);
     text = text.trimmed();
     text.remove(label);
-    for (const QStringView pair : {u"\"\""_sv, u"“”"_sv, u"``"_sv, u"''"_sv}) {
+    for (const QStringView pair : {QStringView(u"\"\""), QStringView(u"“”"), QStringView(u"``"), QStringView(u"''")}) {
         if (text.size() >= 2 && text.front() == pair[0] && text.back() == pair[1]) text = text.mid(1, text.size() - 2);
     }
     return text.trimmed();
@@ -111,10 +112,22 @@ Result<QString> CloudRecognizer::parseChatReply(const QByteArray &body) {
         return Error{ErrorCode::Parse, message.isEmpty() ? u"The model returned no transcript."_s : message};
     }
     const QJsonValue content = choices.first().toObject().value(u"message"_s).toObject().value(u"content"_s);
-    if (content.isString()) return unwrap(content.toString());
-    QString text;
-    for (const QJsonValue &part : content.toArray()) text += part.toObject().value(u"text"_s).toString();
-    return unwrap(text);
+    QString out;
+    if (content.isString()) {
+        out = unwrap(content.toString());
+    } else {
+        QString text;
+        for (const QJsonValue &part : content.toArray()) text += part.toObject().value(u"text"_s).toString();
+        out = unwrap(text);
+    }
+    // Text-only relays sometimes answer with an apology instead of a 4xx when sent input_audio.
+    static const QRegularExpression audioRefusal(
+        uR"(\b(?:cannot|can't|unable to|do not|don't)\s+(?:hear|listen|process|transcribe|access|receive|accept|read|play)\s+(?:the\s+)?(?:audio|voice|sound|recording|speech)\b)"_s,
+        QRegularExpression::CaseInsensitiveOption);
+    if (audioRefusal.match(out).hasMatch()) {
+        return Error{ErrorCode::NotSupported, u"The cloud model does not support audio transcription."_s};
+    }
+    return out;
 }
 
 void CloudRecognizer::transcribe(const QByteArray &pcm16k, const QString &prompt, Done done) {

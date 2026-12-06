@@ -32,11 +32,35 @@ SynthesizedSpeech::SynthesizedSpeech(std::vector<std::unique_ptr<ISpeechSynthesi
 SynthesizedSpeech::~SynthesizedSpeech() {
     ++generation_;
     for (const auto &link : chain_) link->cancel();
+    if (fallback_) {
+        fallback_->disconnect(this);
+        fallback_->stop();
+    }
+}
+
+void SynthesizedSpeech::setFallback(std::unique_ptr<ITextToSpeech> fallback) {
+    if (fallback_) fallback_->disconnect(this);
+    fallback_ = std::move(fallback);
+    if (!fallback_) return;
+    fallback_->setParent(this);
+    connect(fallback_.get(), &ITextToSpeech::started, this, [this] {
+        if (speaking_) emit started();
+    });
+    connect(fallback_.get(), &ITextToSpeech::finished, this, [this] {
+        fallbackActive_ = false;
+        checkDone();
+    });
+    connect(fallback_.get(), &ITextToSpeech::failed, this, [this](const Error &error) {
+        fallbackActive_ = false;
+        emit failed(error);
+        checkDone();
+    });
 }
 
 QString SynthesizedSpeech::name() const {
     QStringList names;
     for (const auto &link : chain_) names.append(link->name());
+    if (fallback_) names.append(fallback_->name());
     return names.join(u" → "_s);
 }
 
@@ -55,8 +79,10 @@ void SynthesizedSpeech::stop() {
     ++generation_;
     sentences_.clear();
     speaking_ = false;
+    fallbackActive_ = false;
     for (const auto &link : chain_) link->cancel();
     player_.stop();
+    if (fallback_) fallback_->stop();
 }
 
 void SynthesizedSpeech::requestAhead() {
@@ -97,6 +123,17 @@ void SynthesizedSpeech::deliver(quint64 id, size_t link, Result<PcmAudio> clip) 
             request(id, next);
             return;
         }
+        if (fallback_) {
+            qCInfo(lcVoice) << chain_[link]->name() << "failed (" << clip.error().message << ") — falling back to"
+                            << fallback_->name();
+            skipUntil_[link] = QDeadlineTimer(kSkipFailedMs);
+            const QString sentenceText = found->text;
+            sentences_.erase(found);
+            fallbackActive_ = true;
+            fallback_->speak(sentenceText);
+            requestAhead();
+            return;
+        }
         emit failed(clip.error());
     }
     found->clip = std::move(clip);
@@ -114,7 +151,7 @@ void SynthesizedSpeech::playReady() {
 }
 
 void SynthesizedSpeech::checkDone() {
-    if (!speaking_ || !sentences_.empty() || player_.isPlaying()) return;
+    if (!speaking_ || !sentences_.empty() || player_.isPlaying() || fallbackActive_) return;
     speaking_ = false;
     emit finished();
 }

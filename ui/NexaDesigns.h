@@ -9,46 +9,42 @@
 
 namespace nexa {
 
-// How the window is arranged.
+// Mission Control window layouts: the 4 Stonic-inspired Mission Control HUD themes plus the multi-agent room.
 enum class WindowLayout {
-    Studio,     // the design as drawn: header beside the chat, Actions on the right
-    Focus,      // one centred column, the core large above it, Actions hidden until asked
-    Console,    // a terminal: no header, the core in the status line, Actions as a bottom pane
-    Sidebar,    // the core and the state in a column on the left, Actions beside it
-    Orb,        // voice first: a huge core in the middle, the state in large type
-    Dashboard,  // every part a card
-    Bottom,     // the header as a band, Actions along the bottom
+    Halo,           // Default: Your World + Globe left, Wired PCB Core Stage center, Voice/Notes/History/Missions right
+    Nebula,         // Compact icon rail + ambient plasma core stage + telemetry panel
+    Pulse,          // Calm full-bleed voice stage + 4-card bottom dock + collapsible drawer
+    Eclipse,        // Mirrored obsidian command deck (Voice/History left, Core Stage center, Your World right)
+    MissionControl, // Multi-agent control room: Agents rail | Core card & Mission board | Live activity stream
 };
-inline constexpr int kWindowLayoutCount = 7;
+inline constexpr int kWindowLayoutCount = 5;
 
 // What the transcript draws around what you said.
 enum class BubbleStyle { Bubbles, Lines, Cards };
 
 enum class FontFace { Sans, Mono, Serif };
 
-// A design: one of the looks Nexa can wear — a layout, a core shape and its motion, the corners,
-// the type, the transcript's shape — drawn in a palette of its own (any other palette fits it).
+// A Mission Control design: layout, core shape & motion, corners, typography, and paired palette.
 struct DesignSpec {
-    QString id;             // "console"
-    QString name;           // "Console"
+    QString id;             // "halo", "nebula", "pulse", "eclipse", "agents"
+    QString name;           // "Halo"
     QString blurb;          // one line for the gallery
-    WindowLayout layout{WindowLayout::Studio};
+    WindowLayout layout{WindowLayout::Halo};
     CoreShape shape{CoreShape::Ring};
     CoreStyle motion{CoreStyle::Classic};
-    BubbleStyle bubbles{BubbleStyle::Bubbles};
+    BubbleStyle bubbles{BubbleStyle::Cards};
     FontFace font{FontFace::Sans};
     int fontPoints{0};      // added to the system's size
-    int radius{10};         // the corners, in pixels
+    int radius{12};         // the corners, in pixels
     QString palette;        // the ui.theme setting the design was drawn in
 };
 
-// The catalogue of designs (Registry). NexaThemes holds the palettes; a design is the shape of
-// everything else, and the two combine freely.
+// The catalogue of Mission Control designs. Legacy ids ("studio", "mission", etc.) resolve to Halo.
 class NexaDesigns {
 public:
     static const QList<DesignSpec> &all();
     static std::optional<DesignSpec> find(const QString &id);
-    static DesignSpec resolve(const QString &id);          // unknown → Studio
+    static DesignSpec resolve(const QString &id);          // unknown / legacy → Halo
     static QString layoutName(WindowLayout layout);
     static QString fontFamily(FontFace face);               // what the stylesheet asks for
 };

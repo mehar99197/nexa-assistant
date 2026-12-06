@@ -34,7 +34,78 @@ const state = {
   pcNodes: [],
   localMode: null,      // what this phone itself is doing (recording, waiting, playing)
   speaking: null,       // the <audio> reading a reply
+  files: [],            // queued File objects for /api/upload
+  callId: null,
+  callMuted: false,
+  endingCall: false,
+  callStartedAt: 0,
+  callTimer: null,
+  callTasks: new Map(),
+  pendingSummary: null,
+  pendingSummarySec: 0,
+  routes: [],
+  optContinuous: localStorage.getItem('nexa.call.continuous') !== 'false',
+  optParallel: localStorage.getItem('nexa.call.parallel') !== 'false',
+  optSummary: localStorage.getItem('nexa.call.summary') !== 'false',
 };
+
+const COLOR_VARS = {
+  ground: '--ground',
+  panel: '--panel',
+  panelRaised: '--panel2',
+  line: '--line',
+  text: '--text',
+  muted: '--muted',
+  idle: '--nx-idle',
+  wake: '--nx-wake',
+  listen: '--nx-listen',
+  stt: '--nx-stt',
+  think: '--nx-think',
+  act: '--nx-act',
+  speak: '--nx-speak',
+  fast: '--nx-fast',
+  error: '--nx-error',
+  onAccent: '--on-accent',
+};
+
+function applyTheme(theme) {
+  if (!theme || typeof theme !== 'object') return;
+  const root = document.documentElement;
+  for (const [key, cssVar] of Object.entries(COLOR_VARS)) {
+    if (typeof theme[key] === 'string' && theme[key]) root.style.setProperty(cssVar, theme[key]);
+  }
+  if (Number.isFinite(theme.radius)) root.style.setProperty('--radius', `${Math.max(0, theme.radius)}px`);
+  if (typeof theme.ground === 'string' && theme.ground) {
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', theme.ground);
+  }
+  for (const cls of ['design-bubbles', 'design-lines', 'design-cards', 'font-sans', 'font-mono', 'font-serif']) {
+    document.body.classList.remove(cls);
+  }
+  if (theme.bubbleStyle === 'lines' || theme.bubbleStyle === 'cards' || theme.bubbleStyle === 'bubbles') {
+    document.body.classList.add(`design-${theme.bubbleStyle}`);
+  }
+  if (theme.fontFace === 'mono' || theme.fontFace === 'serif' || theme.fontFace === 'sans') {
+    document.body.classList.add(`font-${theme.fontFace}`);
+  }
+  const avatarUrl = (typeof theme.avatarUrl === 'string' && theme.avatarUrl.startsWith('/avatar/')) ? theme.avatarUrl : '';
+  const isFull = theme.avatarShape === 'full';
+  for (const id of ['core', 'call-core']) {
+    const el = $(id);
+    if (!el) continue;
+    if (avatarUrl) {
+      el.classList.add('has-avatar');
+      el.classList.toggle('avatar-full', isFull);
+      el.style.backgroundImage = `url("${avatarUrl}")`;
+    } else {
+      el.classList.remove('has-avatar', 'avatar-full');
+      el.style.backgroundImage = '';
+    }
+  }
+  if (typeof theme.avatarName === 'string' && theme.avatarName.trim() && $('call-title')) {
+    $('call-title').textContent = theme.avatarName.trim();
+  }
+}
 
 function show(view) {
   $('pair').hidden = view !== 'pair';
@@ -170,7 +241,7 @@ function paintCore(container, mode, nodes) {
 
 const WORDS = {
   idle: ['Ready', 'Say a request, or type one.'],
-  wake: ['Wake word on', 'The PC is listening for “Hey Nexa”.'],
+  wake: ['Wake word on', 'The PC is listening for its name.'],
   listen: ['Listening', 'Let go to send.'],
   stt: ['Transcribing', 'Recognising what you said…'],
   think: ['Thinking', 'Nexa is writing a reply…'],
@@ -290,10 +361,16 @@ setInterval(() => send({ t: 'ping' }), 25000);
 
 // ---------------------------------------------------------------- the conversation
 
-function addMessage(kind, text) {
+function addMessage(kind, text, attachments = '') {
   const item = document.createElement('li');
   item.className = kind;
   item.textContent = text;
+  if (attachments) {
+    const att = document.createElement('span');
+    att.className = 'attach-line';
+    att.textContent = `📎 ${attachments}`;
+    item.append(att);
+  }
   $('messages').append(item);
   $('chat').classList.add('has-messages');
   item.scrollIntoView({ block: 'end' });
@@ -315,6 +392,250 @@ function addMeta(who, detail, right) {
   return item;
 }
 
+// ---------------------------------------------------------------- hardcore mode and the questions tasks wait on
+
+// While a hardcore task runs, the PC's keyboard and mouse are locked: this phone is one of the ways to end it.
+function showLock(locked, text) {
+  $('lock-bar').hidden = !locked;
+  $('lock-text').textContent = text || "Your PC's keyboard and mouse are locked.";
+  $('unlock').disabled = false;
+}
+
+$('unlock').addEventListener('click', () => {
+  if (send({ t: 'unlock' })) $('unlock').disabled = true;
+});
+function fmtDur(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function startCallClock() {
+  stopCallClock();
+  state.callStartedAt = Date.now();
+  $('call-timer').textContent = '00:00';
+  state.callTimer = setInterval(() => {
+    $('call-timer').textContent = fmtDur((Date.now() - state.callStartedAt) / 1000);
+  }, 500);
+}
+
+function stopCallClock() {
+  if (state.callTimer) {
+    clearInterval(state.callTimer);
+    state.callTimer = null;
+  }
+}
+
+function syncCallModeToServer() {
+  send({ t: 'call_mode', parallelWork: state.optParallel, autoSummary: state.optSummary });
+}
+
+function beginCallListening() {
+  if (!state.callId || state.endingCall || state.callMuted || !state.voice || state.recorder || state.speaking) return;
+  state.wantTalk = false;
+  state.tapMode = true;
+  $('call-sub').textContent = 'Listening…';
+  $('call-speak').textContent = 'Send';
+  paintCore($('call-core'), 'listen', ['voice']);
+  startTalking();
+}
+
+function showCallSummaryCard(summary, sec = 0) {
+  stopCallClock();
+  $('call-timer').textContent = 'ENDED';
+  $('call-live-body').hidden = true;
+  $('call-incoming-actions').hidden = true;
+  $('call-active-actions').hidden = true;
+  $('call-summary-meta').textContent = sec > 0 ? `Saved to phone & PC · Duration ${fmtDur(sec)}` : 'Saved call recap';
+  $('call-summary-text').textContent = summary || 'No summary recorded yet.';
+  $('call-summary-box').hidden = false;
+  $('call-overlay').hidden = false;
+}
+
+function renderRoutesModal() {
+  const list = $('routes-list');
+  list.replaceChildren();
+  const routes = state.routes || [];
+  if (routes.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'routes-label';
+    p.textContent = `Current: ${window.location.origin} (enable Tailscale / Cloudflare / ngrok in PC Settings → Remote)`;
+    list.append(p);
+  } else {
+    for (const r of routes) {
+      if (!r || typeof r.url !== 'string' || !/^https?:\/\//i.test(r.url)) continue;
+      const a = document.createElement('a');
+      a.href = r.url;
+      a.textContent = `${(r.kind || 'route').toUpperCase()} — ${r.url}`;
+      list.append(a);
+    }
+  }
+  $('rt-tailscale').value = localStorage.getItem('nexa.rt.tailscale') || '';
+  $('rt-domain').value = localStorage.getItem('nexa.rt.domain') || '';
+  $('rt-ngrok').value = localStorage.getItem('nexa.rt.ngrok') || '';
+  $('opt-continuous').checked = state.optContinuous;
+  $('opt-parallel').checked = state.optParallel;
+  $('opt-summary').checked = state.optSummary;
+}
+
+function saveRoutesInputs() {
+  localStorage.setItem('nexa.rt.tailscale', $('rt-tailscale').value.trim());
+  localStorage.setItem('nexa.rt.domain', $('rt-domain').value.trim());
+  localStorage.setItem('nexa.rt.ngrok', $('rt-ngrok').value.trim());
+  state.optContinuous = $('opt-continuous').checked;
+  state.optParallel = $('opt-parallel').checked;
+  state.optSummary = $('opt-summary').checked;
+  localStorage.setItem('nexa.call.continuous', String(state.optContinuous));
+  localStorage.setItem('nexa.call.parallel', String(state.optParallel));
+  localStorage.setItem('nexa.call.summary', String(state.optSummary));
+  syncCallModeToServer();
+}
+
+function jumpToUrl(raw) {
+  saveRoutesInputs();
+  const url = (raw || '').trim();
+  if (!url) return;
+  const full = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  try {
+    const parsed = new URL(full);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') window.location.href = parsed.toString();
+  } catch { /* ignore invalid url */ }
+}
+
+$('routes-btn').addEventListener('click', () => {
+  renderRoutesModal();
+  $('routes-overlay').hidden = false;
+});
+$('status').addEventListener('click', () => {
+  renderRoutesModal();
+  $('routes-overlay').hidden = false;
+});
+$('routes-close').addEventListener('click', () => {
+  saveRoutesInputs();
+  $('routes-overlay').hidden = true;
+});
+$('go-tailscale').addEventListener('click', () => jumpToUrl($('rt-tailscale').value));
+$('go-domain').addEventListener('click', () => jumpToUrl($('rt-domain').value));
+$('go-ngrok').addEventListener('click', () => jumpToUrl($('rt-ngrok').value));
+$('rt-call-inapp').addEventListener('click', () => {
+  saveRoutesInputs();
+  $('routes-overlay').hidden = true;
+  if (!state.voice) {
+    addMessage('error', 'Live microphone voice needs HTTPS (or localhost over adb) and speech recognition on your PC.');
+    return;
+  }
+  send({ t: 'call_start' });
+});
+$('rt-last-summary').addEventListener('click', () => {
+  $('routes-overlay').hidden = true;
+  const last = localStorage.getItem('nexa.call.lastSummary');
+  if (last) showCallSummaryCard(last, 0);
+  else send({ t: 'call_summary_request' });
+});
+
+$('call-btn').addEventListener('click', () => {
+  if (!state.voice) {
+    renderRoutesModal();
+    $('routes-overlay').hidden = false;
+    return;
+  }
+  syncCallModeToServer();
+  send({ t: 'call_start' });
+});
+$('call-answer').addEventListener('click', () => {
+  syncCallModeToServer();
+  if (state.callId) send({ t: 'call_accept', callId: state.callId });
+});
+$('call-decline').addEventListener('click', () => {
+  if (state.callId) send({ t: 'call_decline', callId: state.callId });
+  state.callId = null;
+  stopCallClock();
+  $('call-overlay').hidden = true;
+});
+$('call-end').addEventListener('click', () => {
+  state.endingCall = true;
+  stopTalking(true);
+  if (state.speaking) { state.speaking.pause(); state.speaking = null; }
+  if (state.callId) send({ t: 'call_end', callId: state.callId });
+  else { state.endingCall = false; $('call-overlay').hidden = true; }
+});
+$('call-mute').addEventListener('click', () => {
+  if (!state.callId) return;
+  state.callMuted = !state.callMuted;
+  $('call-mute').textContent = state.callMuted ? 'Unmute' : 'Mute';
+  send({ t: 'call_mute', callId: state.callId, muted: state.callMuted });
+  if (state.callMuted) {
+    stopTalking(true);
+    $('call-sub').textContent = 'Muted';
+    $('call-speak').textContent = 'Speak';
+    paintCore($('call-core'), 'idle', []);
+  } else if (state.optContinuous) {
+    beginCallListening();
+  }
+});
+$('call-speak').addEventListener('click', () => {
+  if (!state.callId) return;
+  if (state.recorder) {
+    stopTalking(false);
+    $('call-speak').textContent = 'Speak';
+    $('call-sub').textContent = 'Transcribing…';
+    paintCore($('call-core'), 'stt', ['voice']);
+    return;
+  }
+  if (state.speaking) { state.speaking.pause(); state.speaking = null; }
+  state.callMuted = false;
+  $('call-mute').textContent = 'Mute';
+  beginCallListening();
+});
+$('call-recap').addEventListener('click', () => {
+  if (!state.callId) return;
+  stopTalking(true);
+  $('call-sub').textContent = 'Summarizing call…';
+  paintCore($('call-core'), 'think', []);
+  send({ t: 'call_summary_request', callId: state.callId });
+});
+$('call-summary-copy').addEventListener('click', () => {
+  const txt = $('call-summary-text').textContent || '';
+  if (navigator.clipboard && txt) navigator.clipboard.writeText(txt).catch(() => {});
+});
+$('call-summary-close').addEventListener('click', () => {
+  $('call-summary-box').hidden = true;
+  $('call-overlay').hidden = true;
+});
+
+// One card per question, answered once; the PC says when it was settled (here, on the PC, or on another phone).
+function addApproval(message) {
+  const id = Number(message.id);
+  if (!Number.isSafeInteger(id) || id < 1 || document.querySelector(`#approvals li[data-id="${id}"]`)) return;
+  const card = document.createElement('li');
+  card.className = 'approval';
+  card.dataset.id = String(id);
+  const title = document.createElement('p');
+  title.className = 'approval-title';
+  title.textContent = `${message.agent || 'A task'} needs you · ${message.tool || ''}`;
+  const question = document.createElement('p');
+  question.textContent = message.text || '';
+  const row = document.createElement('div');
+  row.className = 'approval-buttons';
+  for (const [label, allow] of [['Approve', true], ['Deny', false]]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.className = allow ? 'primary' : '';
+    button.addEventListener('click', () => {
+      if (!send({ t: 'answer', id, allow })) return;
+      for (const other of row.querySelectorAll('button')) other.disabled = true;
+    });
+    row.append(button);
+  }
+  card.append(title, question, row);
+  $('approvals').append(card);
+}
+
+function settleApproval(id) {
+  const card = document.querySelector(`#approvals li[data-id="${Number(id)}"]`);
+  if (card) card.remove();
+}
+
 function setBusy(busy) {
   state.busy = busy;
   $('send').setAttribute('aria-label', busy ? 'Stop' : 'Send');
@@ -327,10 +648,129 @@ function handle(message) {
       state.retry = 0;
       state.voice = Boolean(message.voice) && Boolean(navigator.mediaDevices && window.AudioWorkletNode);
       $('talk-row').hidden = !state.voice;
+      $('call-btn').hidden = false;
+      if (Array.isArray(message.routes)) state.routes = message.routes;
+      syncCallModeToServer();
       setBusy(Boolean(message.busy));
       setStatus('Your PC · connected', 'ok');
       $('status').title = message.device;
       setPcMode(message.mode || (message.busy ? 'think' : 'idle'));
+      if (message.theme) applyTheme(message.theme);
+      // The PC sends the lock and what waits right after this, so whatever was shown before is out of date.
+      showLock(false);
+      $('approvals').replaceChildren();
+      break;
+    case 'theme':
+      if (message.theme) applyTheme(message.theme);
+      break;
+    case 'routes':
+      if (Array.isArray(message.routes)) state.routes = message.routes;
+      if (!$('routes-overlay').hidden) renderRoutesModal();
+      break;
+    case 'lock':
+      showLock(Boolean(message.locked), message.text);
+      break;
+    case 'approval':
+      addApproval(message);
+      break;
+    case 'settled':
+      settleApproval(message.id);
+      break;
+    case 'call_incoming':
+      state.callId = message.callId || '';
+      state.pendingSummary = null;
+      $('call-timer').textContent = 'RINGING';
+      $('call-title').textContent = message.caller || 'Nexa Assistant';
+      $('call-sub').textContent = message.reason || 'Incoming voice call…';
+      $('call-caption').hidden = true;
+      $('call-tasks-wrap').hidden = true;
+      $('call-summary-box').hidden = true;
+      $('call-live-body').hidden = false;
+      $('call-incoming-actions').hidden = false;
+      $('call-active-actions').hidden = true;
+      paintCore($('call-core'), 'wake', ['voice']);
+      $('call-overlay').hidden = false;
+      break;
+    case 'call_accepted':
+      state.callId = message.callId || state.callId || '';
+      state.callMuted = false;
+      state.endingCall = false;
+      state.callTasks.clear();
+      state.pendingSummary = null;
+      $('call-tasks').replaceChildren();
+      $('call-tasks-wrap').hidden = true;
+      $('call-caption').textContent = 'Talk naturally — ask for any task and I will run it side-by-side.';
+      $('call-caption').hidden = false;
+      $('call-summary-box').hidden = true;
+      $('call-live-body').hidden = false;
+      $('call-mute').textContent = 'Mute';
+      $('call-incoming-actions').hidden = true;
+      $('call-active-actions').hidden = false;
+      $('call-overlay').hidden = false;
+      startCallClock();
+      if (state.optContinuous) beginCallListening();
+      else $('call-sub').textContent = 'Tap Speak to talk';
+      break;
+    case 'call_state':
+      if (state.callId && !$('call-overlay').hidden && message.state) {
+        const s = message.state;
+        $('call-sub').textContent = s.charAt(0).toUpperCase() + s.slice(1) + '…';
+        paintCore($('call-core'), s === 'speaking' ? 'speak' : s === 'thinking' ? 'think' : s === 'listening' ? 'listen' : 'idle', ['voice']);
+        if (s === 'listening' && state.optContinuous && !state.callMuted && !state.recorder && !state.speaking) {
+          beginCallListening();
+        }
+      }
+      break;
+    case 'call_transcript':
+      if (message.text) {
+        const who = message.source === 'user' ? 'You' : message.source === 'system' ? 'Task' : 'Nexa';
+        $('call-caption').textContent = `${who}: ${message.text}`;
+        $('call-caption').hidden = false;
+      }
+      break;
+    case 'call_task': {
+      const id = String(message.id || '');
+      if (!id) break;
+      const icon = message.status === 'done' ? '✓' : message.status === 'failed' ? '✗' : '⏳';
+      const detail = message.text ? ` — ${message.text}` : '';
+      let li = state.callTasks.get(id);
+      if (!li) {
+        li = document.createElement('li');
+        state.callTasks.set(id, li);
+        $('call-tasks').append(li);
+      }
+      li.textContent = `${icon} ${message.title || 'Task'}${detail}`;
+      $('call-tasks-title').textContent = `SIDE-BY-SIDE TASKS (${state.callTasks.size})`;
+      $('call-tasks-wrap').hidden = false;
+      break;
+    }
+    case 'call_summary':
+      if (message.summary) {
+        localStorage.setItem('nexa.call.lastSummary', message.summary);
+        addMessage('nexa', message.summary);
+        if (state.callId) {
+          state.pendingSummary = message.summary;
+          state.pendingSummarySec = Number(message.durationSec) || 0;
+        } else {
+          showCallSummaryCard(message.summary, Number(message.durationSec) || 0);
+        }
+      }
+      break;
+    case 'call_ended':
+      state.endingCall = true;
+      stopTalking(true);
+      if (state.speaking) { state.speaking.pause(); state.speaking = null; }
+      stopCallClock();
+      state.callId = null;
+      state.endingCall = false;
+      if (state.pendingSummary) {
+        const sum = state.pendingSummary;
+        const sec = state.pendingSummarySec;
+        state.pendingSummary = null;
+        showCallSummaryCard(sum, sec);
+      } else {
+        $('call-overlay').hidden = true;
+      }
       break;
     case 'state':
       setPcMode(message.mode, Array.isArray(message.nodes) ? message.nodes : []);
@@ -339,7 +779,7 @@ function handle(message) {
       state.reply = null;
       const fromPc = message.source === 'pc';
       addMeta('You', fromPc ? 'PC' : message.source === 'phone-voice' ? 'voice' : '', true);
-      addMessage(fromPc ? 'user from-pc' : 'user', message.text);
+      addMessage(fromPc ? 'user from-pc' : 'user', message.text, message.attachments || '');
       state.replyMeta = addMeta('Nexa', '', false);
       break;
     }
@@ -395,22 +835,101 @@ function playSpeech(url) {
     if (state.speaking !== audio) return;
     state.speaking = null;
     if (state.localMode === 'speak') setLocalMode(null);
+    if (state.callId) {
+      send({ t: 'call_audio_done', callId: state.callId });
+      if (state.optContinuous && !state.callMuted) {
+        setTimeout(() => beginCallListening(), 250);
+      } else {
+        $('call-sub').textContent = state.callMuted ? 'Muted' : 'Tap Speak to talk';
+        $('call-speak').textContent = 'Speak';
+      }
+    }
   };
   audio.onended = done;
   audio.onerror = done;
   audio.play().then(() => setLocalMode('speak')).catch(done);
 }
 
-// ---------------------------------------------------------------- asking
+// ---------------------------------------------------------------- asking & attachments
 
-$('ask').addEventListener('submit', (event) => {
+function renderFileChips() {
+  const host = $('file-chips');
+  host.replaceChildren();
+  host.hidden = state.files.length === 0;
+  for (let i = 0; i < state.files.length; i++) {
+    const file = state.files[i];
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'file-chip';
+    chip.textContent = `📎 ${file.name} ×`;
+    chip.addEventListener('click', () => {
+      state.files.splice(i, 1);
+      renderFileChips();
+    });
+    host.append(chip);
+  }
+}
+
+$('attach').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', (event) => {
+  const picked = Array.from(event.target.files || []);
+  for (const file of picked) {
+    if (state.files.length >= 8) break;
+    if (file.size > 8 * 1024 * 1024) {
+      addMessage('error', `${file.name} exceeds the 8 MB limit.`);
+      continue;
+    }
+    state.files.push(file);
+  }
+  event.target.value = '';
+  renderFileChips();
+});
+
+function bytesToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+$('ask').addEventListener('submit', async (event) => {
   event.preventDefault();
   if (state.busy) {
     send({ t: 'cancel' });
     return;
   }
   const text = $('text').value.trim();
-  if (!text) return;
+  const files = state.files.slice();
+  if (!text && files.length === 0) return;
+
+  if (files.length > 0) {
+    try {
+      const encoded = [];
+      for (const file of files) {
+        const buf = await file.arrayBuffer();
+        encoded.push({ name: file.name, data: bytesToBase64(buf) });
+      }
+      const res = await fetch('/api/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${state.token || ''}`,
+        },
+        body: JSON.stringify({ text, files: encoded }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || `Upload failed (${res.status}).`);
+      $('text').value = '';
+      state.files = [];
+      renderFileChips();
+    } catch (error) {
+      addMessage('error', error.message || 'Upload failed.');
+    }
+    return;
+  }
+
   if (send({ t: 'text', text })) {
     $('text').value = '';
   } else {
@@ -507,12 +1026,20 @@ function stopTalking(discard = false) {
   for (const id of ['core', 'talk-core']) $(id).style.setProperty('--level', '0');
   if (discard) {
     setLocalMode(null);
+    if (state.callId && state.optContinuous && !state.callMuted && !state.speaking) {
+      setTimeout(() => beginCallListening(), 350);
+    } else if (state.callId) {
+      $('call-speak').textContent = 'Speak';
+    }
     return;
   }
 
   const pcm = toInt16(downsample(merge(recorder.chunks, recorder.length), rate, TARGET_RATE));
   if (pcm.length < TARGET_RATE / 4) {        // a tap, not speech
     setLocalMode(null);
+    if (state.callId && state.optContinuous && !state.callMuted && !state.speaking) {
+      setTimeout(() => beginCallListening(), 350);
+    }
     return;
   }
   if (!state.socket || state.socket.readyState !== WebSocket.OPEN) {
@@ -522,6 +1049,11 @@ function stopTalking(discard = false) {
   }
   state.socket.send(pcm.buffer);
   setLocalMode('stt');
+  if (state.callId) {
+    $('call-speak').textContent = 'Speak';
+    $('call-sub').textContent = 'Transcribing…';
+    paintCore($('call-core'), 'stt', ['voice']);
+  }
 }
 
 function merge(chunks, length) {
@@ -595,7 +1127,7 @@ talk.addEventListener('contextmenu', (event) => event.preventDefault());
 
 // ---------------------------------------------------------------- start
 
-for (const [id, nodes] of [['core', true], ['pair-core', true], ['talk-core', false], ['brand-core', false]]) {
+for (const [id, nodes] of [['core', true], ['pair-core', true], ['talk-core', false], ['brand-core', false], ['call-core', false]]) {
   buildCore($(id), { nodes });
 }
 paintCore($('pair-core'), 'idle', []);
