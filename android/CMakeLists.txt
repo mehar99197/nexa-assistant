@@ -87,9 +87,12 @@ if(ANDROID)
         QT_ANDROID_MIN_SDK_VERSION 28
         QT_ANDROID_TARGET_SDK_VERSION 35
     )
-    # Only what it does: reach Nexa, and hear the user while Talk is held.
-    qt_add_android_permission(nexa-phone NAME android.permission.INTERNET)
-    qt_add_android_permission(nexa-phone NAME android.permission.RECORD_AUDIO)
+    # Only what it does: reach Nexa, and hear the user while Talk / live Call is active.
+    # Also declared in manifest/AndroidManifest.xml for Qt 6.8 compatibility (qt_add_android_permission is Qt 6.10+).
+    if(COMMAND qt_add_android_permission)
+        qt_add_android_permission(nexa-phone NAME android.permission.INTERNET)
+        qt_add_android_permission(nexa-phone NAME android.permission.RECORD_AUDIO)
+    endif()
 
     # TLS. Qt for Android ships its OpenSSL plugin but not OpenSSL: the APK has to carry libcrypto_3.so
     # and libssl_3.so for the ABI, which the plugin loads by exactly those names. Without them the app
