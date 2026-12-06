@@ -371,7 +371,7 @@ jobs:
           set -euo pipefail
           NEXA_VERSION="$(sed -n 's/^.*VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
           export QT_VERSION="${{ env.QT_VERSION }}"
-          export QT_HOST_PATH="${{ runner.temp }}/qt-host/${{ env.QT_VERSION }}/gcc_64"
+          export QT_HOST_PATH="${QT_ROOT_DIR:-${{ runner.temp }}/qt-host/Qt/${{ env.QT_VERSION }}/gcc_64}"
           export QT_ANDROID="${{ runner.temp }}/qt-android/${{ env.QT_VERSION }}/android_arm64_v8a"
           export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
