@@ -29,6 +29,17 @@ public:
     virtual bool isAvailable() const = 0;
     virtual bool isAccessibilityEnabled() const = 0;
     virtual bool isSpeechRecognitionAvailable() const = 0;
+    virtual bool hasApp(const QString &query) const {
+        Q_UNUSED(query);
+        return true;
+    }
+    virtual void syncAssistantConfig(const QString &baseUrl, const QString &apiKey, const QString &model,
+                                     bool speakReplies) {
+        Q_UNUSED(baseUrl);
+        Q_UNUSED(apiKey);
+        Q_UNUSED(model);
+        Q_UNUSED(speakReplies);
+    }
 
     virtual PhoneActionResult openApp(const QString &query) = 0;
     virtual PhoneActionResult listApps(const QString &filter = {}) = 0;
@@ -62,6 +73,9 @@ public:
     bool isAvailable() const override;
     bool isAccessibilityEnabled() const override;
     bool isSpeechRecognitionAvailable() const override;
+    bool hasApp(const QString &query) const override;
+    void syncAssistantConfig(const QString &baseUrl, const QString &apiKey, const QString &model,
+                             bool speakReplies) override;
 
     PhoneActionResult openApp(const QString &query) override;
     PhoneActionResult listApps(const QString &filter = {}) override;

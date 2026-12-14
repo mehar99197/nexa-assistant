@@ -115,7 +115,6 @@ PhoneAssistant::LocalCommandOutcome PhoneAssistant::tryLocalCommand(const QStrin
     if (trimmed.isEmpty()) return {};
     const QString lower = trimmed.toLower();
     if (explicitlyTargetsPc(lower)) return {};
-    if (pcOnline && !explicitlyTargetsPhone(lower)) return {};
 
     // Strip wake/filler words ("hey nexa, please ...") for local command parsing.
     static const QRegularExpression filler(
@@ -133,13 +132,13 @@ PhoneAssistant::LocalCommandOutcome PhoneAssistant::tryLocalCommand(const QStrin
         return {true, res.ok, u"%1 — %2"_s.arg(toolName, res.message), res.message};
     };
 
-    // 1. Flashlight / Torch
+    // 1. Flashlight / Torch (English + Roman Urdu)
     static const QRegularExpression torchOn(
         u"^(?:(?:turn|switch)\\s+(?:on\\s+(?:the\\s+)?(?:flashlight|torch)|(?:the\\s+)?(?:flashlight|torch)\\s+on)|"
-        "(?:flashlight|torch)\\s+on)$"_s);
+        "(?:flashlight|torch)\\s+(?:on|on\\s+karo|jalao|jalo|chala\\s+do|start\\s+karo))$ "_s.trimmed());
     static const QRegularExpression torchOff(
         u"^(?:(?:turn|switch)\\s+(?:off\\s+(?:the\\s+)?(?:flashlight|torch)|(?:the\\s+)?(?:flashlight|torch)\\s+off)|"
-        "(?:flashlight|torch)\\s+off)$"_s);
+        "(?:flashlight|torch)\\s+(?:off|off\\s+karo|band\\s+karo|bujhao))$ "_s.trimmed());
     if (torchOn.match(norm).hasMatch()) return finish(u"phone_flashlight"_s, bridge_->setFlashlight(true));
     if (torchOff.match(norm).hasMatch()) return finish(u"phone_flashlight"_s, bridge_->setFlashlight(false));
 
@@ -188,9 +187,11 @@ PhoneAssistant::LocalCommandOutcome PhoneAssistant::tryLocalCommand(const QStrin
         return finish(u"phone_volume"_s, bridge_->setVolume(stream, qBound(0, m.captured(2).toInt(), 100), 0, 0));
     }
     static const QRegularExpression volStep(
-        u"^(?:turn\\s+)?(?:the\\s+)?(?:volume\\s+(up|down)|(up|down)\\s+(?:the\\s+)?volume|louder|quieter)$"_s);
+        u"^(?:turn\\s+)?(?:the\\s+)?(?:volume\\s+(up|down|barhao|zyada\\s+karo|kam\\s+karo)|(up|down)\\s+(?:the\\s+)?volume|awaz\\s+(barhao|kam\\s+karo)|louder|quieter)$"_s);
     if (const QRegularExpressionMatch m = volStep.match(norm); m.hasMatch()) {
-        const bool up = m.captured(1) == u"up"_s || m.captured(2) == u"up"_s || norm == u"louder"_s;
+        const QString g1 = m.captured(1), g2 = m.captured(2), g3 = m.captured(3);
+        const bool up = g1 == u"up"_s || g1 == u"barhao"_s || g1.startsWith(u"zyada"_s)
+                        || g2 == u"up"_s || g3 == u"barhao"_s || norm == u"louder"_s;
         return finish(u"phone_volume"_s, bridge_->setVolume(u"music"_s, -1, up ? 1 : -1, 0));
     }
     static const QRegularExpression muteRx(u"^(mute|unmute)(?:\\s+(?:the\\s+)?(?:phone|volume|audio|sound))?$"_s);
@@ -209,10 +210,19 @@ PhoneAssistant::LocalCommandOutcome PhoneAssistant::tryLocalCommand(const QStrin
         return finish(u"phone_media"_s, bridge_->mediaControl(act));
     }
 
-    // 7. Phone calls
-    static const QRegularExpression callRx(u"^(?:call|dial|ring)\\s+(\\+?\\d[\\d\\s\\-().]{2,20}\\d)$"_s);
-    if (const QRegularExpressionMatch m = callRx.match(norm); m.hasMatch()) {
-        return finish(u"phone_call"_s, bridge_->placeCall(m.captured(1).trimmed(), true));
+    // 7. Phone calls (phone number or contact name, English + Roman Urdu)
+    static const QRegularExpression callRx(u"^(?:call|dial|ring)\\s+(.+)$"_s, QRegularExpression::CaseInsensitiveOption);
+    if (const QRegularExpressionMatch m = callRx.match(rawCmd); m.hasMatch()) {
+        const QString who = m.captured(1).trimmed();
+        if (!who.isEmpty() && !who.contains(u" my phone"_s, Qt::CaseInsensitive)) {
+            return finish(u"phone_call"_s, bridge_->placeCall(who, true));
+        }
+    }
+    static const QRegularExpression callUrduRx(u"^(.+?)\\s+ko\\s+call\\s+(?:karo|lagao)$"_s,
+                                               QRegularExpression::CaseInsensitiveOption);
+    if (const QRegularExpressionMatch m = callUrduRx.match(rawCmd); m.hasMatch()) {
+        const QString who = m.captured(1).trimmed();
+        if (!who.isEmpty()) return finish(u"phone_call"_s, bridge_->placeCall(who, true));
     }
 
     // 8. WhatsApp / SMS messaging
@@ -229,24 +239,29 @@ PhoneAssistant::LocalCommandOutcome PhoneAssistant::tryLocalCommand(const QStrin
         return finish(u"phone_send_message"_s, bridge_->sendMessage(u"sms"_s, m.captured(1).trimmed(), m.captured(2).trimmed()));
     }
 
-    // 9. Global navigation & Accessibility screen control
+    // 9. Global navigation & Accessibility screen control (English + Roman Urdu)
     static const QRegularExpression globalRx(
-        u"^(?:(?:go|press)\\s+)?(home|back|recents|recent\\s+apps|notifications|quick\\s+settings|lock\\s+(?:phone|screen)|take\\s+(?:a\\s+)?screenshot)$"_s);
+        u"^(?:(?:go|press)\\s+)?(home|back|recents|recent\\s+apps|notifications|quick\\s+settings|lock\\s+(?:phone|screen)|take\\s+(?:a\\s+)?screenshot|home\\s+jao|back\\s+jao|peeche\\s+jao)$"_s);
     if (const QRegularExpressionMatch m = globalRx.match(norm); m.hasMatch()) {
         QString act = m.captured(1);
         if (act.startsWith(u"recent"_s)) act = u"recents"_s;
         else if (act.startsWith(u"quick"_s)) act = u"quick_settings"_s;
         else if (act.startsWith(u"lock"_s)) act = u"lock_screen"_s;
         else if (act.contains(u"screenshot"_s)) act = u"screenshot"_s;
+        else if (act.startsWith(u"home"_s)) act = u"home"_s;
+        else if (act.startsWith(u"back"_s) || act.startsWith(u"peeche"_s)) act = u"back"_s;
         return finish(u"phone_global_action"_s, bridge_->globalAction(act));
     }
     static const QRegularExpression readScreenRx(
         u"^(?:read|inspect|snapshot|what(?:'s| is)\\s+on)\\s+(?:the\\s+|my\\s+)?(?:phone\\s+)?screen$"_s);
     if (readScreenRx.match(norm).hasMatch()) return finish(u"phone_ui_snapshot"_s, bridge_->uiSnapshot());
 
-    static const QRegularExpression scrollRx(u"^(?:scroll|swipe)\\s+(up|down|left|right)$"_s);
+    static const QRegularExpression scrollRx(
+        u"^(?:(?:scroll|swipe)\\s+(up|down|left|right)|(neeche|niche|upar)\\s+(?:scroll\\s+)?karo)$"_s);
     if (const QRegularExpressionMatch m = scrollRx.match(norm); m.hasMatch()) {
-        return finish(u"phone_ui_scroll"_s, bridge_->uiScroll(m.captured(1)));
+        const QString dir = !m.captured(1).isEmpty() ? m.captured(1)
+                            : (m.captured(2) == u"upar"_s ? u"up"_s : u"down"_s);
+        return finish(u"phone_ui_scroll"_s, bridge_->uiScroll(dir));
     }
     static const QRegularExpression tapRx(
         u"^(?:tap|click|press)\\s+(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+button)?$"_s,
@@ -279,19 +294,28 @@ PhoneAssistant::LocalCommandOutcome PhoneAssistant::tryLocalCommand(const QStrin
         return finish(u"phone_open_url"_s, bridge_->openUrl(m.captured(1).trimmed()));
     }
 
-    // 12. Open installed Android app (English + natural Roman Urdu/Hinglish "<app> kholo")
+    // 12. Open installed Android app (English + natural Roman Urdu/Hinglish "<app> kholo").
+    // When connected to a PC, desktop-only apps not installed on the phone fall through to the PC.
     static const QRegularExpression openAppRx(
         u"^(?:open|launch|start)\\s+(?:the\\s+|my\\s+)?(.+?)(?:\\s+app)?$"_s);
     if (const QRegularExpressionMatch m = openAppRx.match(norm); m.hasMatch()) {
         const QString app = m.captured(1).trimmed();
         if (!app.isEmpty() && !app.contains(u" and "_s)) {
-            return finish(u"phone_open_app"_s, bridge_->openApp(app));
+            if (!pcOnline || explicitlyTargetsPhone(lower) || bridge_->hasApp(app)) {
+                return finish(u"phone_open_app"_s, bridge_->openApp(app));
+            }
+            return {};
         }
     }
-    static const QRegularExpression urduOpenRx(u"^(.+?)\\s+(?:kholo|open\\s+karo|chalao)$"_s);
+    static const QRegularExpression urduOpenRx(u"^(.+?)\\s+(?:kholo|khol\\s+do|open\\s+karo|chala\\s+do|chalao|start\\s+karo)$"_s);
     if (const QRegularExpressionMatch m = urduOpenRx.match(norm); m.hasMatch()) {
         const QString app = m.captured(1).trimmed();
-        if (!app.isEmpty()) return finish(u"phone_open_app"_s, bridge_->openApp(app));
+        if (!app.isEmpty()) {
+            if (!pcOnline || explicitlyTargetsPhone(lower) || bridge_->hasApp(app)) {
+                return finish(u"phone_open_app"_s, bridge_->openApp(app));
+            }
+            return {};
+        }
     }
 
     return {};

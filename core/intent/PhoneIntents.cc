@@ -235,7 +235,7 @@ std::optional<IntentMatch> typeOnPhone(const IntentInput &input) {
 
 std::optional<IntentMatch> phoneCamera(const IntentInput &input) {
     const QString &text = input.normalized;
-    if (whole(u"(?:see|look)\\s+through\\s+"_s + kPhone + u"\\s+camera"
+    if (whole(u"(?:see|look)\\s+through\\s+"_s + kPhone + u"\\s+camera"_s
                   + u"|what\\s+do\\s+you\\s+see\\s+(?:on|through)\\s+"_s + kPhone + u"\\s+camera"_s,
               text)
             .hasMatch()) {

@@ -169,6 +169,7 @@ void CameraCapture::capture(const QString &deviceQuery, Done done) {
                 QMetaObject::invokeMethod(
                     guard.data(),
                     [guard, encoded = std::move(encoded), cameraName]() mutable {
+                        // cppcheck-suppress identicalConditionAfterEarlyExit
                         if (!guard) return;
                         if (encoded.jpeg.isEmpty()) {
                             guard->finish(Error{ErrorCode::Io, u"Failed to encode the camera frame."_s});

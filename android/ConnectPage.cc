@@ -4,7 +4,6 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
-#include <QComboBox>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -214,14 +213,45 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     auto *presetLbl = new QLabel(tr("On-device AI provider (when away from PC):"), body);
     presetLbl->setObjectName(u"mutedCaption"_s);
     lay->addWidget(presetLbl);
-    aiPresetCombo_ = new QComboBox(body);
-    aiPresetCombo_->setObjectName(u"aiPresetCombo"_s);
-    aiPresetCombo_->addItem(tr("Google Gemini"), u"gemini"_s);
-    aiPresetCombo_->addItem(tr("OpenRouter"), u"openrouter"_s);
-    aiPresetCombo_->addItem(tr("Groq"), u"groq"_s);
-    aiPresetCombo_->addItem(tr("OpenAI"), u"openai"_s);
-    aiPresetCombo_->addItem(tr("Custom OpenAI-compatible"), u"custom"_s);
-    lay->addWidget(aiPresetCombo_);
+    auto *presetGrid = new QGridLayout;
+    presetGrid->setSpacing(6);
+    auto *presetGroup = new QButtonGroup(this);
+    presetGroup->setExclusive(true);
+    const QList<QPair<QString, QString>> presets{
+        {u"gemini"_s, tr("Gemini")},
+        {u"openrouter"_s, tr("OpenRouter")},
+        {u"groq"_s, tr("Groq")},
+        {u"openai"_s, tr("OpenAI")},
+        {u"custom"_s, tr("Custom")},
+    };
+    for (int i = 0; i < presets.size(); ++i) {
+        auto *btn = new QPushButton(presets[i].second, body);
+        btn->setObjectName(u"topChip"_s);
+        btn->setCheckable(true);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setMinimumHeight(34);
+        const QString id = presets[i].first;
+        presetGroup->addButton(btn);
+        aiPresetBtns_.insert(id, btn);
+        presetGrid->addWidget(btn, i / 3, i % 3);
+        connect(btn, &QPushButton::clicked, this, [this, id] {
+            if (id == u"gemini"_s) {
+                aiBaseUrlEdit_->setText(u"https://generativelanguage.googleapis.com/v1beta/openai"_s);
+                aiModelEdit_->setText(u"gemini-2.5-flash"_s);
+            } else if (id == u"openrouter"_s) {
+                aiBaseUrlEdit_->setText(u"https://openrouter.ai/api/v1"_s);
+                aiModelEdit_->setText(u"google/gemini-2.5-flash"_s);
+            } else if (id == u"groq"_s) {
+                aiBaseUrlEdit_->setText(u"https://api.groq.com/openai/v1"_s);
+                aiModelEdit_->setText(u"llama-3.3-70b-versatile"_s);
+            } else if (id == u"openai"_s) {
+                aiBaseUrlEdit_->setText(u"https://api.openai.com/v1"_s);
+                aiModelEdit_->setText(u"gpt-4o-mini"_s);
+            }
+        });
+    }
+    if (aiPresetBtns_.contains(u"gemini"_s)) aiPresetBtns_[u"gemini"_s]->setChecked(true);
+    lay->addLayout(presetGrid);
 
     aiBaseUrlEdit_ = makeField(tr("API Base URL:"), u"https://generativelanguage.googleapis.com/v1beta/openai"_s);
     auto *keyLbl = new QLabel(tr("API Key:"), body);
@@ -239,29 +269,12 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     phoneSpeakCheck_->setChecked(true);
     lay->addWidget(phoneSpeakCheck_);
 
-    connect(aiPresetCombo_, &QComboBox::activated, this, [this](int idx) {
-        const QString p = aiPresetCombo_->itemData(idx).toString();
-        if (p == u"gemini"_s) {
-            aiBaseUrlEdit_->setText(u"https://generativelanguage.googleapis.com/v1beta/openai"_s);
-            aiModelEdit_->setText(u"gemini-2.5-flash"_s);
-        } else if (p == u"openrouter"_s) {
-            aiBaseUrlEdit_->setText(u"https://openrouter.ai/api/v1"_s);
-            aiModelEdit_->setText(u"google/gemini-2.5-flash"_s);
-        } else if (p == u"groq"_s) {
-            aiBaseUrlEdit_->setText(u"https://api.groq.com/openai/v1"_s);
-            aiModelEdit_->setText(u"llama-3.3-70b-versatile"_s);
-        } else if (p == u"openai"_s) {
-            aiBaseUrlEdit_->setText(u"https://api.openai.com/v1"_s);
-            aiModelEdit_->setText(u"gpt-4o-mini"_s);
-        }
-    });
-
     auto *saveAssistBtn = new QPushButton(tr("Save Assistant Settings"), body);
     saveAssistBtn->setObjectName(u"topChip"_s);
     saveAssistBtn->setCursor(Qt::PointingHandCursor);
     saveAssistBtn->setMinimumHeight(40);
     connect(saveAssistBtn, &QPushButton::clicked, this, [this] {
-        emit assistantConfigChanged(aiPresetCombo_->currentData().toString(), aiBaseUrlEdit_->text().trimmed(),
+        emit assistantConfigChanged(selectedAiPreset(), aiBaseUrlEdit_->text().trimmed(),
                                     aiApiKeyEdit_->text().trimmed(), aiModelEdit_->text().trimmed(),
                                     phoneSpeakCheck_->isChecked());
     });
@@ -297,10 +310,12 @@ void ConnectPage::load(const State &s) {
                 ? tr("● Phone Screen Control (Accessibility): ENABLED — Nexa can read screens, tap, type & scroll.")
                 : tr("○ Phone Screen Control (Accessibility): OFF — enable in Android Settings for full UI control."));
     }
-    if (aiPresetCombo_) {
-        const QSignalBlocker b(aiPresetCombo_);
-        const int at = aiPresetCombo_->findData(s.aiPreset);
-        aiPresetCombo_->setCurrentIndex(at >= 0 ? at : 0);
+    for (auto it = aiPresetBtns_.cbegin(); it != aiPresetBtns_.cend(); ++it) {
+        const QSignalBlocker b(it.value());
+        it.value()->setChecked(it.key() == s.aiPreset);
+    }
+    if (!aiPresetBtns_.contains(s.aiPreset) && aiPresetBtns_.contains(u"gemini"_s)) {
+        aiPresetBtns_[u"gemini"_s]->setChecked(true);
     }
     if (aiBaseUrlEdit_) aiBaseUrlEdit_->setText(s.aiBaseUrl);
     if (aiApiKeyEdit_) aiApiKeyEdit_->setText(s.aiApiKey);
@@ -347,9 +362,16 @@ QString ConnectPage::selectedRoute() const {
     return u"auto"_s;
 }
 
+QString ConnectPage::selectedAiPreset() const {
+    for (auto it = aiPresetBtns_.cbegin(); it != aiPresetBtns_.cend(); ++it) {
+        if (it.value()->isChecked()) return it.key();
+    }
+    return u"gemini"_s;
+}
+
 void ConnectPage::emitApply() {
-    if (aiPresetCombo_ && aiBaseUrlEdit_ && aiApiKeyEdit_ && aiModelEdit_ && phoneSpeakCheck_) {
-        emit assistantConfigChanged(aiPresetCombo_->currentData().toString(), aiBaseUrlEdit_->text().trimmed(),
+    if (aiBaseUrlEdit_ && aiApiKeyEdit_ && aiModelEdit_ && phoneSpeakCheck_) {
+        emit assistantConfigChanged(selectedAiPreset(), aiBaseUrlEdit_->text().trimmed(),
                                     aiApiKeyEdit_->text().trimmed(), aiModelEdit_->text().trimmed(),
                                     phoneSpeakCheck_->isChecked());
     }

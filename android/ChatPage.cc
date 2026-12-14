@@ -17,7 +17,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QMenu>
 #include <QPushButton>
 #include <QScroller>
 #include <QStyle>
@@ -79,19 +78,40 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     header->addWidget(callBtn);
     more_ = new QToolButton(headerBar);
     more_->setObjectName(u"moreButton"_s);
-    more_->setPopupMode(QToolButton::InstantPopup);
+    more_->setCheckable(true);
     more_->setToolTip(tr("More"));
-    auto *menu = new QMenu(more_);
-    menu->addAction(tr("Connect, Routes && On-Device AI…"), this, &ChatPage::connectRequested);
-    menu->addAction(tr("Phone Screen Control (Accessibility)…"), this, &ChatPage::accessibilityRequested);
-    menu->addAction(tr("Start Live Voice Call"), this, &ChatPage::callRequested);
-    menu->addAction(tr("Last Call Summary"), this, &ChatPage::summaryRequested);
-    menu->addSeparator();
-    menu->addAction(tr("Pair with a PC…"), this, &ChatPage::pairRequested);
-    menu->addAction(tr("Forget this PC"), this, &ChatPage::forgetRequested);
-    more_->setMenu(menu);
     header->addWidget(more_);
     layout->addWidget(headerBar);
+
+    // Inline collapsible quick-action drawer (avoids top-level QMenu popup windows, which
+    // crash Qt 6 Android QRhiGles2 because Android Activities own a single EGLSurface).
+    quickMenu_ = new QFrame(this);
+    quickMenu_->setObjectName(u"phoneQuickMenu"_s);
+    auto *qmLayout = new QVBoxLayout(quickMenu_);
+    qmLayout->setContentsMargins(12, 8, 12, 10);
+    qmLayout->setSpacing(6);
+    const auto addMenuBtn = [&](const QString &label, auto signalFn) {
+        auto *btn = new QPushButton(label, quickMenu_);
+        btn->setObjectName(u"topChip"_s);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setMinimumHeight(38);
+        connect(btn, &QPushButton::clicked, this, [this, signalFn] {
+            quickMenu_->hide();
+            more_->setChecked(false);
+            (this->*signalFn)();
+        });
+        qmLayout->addWidget(btn);
+    };
+    addMenuBtn(tr("Set as Default Digital Assistant…"), &ChatPage::defaultAssistantRequested);
+    addMenuBtn(tr("Phone Screen Control (Accessibility)…"), &ChatPage::accessibilityRequested);
+    addMenuBtn(tr("Connect, Routes & On-Device AI…"), &ChatPage::connectRequested);
+    addMenuBtn(tr("Start Live Voice Call"), &ChatPage::callRequested);
+    addMenuBtn(tr("Last Call Summary"), &ChatPage::summaryRequested);
+    addMenuBtn(tr("Pair with a PC…"), &ChatPage::pairRequested);
+    addMenuBtn(tr("Forget this PC"), &ChatPage::forgetRequested);
+    quickMenu_->hide();
+    layout->addWidget(quickMenu_);
+    connect(more_, &QToolButton::toggled, quickMenu_, &QWidget::setVisible);
 
     // The presence: the core and the state's name, never colour alone.
     presence_ = new QWidget(this);

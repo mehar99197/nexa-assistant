@@ -78,6 +78,7 @@ signals:
     void pstnCallRequested();
     void connectRequested();
     void accessibilityRequested();
+    void defaultAssistantRequested();
     void pairRequested();
     void summaryRequested();
     void unlockRequested();
@@ -119,6 +120,7 @@ private:
     QToolButton *attach_{nullptr};
     QToolButton *send_{nullptr};
     QToolButton *more_{nullptr};
+    QFrame *quickMenu_{nullptr};
     QWidget *talkRow_{nullptr};
     NexaCoreButton *talk_{nullptr};
     QLabel *talkHint_{nullptr};

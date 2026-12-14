@@ -79,6 +79,43 @@ bool AndroidPhoneDeviceBridge::isSpeechRecognitionAvailable() const {
 #endif
 }
 
+bool AndroidPhoneDeviceBridge::hasApp(const QString &query) const {
+#ifdef Q_OS_ANDROID
+    const QJniObject ctx = androidContext();
+    if (!ctx.isValid()) return false;
+    QJniEnvironment env;
+    const jboolean ok = QJniObject::callStaticMethod<jboolean>(
+        kBridgeClass, "hasMatchingApp", "(Landroid/content/Context;Ljava/lang/String;)Z",
+        ctx.object(), QJniObject::fromString(query).object<jstring>());
+    if (env.checkAndClearExceptions()) return false;
+    return ok == JNI_TRUE;
+#else
+    Q_UNUSED(query);
+    return false;
+#endif
+}
+
+void AndroidPhoneDeviceBridge::syncAssistantConfig(const QString &baseUrl, const QString &apiKey,
+                                                   const QString &model, bool speakReplies) {
+#ifdef Q_OS_ANDROID
+    const QJniObject ctx = androidContext();
+    if (!ctx.isValid()) return;
+    QJniEnvironment env;
+    QJniObject::callStaticMethod<void>(
+        kBridgeClass, "syncAssistantConfig",
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+        ctx.object(), QJniObject::fromString(baseUrl).object<jstring>(),
+        QJniObject::fromString(apiKey).object<jstring>(), QJniObject::fromString(model).object<jstring>(),
+        jboolean(speakReplies ? JNI_TRUE : JNI_FALSE));
+    env.checkAndClearExceptions();
+#else
+    Q_UNUSED(baseUrl);
+    Q_UNUSED(apiKey);
+    Q_UNUSED(model);
+    Q_UNUSED(speakReplies);
+#endif
+}
+
 PhoneActionResult AndroidPhoneDeviceBridge::openApp(const QString &query) {
 #ifdef Q_OS_ANDROID
     const QJniObject ctx = androidContext();

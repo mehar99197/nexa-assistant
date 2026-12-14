@@ -45,6 +45,10 @@ public:
     bool isAvailable() const override { return available; }
     bool isAccessibilityEnabled() const override { return a11yEnabled; }
     bool isSpeechRecognitionAvailable() const override { return sttAvailable; }
+    bool hasApp(const QString &query) const override {
+        const QString q = query.trimmed().toLower();
+        return q == u"whatsapp"_s || q == u"youtube"_s || q == u"chrome"_s || q == u"camera"_s;
+    }
 
     PhoneActionResult openApp(const QString &query) override {
         log.append(u"openApp:%1"_s.arg(query));
@@ -176,9 +180,16 @@ TEST_CASE("PhoneAssistant executes on-device Android voice commands directly and
     CHECK(bridge.log.contains(u"uiType:Message:Hello there:0"_s));
     CHECK(bridge.log.contains(u"uiScroll:down"_s));
 
-    // When connected to PC: generic "open firefox" stays with PC, while phone-specific commands execute on phone!
+    // When connected to PC: installed phone apps & phone controls run directly on the phone,
+    // while desktop-only apps (not installed on phone) or explicit "on my PC" requests go to the PC!
+    CHECK(assistant.tryLocalCommand(u"open WhatsApp"_s, true).handled);
+    CHECK(assistant.tryLocalCommand(u"whatsapp kholo"_s, true).handled);
+    CHECK(assistant.tryLocalCommand(u"flashlight on karo"_s, true).handled);
+    CHECK(assistant.tryLocalCommand(u"call Mom"_s, true).handled);
+    CHECK(assistant.tryLocalCommand(u"neeche scroll karo"_s, true).handled);
     CHECK_FALSE(assistant.tryLocalCommand(u"open firefox"_s, true).handled);
     CHECK_FALSE(assistant.tryLocalCommand(u"open youtube on my pc"_s, false).handled);
+    CHECK_FALSE(assistant.tryLocalCommand(u"open chrome on my pc"_s, true).handled);
     CHECK(assistant.tryLocalCommand(u"turn on flashlight"_s, true).handled);
     CHECK(assistant.tryLocalCommand(u"open WhatsApp on this phone"_s, true).handled);
 }

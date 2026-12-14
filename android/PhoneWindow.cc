@@ -99,6 +99,14 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
             openConnectPage();
         }
     });
+    connect(chat_, &ChatPage::defaultAssistantRequested, this, [this] {
+        if (deviceBridge_ && deviceBridge_->isAvailable()) {
+            const PhoneActionResult r = deviceBridge_->openSettings(u"assistant"_s);
+            chat_->addMessage(r.ok ? ChatPage::Kind::Step : ChatPage::Kind::Error, r.message);
+        } else {
+            openConnectPage();
+        }
+    });
     connect(chat_, &ChatPage::callRequested, this, [this] {
         if (!client_->isOnline()) {
             openConnectPage();
@@ -186,6 +194,9 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
                 settings_->setAiApiKey(apiKey);
                 settings_->setAiModel(model);
                 settings_->setPhoneSpeakReplies(speakReplies);
+                if (deviceBridge_) {
+                    deviceBridge_->syncAssistantConfig(baseUrl, apiKey, model, speakReplies);
+                }
                 if (!client_->isOnline() && (settings_->standaloneMode() || !apiKey.isEmpty())) {
                     chat_->setStatus(apiKey.isEmpty() ? tr("On-Device Assistant · Ready")
                                                       : tr("On-Device AI · %1").arg(model),
@@ -482,6 +493,10 @@ void PhoneWindow::updateSafeAreaInsets() {
 }
 
 void PhoneWindow::start() {
+    if (deviceBridge_) {
+        deviceBridge_->syncAssistantConfig(settings_->aiBaseUrl(), settings_->aiApiKey(),
+                                           settings_->aiModel(), settings_->phoneSpeakReplies());
+    }
     pair_->setDeviceName(settings_->deviceName());
     const RemoteEndpoint endpoint = settings_->endpoint();
     if (endpoint.isValid()) {
@@ -545,7 +560,7 @@ void PhoneWindow::triggerAssistant(const QString &query) {
         submitPrompt(trimmed, true);
         return;
     }
-    if (!client_->isOnline() && deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()) {
+    if (deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()) {
         startNativeVoiceRecognition();
     } else if (client_->isOnline()) {
         tapRecording_ = true;
@@ -716,7 +731,7 @@ void PhoneWindow::onWelcomed(const QString &device, bool voice, bool busy, const
     device_ = device;
     // The phone's own name (as it was paired) says nothing here; the pill keeps to what the phone is connected to.
     chat_->setStatus(tr("Your PC · connected"), ChatPage::Status::Ok);
-    chat_->setVoiceAvailable(voice);
+    chat_->setVoiceAvailable(voice || (deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()));
     // The PC sends its lock and what waits right after the welcome: whatever was shown before is out of date.
     chat_->setLocked(false, {});
     chat_->clearApprovals();
@@ -926,7 +941,7 @@ void PhoneWindow::onAskWithFiles(const QString &text, const QStringList &filePat
 }
 
 void PhoneWindow::onTalkPressed() {
-    if (!client_->isOnline() && deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()) {
+    if (deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()) {
         if (nativeSttActive_) {
             deviceBridge_->stopSpeechRecognition();
             nativeSttActive_ = false;

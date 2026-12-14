@@ -8,7 +8,6 @@
 #include <QWidget>
 
 class QCheckBox;
-class QComboBox;
 class QFrame;
 class QLabel;
 class QLineEdit;
@@ -69,6 +68,7 @@ signals:
 
 private:
     QString selectedRoute() const;
+    QString selectedAiPreset() const;
     void emitApply();
 
     QFrame *statusCard_{nullptr};
@@ -88,7 +88,7 @@ private:
     QPushButton *dialBtn_{nullptr};
     QPlainTextEdit *summaryView_{nullptr};
     QLabel *a11yStatusLabel_{nullptr};
-    QComboBox *aiPresetCombo_{nullptr};
+    QHash<QString, QPushButton *> aiPresetBtns_;
     QLineEdit *aiBaseUrlEdit_{nullptr};
     QLineEdit *aiApiKeyEdit_{nullptr};
     QLineEdit *aiModelEdit_{nullptr};

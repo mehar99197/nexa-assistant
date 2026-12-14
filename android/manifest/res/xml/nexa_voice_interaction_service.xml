@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="org.nexa.phone.NexaVoiceInteractionSessionService"
+    android:recognitionService="org.nexa.phone.NexaRecognitionService"
+    android:settingsActivity="org.nexa.phone.NexaActivity"
+    android:supportsAssist="true"
+    android:supportsLocalInteraction="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="true" />
