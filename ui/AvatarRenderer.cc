@@ -96,7 +96,11 @@ struct Camera3D {
 // Draws half of a tilted 3D orbital energy ring (backHalf = true draws z < 0 behind the subject).
 void drawOrbitRing(QPainter &p, const Camera3D &cam, double radius, double yOffset, double tiltX, double tiltZ,
                    double phase, const QColor &col, double alpha, double width, bool backHalf) {
+#ifdef Q_OS_ANDROID
+    constexpr int kSteps = 32;
+#else
     constexpr int kSteps = 56;
+#endif
     const double ctx = std::cos(tiltX);
     const double stx = std::sin(tiltX);
     const double ctz = std::cos(tiltZ);
@@ -146,10 +150,19 @@ void drawDialAndAura(QPainter &p, const QPointF &c, double R, const QColor &prim
     p.setPen(QPen(withAlpha(primary, 0.25), 1.0));
     p.setBrush(Qt::NoBrush);
     p.drawEllipse(c, R * 0.96, R * 0.96);
-    for (int i = 0; i < 60; ++i) {
-        const double deg = i * 6.0 + seconds * (active ? 14.0 : 3.2);
-        const double len = (i % 5 == 0) ? 0.068 : 0.030;
-        p.setPen(QPen(withAlpha(i % 2 ? primary : secondary, i % 5 == 0 ? 0.52 : 0.18), 1.0));
+#ifdef Q_OS_ANDROID
+    constexpr int kTicks = 36;
+    constexpr double kTickDeg = 10.0;
+    constexpr int kMajorEvery = 3;
+#else
+    constexpr int kTicks = 60;
+    constexpr double kTickDeg = 6.0;
+    constexpr int kMajorEvery = 5;
+#endif
+    for (int i = 0; i < kTicks; ++i) {
+        const double deg = i * kTickDeg + seconds * (active ? 14.0 : 3.2);
+        const double len = (i % kMajorEvery == 0) ? 0.068 : 0.030;
+        p.setPen(QPen(withAlpha(i % 2 ? primary : secondary, i % kMajorEvery == 0 ? 0.52 : 0.18), 1.0));
         p.drawLine(c + polar(deg, R * 0.96), c + polar(deg, R * (0.96 - len)));
     }
     QRadialGradient aura(c, R * 1.04);
@@ -162,7 +175,11 @@ void drawDialAndAura(QPainter &p, const QPointF &c, double R, const QColor &prim
 }
 
 void drawScanlines(QPainter &p, double R, const QColor &col, double alpha) {
+#ifdef Q_OS_ANDROID
+    if (R < 96.0) return;
+#else
     if (R < 34.0) return;
+#endif
     p.save();
     QPainterPath clip;
     clip.addEllipse(QPointF(0, 0), R * 0.86, R * 0.86);
@@ -433,7 +450,15 @@ void paintMaleHologram(QPainter &p, const Camera3D &cam, const QColor &primary, 
         p.drawEllipse(QPointF(pr.pt.x() + jitter, pr.pt.y()), pt, pt);
     };
     p.setPen(Qt::NoPen);
+#ifdef Q_OS_ANDROID
+    constexpr int kHeadPts = 140;
+    constexpr int kTorsoCols = 14;
+    constexpr int kTorsoPts = 98;
+#else
     constexpr int kHeadPts = 260;
+    constexpr int kTorsoCols = 20;
+    constexpr int kTorsoPts = 160;
+#endif
     for (int i = 0; i < kHeadPts; ++i) {
         const double v = 1.0 - 2.0 * (i + 0.5) / kHeadPts;
         const double phi = std::acos(std::clamp(v, -1.0, 1.0));
@@ -445,9 +470,9 @@ void paintMaleHologram(QPainter &p, const Camera3D &cam, const QColor &primary, 
         const double eyeBand = (y > -0.27 && y < -0.17 && z > 0.16) ? 0.95 : 0.5;
         plot(x, y, z, eyeBand);
     }
-    for (int i = 0; i < 160; ++i) {
-        const double u = double(i % 20) / 19.0;
-        const double row = double(i / 20) / 7.0;
+    for (int i = 0; i < kTorsoPts; ++i) {
+        const double u = double(i % kTorsoCols) / double(kTorsoCols - 1);
+        const double row = double(i / kTorsoCols) / 7.0;
         const double y = 0.12 + row * 0.44;
         const double width = 0.14 + std::pow(row, 0.72) * 0.52;
         const double ang = (u - 0.5) * kPi;

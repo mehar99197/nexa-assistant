@@ -19,6 +19,8 @@ add_executable(nexa_tests
     ScriptedProvider.h
     MissionRig.h
     AgentTest.cc
+    CameraToolsTest.cc
+    CompletionGuardTest.cc
     AttachmentsTest.cc
     AgyEventsTest.cc
     AgyAcpTest.cc
@@ -208,5 +210,5 @@ catch_discover_tests(nexa_tests
 
 # The phone app's screens against the real server: only with the phone app built for the desktop (NEXA_BUILD_PHONE).
 if(NEXA_BUILD_PHONE)
-    target_sources(nexa_tests PRIVATE PhoneWindowTest.cc)
+    target_sources(nexa_tests PRIVATE PhoneWindowTest.cc PhoneAssistantTest.cc)
 endif()

@@ -605,3 +605,23 @@ TEST_CASE("A provider that cannot see is told the screen can still be read as te
         CHECK(notices.first().endsWith(u"The screen can still be read as text with screen_snapshot."_s));
     }
 }
+
+TEST_CASE("Agent auto-recovers when a smaller model stops mid-task or writes broken tool markup") {
+    Fixture f;
+    f.provider.nativeTools = false;
+    f.provider.script = {
+        {u"Let me check the echo tool now:"_s, {}, {}},
+        {u"<tool_call>{\"name\": \"echo\", \"arguments\": {\"msg\": \"broken\"</tool_call>"_s, {}, {}},
+        {u"<tool_call>{\"name\": \"echo\", \"arguments\": {\"msg\": \"recovered\"}}</tool_call>"_s, {}, {}},
+        {u"Done: echoed recovered."_s, {}, {}},
+    };
+    QStringList shown;
+    QObject::connect(&f.agent, &Agent::textDelta, [&shown](const QString &delta) { shown.append(delta); });
+    f.agent.run(&f.provider, &f.conversation, u"small-model"_s, u"gui"_s);
+    REQUIRE(f.waitDone());
+    CHECK(f.finish == FinishReason::Stop);
+    CHECK(f.toolRuns == QStringList{u"echo:ok"_s});
+    const QString visible = shown.join(QString());
+    CHECK_FALSE(visible.contains(u"<tool_call>"_s));
+    CHECK(visible.contains(u"Done: echoed recovered."_s));
+}

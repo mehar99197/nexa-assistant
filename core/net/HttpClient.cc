@@ -2,6 +2,7 @@
 
 #include "core/Logging.h"
 
+#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -20,14 +21,26 @@ HttpClient::HttpClient(QObject *parent) : QObject(parent) {}
 QNetworkRequest HttpClient::jsonRequest(const QUrl &url, const QString &bearerToken) {
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+    const QString version = QCoreApplication::applicationVersion();
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      version.isEmpty() ? u"NexaAssistant"_s : u"NexaAssistant/"_s + version);
     request.setRawHeader("Accept", "application/json");
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     if (!bearerToken.isEmpty()) request.setRawHeader("Authorization", "Bearer " + bearerToken.toUtf8());
     return request;
+}
+
+QByteArray HttpClient::sanitizeJsonBody(const QByteArray &body) {
+    if (!body.contains("${")) return body;
+    QByteArray safe = body;
+    safe.replace(QByteArrayLiteral("${"), QByteArrayLiteral("$\\u007b"));
+    return safe;
 }
 
 QNetworkReply *HttpClient::get(const QNetworkRequest &request, int timeoutMs, QObject *context,
                                BodyCallback done) {
     QNetworkRequest timed(request);
+    timed.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     timed.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
     return deliver(manager_.get(timed), context, std::move(done));
 }
@@ -35,6 +48,7 @@ QNetworkReply *HttpClient::get(const QNetworkRequest &request, int timeoutMs, QO
 QNetworkReply *HttpClient::deleteResource(const QNetworkRequest &request, int timeoutMs, QObject *context,
                                           BodyCallback done) {
     QNetworkRequest timed(request);
+    timed.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     timed.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
     return deliver(manager_.deleteResource(timed), context, std::move(done));
 }
@@ -42,22 +56,29 @@ QNetworkReply *HttpClient::deleteResource(const QNetworkRequest &request, int ti
 QNetworkReply *HttpClient::post(const QNetworkRequest &request, const QByteArray &body, int timeoutMs,
                                 QObject *context, BodyCallback done) {
     QNetworkRequest timed(request);
+    timed.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     timed.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
-    return deliver(manager_.post(timed, body), context, std::move(done));
+    const bool isJson =
+        timed.header(QNetworkRequest::ContentTypeHeader).toString().startsWith(u"application/json"_s, Qt::CaseInsensitive);
+    return deliver(manager_.post(timed, isJson ? sanitizeJsonBody(body) : body), context, std::move(done));
 }
 
 QNetworkReply *HttpClient::postStreaming(const QNetworkRequest &request, const QByteArray &body,
                                          int idleTimeoutMs) {
     QNetworkRequest streaming(request);
+    streaming.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     streaming.setRawHeader("Accept", "text/event-stream");
     streaming.setTransferTimeout(std::chrono::milliseconds(idleTimeoutMs));
-    QNetworkReply *reply = manager_.post(streaming, body);
+    const bool isJson =
+        streaming.header(QNetworkRequest::ContentTypeHeader).toString().startsWith(u"application/json"_s, Qt::CaseInsensitive);
+    QNetworkReply *reply = manager_.post(streaming, isJson ? sanitizeJsonBody(body) : body);
     watchNexaHeaders(reply);
     return reply;
 }
 
 QNetworkReply *HttpClient::getStreaming(const QNetworkRequest &request, int idleTimeoutMs) {
     QNetworkRequest streaming(request);
+    streaming.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     streaming.setRawHeader("Accept", "text/event-stream");
     streaming.setTransferTimeout(std::chrono::milliseconds(idleTimeoutMs));
     return manager_.get(streaming);

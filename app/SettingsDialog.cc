@@ -361,6 +361,7 @@ void SettingsDialog::accept() {
     browserPage_->store(config_.browser);
     memoryPage_->store(config_.memory);
     missionPage_->store(config_.mission);
+    missionPage_->storeAgent(config_.agent);
     skillsPage_->store(config_.skills);
     if (accountPage_) accountPage_->store(config_.localApi);
     // The memory's own file, not the config: what the page changed, applied to the memory as it is now.

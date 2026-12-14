@@ -132,6 +132,11 @@ public:
     bool isScreenShared() const { return screenShared_; }
     void setScreenShared(bool shared);
     void setAutoShareScreen(bool shared);
+    // Opt-in camera visual snapshot sharing (privacy-first, off by default unless toggled on).
+    bool isCameraShared() const { return cameraShared_; }
+    void setCameraShared(bool shared);
+    void setAutoShareCamera(bool shared);
+    void askAboutCamera(const QString &question = {});
     // The app Nexa opened last for the user, if it still counts as in front (AppContext).
     QString appContextName() const;
     QString appContextHint() const;
@@ -169,6 +174,8 @@ public:
     QList<ProviderFacts> providerFacts() override;
     QString systemPrompt(const QString &source, AgentRole role) override;
     int maxSteps() override;
+    bool autoContinue() override;
+    int maxContinuations() override;
 
 signals:
     void providerChanged(const QString &name);
@@ -204,6 +211,7 @@ signals:
     void coreModeChanged(nexa::CoreMode mode);
     void litNodesChanged(unsigned nodes);           // CoreNodes: the satellites the running action lights
     void screenSharingChanged(bool shared);
+    void cameraSharingChanged(bool shared);
     void accountRequired(const QString &message);   // active provider requires Nexa account / Pro-Team licence
     // The app the user is in changed: its name and a one-line hint, both empty when there is none.
     void appContextChanged(const QString &name, const QString &hint);
@@ -233,6 +241,7 @@ private:
     Result<std::shared_ptr<IAiProvider>> makeChain();
     static std::shared_ptr<IAiProvider> shareProvider(std::unique_ptr<IAiProvider> provider);
     void applyScreenSharing();
+    void applyCameraSharing();
     AppContext::Situation situation(const QString &source = QString()) const;
     void refreshAppContext();           // tells the window when the app in front changed
     // `textTool` stands in for a model that cannot see images (android_snapshot for android_screenshot).
@@ -283,6 +292,7 @@ private:
     QHash<quint64, QString> runningActions_;    // the executor's action id → the tool, while it runs
     QString offlineReason_;
     bool screenShared_{false};
+    bool cameraShared_{false};
     QString announcedApp_;              // the app id the window was last told about
     QString announcedHint_;             // and the hint, which the policy and the input backend shape
     QTimer contextExpiry_;              // the window hears when the app in front is forgotten

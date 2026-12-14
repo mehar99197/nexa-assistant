@@ -8,6 +8,9 @@
 #include <QJsonParseError>
 #include <QJsonValue>
 #include <QNetworkReply>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QTimer>
 
 using namespace Qt::StringLiterals;
 
@@ -18,6 +21,92 @@ namespace {
 constexpr int kModelsTimeoutMs = 15'000;
 // Inactivity limit for streams; reasoning models can think for a long time before the first token.
 constexpr int kStreamIdleTimeoutMs = 300'000;
+constexpr int kMaxPreTokenRetries = 2;
+
+bool isTransientGatewayFailure(const Error &error) {
+    if (error.code == ErrorCode::Http) {
+        static const QRegularExpression gatewayStatus(u"^\\[?(?:HTTP )?(502|503|504)\\]?"_s);
+        return gatewayStatus.match(error.message).hasMatch();
+    }
+    if (error.code == ErrorCode::Network) {
+        return error.message.contains(u"closed"_s, Qt::CaseInsensitive)
+            || error.message.contains(u"reset"_s, Qt::CaseInsensitive)
+            || error.message.contains(u"broken pipe"_s, Qt::CaseInsensitive);
+    }
+    return false;
+}
+
+class RetryingOpenAiStream final : public ChatStream {
+public:
+    RetryingOpenAiStream(HttpClient *http, QUrl url, QString apiKey, QByteArray body)
+        : http_(http), url_(std::move(url)), apiKey_(std::move(apiKey)), body_(std::move(body)) {
+        retryTimer_.setSingleShot(true);
+        connect(&retryTimer_, &QTimer::timeout, this, &RetryingOpenAiStream::startAttempt);
+        startAttempt();
+    }
+
+protected:
+    void abortTransport() override {
+        retryTimer_.stop();
+        if (inner_) inner_->cancel();
+    }
+
+private:
+    void startAttempt() {
+        if (isDone()) return;
+        if (!http_) {
+            fail(Error{ErrorCode::Cancelled, u"HTTP client destroyed"_s});
+            return;
+        }
+        QNetworkReply *reply =
+            http_->postStreaming(HttpClient::jsonRequest(url_, apiKey_), body_, kStreamIdleTimeoutMs);
+        const auto whole = [](const QByteArray &raw) {
+            OpenAiProvider::Delta delta = OpenAiProvider::decodeChunk(raw);
+            delta.done = true;
+            return delta;
+        };
+        auto *inner = new SseChatStream(
+            reply, [](const SseEvent &event) { return OpenAiProvider::decodeChunk(event.data); }, whole, this);
+        inner_ = inner;
+        connect(inner, &ChatStream::textDelta, this, [this](const QString &delta) {
+            if (!delta.isEmpty()) emitted_ = true;
+            emitText(delta);
+        });
+        connect(inner, &ChatStream::toolCallDelta, this,
+                [this](int index, const QString &name, const QString &argumentsDelta) {
+                    emitted_ = true;
+                    emitToolCallDelta(index, name, argumentsDelta);
+                });
+        connect(inner, &ChatStream::finished, this, [this, inner](FinishReason reason) {
+            if (inner != inner_) return;
+            complete(reason, inner->toolCalls());
+        });
+        connect(inner, &ChatStream::failed, this, [this, inner](const Error &error) {
+            if (inner != inner_) return;
+            if (!emitted_ && attempt_ < kMaxPreTokenRetries && isTransientGatewayFailure(error)) {
+                ++attempt_;
+                const int delayMs = attempt_ == 1 ? 600 : 1'400;
+                qCWarning(lcAi) << "Transient upstream error (" << error.message << ") — retry" << attempt_
+                                << "in" << delayMs << "ms";
+                inner->disconnect(this);
+                inner->deleteLater();
+                inner_ = nullptr;
+                retryTimer_.start(delayMs);
+                return;
+            }
+            fail(error);
+        });
+    }
+
+    QPointer<HttpClient> http_;
+    QUrl url_;
+    QString apiKey_;
+    QByteArray body_;
+    SseChatStream *inner_{nullptr};
+    QTimer retryTimer_;
+    int attempt_{0};
+    bool emitted_{false};
+};
 
 FinishReason finishReasonFrom(const QString &value) {
     if (value == u"stop") return FinishReason::Stop;
@@ -69,10 +158,20 @@ QJsonObject toWire(const ChatMessage &message) {
         if (!message.toolCalls.isEmpty()) {
             QJsonArray calls;
             for (const ToolCall &call : message.toolCalls) {
+                QString argsJson = call.argumentsJson.trimmed();
+                if (argsJson.isEmpty()) {
+                    argsJson = u"{}"_s;
+                } else {
+                    QJsonParseError argError{};
+                    const QJsonDocument parsed = QJsonDocument::fromJson(argsJson.toUtf8(), &argError);
+                    if (argError.error != QJsonParseError::NoError || !parsed.isObject()) {
+                        argsJson = u"{\"_invalid_arguments\":true}"_s;
+                    }
+                }
                 calls.append(QJsonObject{
                     {u"id"_s, call.id},
                     {u"type"_s, u"function"_s},
-                    {u"function"_s, QJsonObject{{u"name"_s, call.name}, {u"arguments"_s, call.argumentsJson}}},
+                    {u"function"_s, QJsonObject{{u"name"_s, call.name}, {u"arguments"_s, argsJson}}},
                 });
             }
             wire.insert(u"tool_calls"_s, calls);
@@ -112,16 +211,8 @@ std::shared_ptr<ChatStream> OpenAiProvider::chat(const ChatRequest &request) {
     ChatRequest effective = request;
     if (effective.model.isEmpty()) effective.model = config_.defaultModel;
     const QByteArray body = QJsonDocument(buildChatBody(effective, true)).toJson(QJsonDocument::Compact);
-    QNetworkReply *reply = http_->postStreaming(
-        HttpClient::jsonRequest(endpoint(u"/chat/completions"_s), config_.apiKey), body, kStreamIdleTimeoutMs);
     qCDebug(lcAi) << "chat" << config_.id << effective.model << effective.messages.size() << "messages";
-    // Streams carry SSE chunks; a server that ignores stream=true answers with one whole completion.
-    const auto whole = [](const QByteArray &body) {
-        Delta delta = decodeChunk(body);
-        delta.done = true;
-        return delta;
-    };
-    auto *stream = new SseChatStream(reply, [](const SseEvent &event) { return decodeChunk(event.data); }, whole);
+    auto *stream = new RetryingOpenAiStream(http_, endpoint(u"/chat/completions"_s), config_.apiKey, body);
     return std::shared_ptr<ChatStream>(stream, [](ChatStream *done) { done->deleteLater(); });
 }
 

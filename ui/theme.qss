@@ -165,14 +165,16 @@ QStatusBar QLabel[error="true"] { color: @error@; }
 
 /* ---- the phone app (android/) and the pages of Settings */
 
-QLabel#brandTitle { font-size: 20px; font-weight: 700; }
+QLabel#brandTitle { font-size: 18px; font-weight: 700; letter-spacing: 0.4px; }
 QLabel#statusPill {
     background: @panel@;
     border: 1px solid @line@;
     border-radius: @radius@px;
-    padding: 5px 12px;
+    padding: 5px 10px;
     color: @muted@;
+    font-size: 12px;
 }
+QLabel#statusPill:hover { border-color: @accentLine@; color: @text@; }
 QListWidget#messages { background: @ground@; border: 0; outline: 0; }
 QListWidget#messages::item { border: 0; padding: 2px; }
 QListWidget#messages::item:selected { background: transparent; color: @text@; }
@@ -812,4 +814,273 @@ QCheckBox#skillToggle {
 }
 QCheckBox#skillToggle:checked {
     border-color: @accentLine@;
+}
+
+/* ---- Nexa Phone (android/): dark HUD mobile chrome, 360px-safe controls & inline certificate trust card */
+QWidget#phoneHeader {
+    background: @glass@;
+    border-bottom: 1px solid @line@;
+}
+QPushButton#phoneCallChip {
+    background: @accentSoft@;
+    color: @idle@;
+    border: 1px solid @accentLine@;
+    border-radius: 10px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton#phoneCallChip:hover, QPushButton#phoneCallChip:pressed {
+    background: @idle@;
+    color: @onAccent@;
+    border-color: @idle@;
+}
+QToolButton#moreButton {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: 9px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 3px;
+}
+QToolButton#moreButton:hover, QToolButton#moreButton:pressed {
+    background: @panel2@;
+    border-color: @accentLine@;
+}
+QWidget#phoneComposer {
+    background: @ground@;
+    border-top: 1px solid @line@;
+}
+QToolButton#attach {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: @radius@px;
+    min-width: 44px;
+    min-height: 44px;
+}
+QToolButton#attach:hover, QToolButton#attach:pressed {
+    background: @panel2@;
+    border-color: @accentLine@;
+}
+QLineEdit#pairInput {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: @radiusSmall@px;
+    padding: 9px 12px;
+    min-height: 22px;
+}
+QLineEdit#pairInput:focus {
+    border-color: @idle@;
+}
+QLabel#pairSubtitle {
+    color: @muted@;
+    font-size: 12px;
+}
+QLabel#pairError {
+    color: @error@;
+    font-size: 12px;
+    font-weight: 600;
+}
+QToolButton#pairPresetChip {
+    background: @panel@;
+    color: @muted@;
+    border: 1px solid @line@;
+    border-radius: 9px;
+    padding: 6px 6px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QToolButton#pairPresetChip:hover, QToolButton#pairPresetChip:pressed {
+    background: @accentSoft@;
+    border-color: @idle@;
+    color: @idle@;
+}
+QFrame#trustCard {
+    background: @panel@;
+    border: 1px solid @accentLine@;
+    border-radius: @radius@px;
+}
+QLabel#trustTitle {
+    color: @idle@;
+    font-size: 13px;
+    font-weight: 700;
+}
+QLabel#trustFingerprint {
+    background: @ground@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: "@mono@";
+    font-size: 11px;
+}
+QLabel#trustHint {
+    color: @muted@;
+    font-size: 11px;
+}
+QToolButton#trustAcceptButton {
+    background: @idle@;
+    color: @onAccent@;
+    border: 0;
+    border-radius: @radiusSmall@px;
+    padding: 10px 12px;
+    min-height: 22px;
+    font-weight: 700;
+}
+QToolButton#trustAcceptButton:hover, QToolButton#trustAcceptButton:pressed {
+    background: @listen@;
+}
+QToolButton#trustCancelButton {
+    background: @panel2@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: @radiusSmall@px;
+    padding: 10px 12px;
+    min-height: 22px;
+    font-weight: 600;
+}
+QToolButton#trustCancelButton:hover {
+    border-color: @muted@;
+}
+QFrame#connectStatusCard {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+}
+QFrame#connectStatusCard[online="true"] {
+    background: @accentSoft@;
+    border-color: @accentLine@;
+}
+QLabel#connectStatusText {
+    color: @text@;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel#connectTitle {
+    color: @text@;
+    font-size: 16px;
+    font-weight: 700;
+}
+QPushButton#routeModeBtn {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 9px 8px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#routeModeBtn:hover {
+    border-color: @accentLine@;
+}
+QPushButton#routeModeBtn:checked {
+    background: @accentSoft@;
+    border: 1px solid @idle@;
+    color: @idle@;
+}
+QWidget#callPage > QWidget {
+    background: transparent;
+}
+QPushButton#callActionBtn {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 14px;
+    padding: 10px 4px;
+    min-height: 24px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#callActionBtn:hover {
+    background: @panel2@;
+    border-color: @accentLine@;
+}
+QPushButton#callActionBtn:checked {
+    background: @actSoft@;
+    border-color: @act@;
+    color: @act@;
+}
+QPushButton#callEndBtn {
+    background: @error@;
+    color: @ground@;
+    border: 0;
+    border-radius: 14px;
+    padding: 10px 4px;
+    min-height: 24px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton#callEndBtn:pressed {
+    background: @errorSoft2@;
+    color: @text@;
+}
+QLabel#callTimerLabel {
+    color: @text@;
+    font-family: "@mono@";
+    font-size: 13px;
+    font-weight: 700;
+    padding-top: 4px;
+}
+QLabel#callPersonaLabel {
+    color: @text@;
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: 4px;
+}
+QLabel#callSummaryHeading {
+    color: @text@;
+    font-size: 20px;
+    font-weight: 700;
+}
+QLabel#callCaptionCard {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 7px 11px;
+    font-size: 12px;
+}
+QListWidget#callTasksList {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    font-size: 11px;
+}
+QListWidget#callTasksList::item {
+    padding: 4px 6px;
+}
+QPlainTextEdit#callSummaryText {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: 10px;
+    padding: 10px;
+    font-size: 13px;
+}
+QPushButton#callSummaryCopyBtn {
+    background: @panel@;
+    color: @text@;
+    border: 1px solid @line@;
+    border-radius: @radiusSmall@px;
+    padding: 0 14px;
+    min-height: 48px;
+    font-weight: 600;
+}
+QPushButton#callSummaryCopyBtn:hover {
+    background: @panel2@;
+    border-color: @accentLine@;
+}
+QWidget#pocketOverlay {
+    background: rgba(5, 7, 10, 238);
+}
+QPushButton#pocketUnlockBtn {
+    background: @panel@;
+    color: @muted@;
+    border: 1px dashed @accentLine@;
+    border-radius: 14px;
+    padding: 22px 24px;
+    font-size: 14px;
+    font-weight: 600;
 }

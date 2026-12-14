@@ -23,6 +23,10 @@ public:
     explicit HttpClient(QObject *parent = nullptr);
 
     static QNetworkRequest jsonRequest(const QUrl &url, const QString &bearerToken = {});
+    // Escapes literal "${" sequences inside serialized UTF-8 JSON using RFC 8259 "\u007b" so
+    // CDN/WAF Log4Shell filters (e.g. Hostinger hcdn / Cloudflare) never reject code/skill text
+    // with HTTP 403 Forbidden while JSON parsers decode the exact original string byte-for-byte.
+    static QByteArray sanitizeJsonBody(const QByteArray &body);
 
     // Buffered requests. `done` runs exactly once, unless `context` is destroyed first.
     // Aborting the returned reply completes it with ErrorCode::Cancelled.

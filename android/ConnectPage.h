@@ -8,6 +8,8 @@
 #include <QWidget>
 
 class QCheckBox;
+class QComboBox;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -37,6 +39,12 @@ public:
         bool parallelWork{true};
         bool autoSummary{true};
         QString lastSummary;
+        bool accessibilityEnabled{false};
+        QString aiPreset{QStringLiteral("gemini")};
+        QString aiBaseUrl{QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai")};
+        QString aiApiKey;
+        QString aiModel{QStringLiteral("gemini-2.5-flash")};
+        bool phoneSpeakReplies{true};
     };
 
     explicit ConnectPage(QWidget *parent = nullptr);
@@ -54,11 +62,16 @@ signals:
     void startPstnCallRequested();
     void dialNumberRequested(const QString &number);
     void summarizeNowRequested();
+    void assistantConfigChanged(const QString &preset, const QString &baseUrl, const QString &apiKey,
+                                const QString &model, bool speakReplies);
+    void openAccessibilityRequested();
+    void openDefaultAssistantRequested();
 
 private:
     QString selectedRoute() const;
     void emitApply();
 
+    QFrame *statusCard_{nullptr};
     QLabel *statusBanner_{nullptr};
     QLabel *learnedLabel_{nullptr};
     QLabel *fpLabel_{nullptr};
@@ -74,6 +87,12 @@ private:
     QPushButton *pstnCallBtn_{nullptr};
     QPushButton *dialBtn_{nullptr};
     QPlainTextEdit *summaryView_{nullptr};
+    QLabel *a11yStatusLabel_{nullptr};
+    QComboBox *aiPresetCombo_{nullptr};
+    QLineEdit *aiBaseUrlEdit_{nullptr};
+    QLineEdit *aiApiKeyEdit_{nullptr};
+    QLineEdit *aiModelEdit_{nullptr};
+    QCheckBox *phoneSpeakCheck_{nullptr};
 };
 
 } // namespace nexa

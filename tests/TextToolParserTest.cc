@@ -206,3 +206,39 @@ TEST_CASE("StreamFilter holds back <function_calls> and <antml:function_calls> p
     CHECK(antml.feed(u"function_calls><antml:invoke name=\"take_screenshot\"/></antml:function_calls>"_s).isEmpty());
     CHECK(antml.shown() == u"Working."_s);
 }
+
+TEST_CASE("Small-model variants — trailing commas, fenced blocks in prose, [TOOL_CALLS] and unclosed EOF tags") {
+    const auto trailingComma = TextToolParser::parse(
+        u"<tool_call>{\"name\": \"open_app\", \"arguments\": {\"name\": \"firefox\",},}</tool_call>"_s, kKnown);
+    REQUIRE(trailingComma.calls.size() == 1);
+    CHECK(arguments(trailingComma.calls[0]).value(u"name"_s).toString() == u"firefox"_s);
+
+    const auto toolUse = TextToolParser::parse(
+        u"<tool_use>{\"name\": \"set_volume\", \"arguments\": {\"level\": 40}}</tool_use>"_s, kKnown);
+    REQUIRE(toolUse.calls.size() == 1);
+    CHECK(toolUse.calls[0].name == u"set_volume"_s);
+
+    const auto pipeTag = TextToolParser::parse(
+        u"<|tool_call|>{\"name\": \"take_screenshot\", \"arguments\": {}}<|/tool_call|>"_s, kKnown);
+    REQUIRE(pipeTag.calls.size() == 1);
+    CHECK(pipeTag.calls[0].name == u"take_screenshot"_s);
+
+    const auto mistral = TextToolParser::parse(
+        u"Opening Firefox.\n[TOOL_CALLS] [{\"name\": \"open_app\", \"arguments\": {\"name\": \"firefox\"}}]"_s, kKnown);
+    REQUIRE(mistral.calls.size() == 1);
+    CHECK(mistral.text == u"Opening Firefox."_s);
+
+    const auto fencedInProse = TextToolParser::parse(
+        u"Let me open it now:\n```json\n{\"name\": \"open_app\", \"arguments\": {\"name\": \"firefox\"}}\n```"_s, kKnown);
+    REQUIRE(fencedInProse.calls.size() == 1);
+    CHECK(fencedInProse.text == u"Let me open it now:"_s);
+
+    const auto unclosedEof = TextToolParser::parse(
+        u"Working.\n<tool_call>{\"name\": \"take_screenshot\", \"arguments\": {}}"_s, kKnown);
+    REQUIRE(unclosedEof.calls.size() == 1);
+    CHECK(unclosedEof.text == u"Working."_s);
+
+    CHECK(TextToolParser::hasToolMarkup(u"<tool_call>{bad"_s));
+    CHECK(TextToolParser::hasToolMarkup(u"[TOOL_CALLS] broken"_s));
+    CHECK_FALSE(TextToolParser::hasToolMarkup(u"Just a plain reply."_s));
+}

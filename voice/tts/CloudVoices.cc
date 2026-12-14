@@ -10,8 +10,9 @@ QStringList CloudVoices::voicesFor(const QString &model) {
     if (name.contains(u"orpheus"_s) && name.contains(u"english"_s)) {
         return {u"autumn"_s, u"diana"_s, u"hannah"_s, u"austin"_s, u"daniel"_s, u"troy"_s};
     }
-    // OpenAI & Nexa Voice voices.
-    if (name.startsWith(u"tts-1"_s) || name.contains(u"gpt-4o-mini-tts"_s) || name.contains(u"nexa-voice"_s)) {
+    // OpenAI & Nexa Voice / Nexa TTS voices.
+    if (name.startsWith(u"tts-1"_s) || name.contains(u"gpt-4o-mini-tts"_s)
+        || name.contains(u"nexa-voice"_s) || name.contains(u"nexa-tts"_s)) {
         return {u"alloy"_s, u"ash"_s, u"ballad"_s, u"coral"_s, u"echo"_s,
                 u"fable"_s, u"nova"_s, u"onyx"_s, u"sage"_s, u"shimmer"_s};
     }

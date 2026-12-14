@@ -12,8 +12,11 @@ struct LaunchIntent {
     QString address;    // "localhost:7777" through adb, or an https address on the Wi-Fi
     QString code;       // the six digits
     QString name;       // what the PC will list this phone as (optional)
+    bool assist{false}; // launched via ACTION_ASSIST / VOICE_COMMAND / --assist
+    QString query;      // optional voice/search query passed with the assist intent
 
     bool isPairing() const { return !address.isEmpty() && !code.isEmpty(); }
+    bool isAssist() const { return assist; }
 
     // The activity's intent on Android; empty elsewhere.
     static LaunchIntent fromActivity();

@@ -190,6 +190,9 @@ MainWindow::MainWindow(AppController *controller, ProviderRegistry *registry, To
     if (controller_->config().ui.autoShareScreen && !controller_->isScreenShared()) {
         controller_->setScreenShared(true);
     }
+    if (controller_->config().ui.autoShareCamera && !controller_->isCameraShared()) {
+        controller_->setCameraShared(true);
+    }
     refreshTheme();
     showPolicy();
 }
@@ -384,6 +387,20 @@ void MainWindow::buildCentral() {
                                 : tr("Screen sharing stopped — Nexa works without looking at the screen."));
     });
     inputRow->addWidget(makeIconButton(NexaIcons::Kind::Pc, u"inputButton"_s, shareScreenAction_));
+
+    // Share camera: opt-in privacy toggle, off by default until enabled by the user.
+    shareCameraAction_ = new QAction(tr("Share camera"), this);
+    shareCameraAction_->setCheckable(true);
+    shareCameraAction_->setToolTip(tr("Share opt-in webcam snapshots with Nexa when you ask it to look through your "
+                                      "camera · Ctrl+Shift+C"));
+    shareCameraAction_->setShortcut(QKeySequence(u"Ctrl+Shift+C"_s));
+    connect(shareCameraAction_, &QAction::toggled, this, [this](bool on) {
+        if (controller_->isCameraShared() == on) return;
+        controller_->setAutoShareCamera(on);
+        chatView_->addNotice(on ? tr("Camera shared — Nexa may take opt-in webcam snapshots when you ask.")
+                                : tr("Camera sharing stopped — camera_snapshot is withheld."));
+    });
+    inputRow->addWidget(makeIconButton(NexaIcons::Kind::Camera, u"inputButton"_s, shareCameraAction_));
 
     // Hardcore: a switch, off at every start. On, every task started locks this laptop's own keyboard and mouse while
     // it runs, so nothing typed or clicked here gets in its way; the screen stays on.
@@ -955,6 +972,7 @@ void MainWindow::connectController() {
     });
     connect(controller_, &AppController::lastHeardChanged, coreCard_, &CoreCard::setLastHeard);
     connect(controller_, &AppController::screenSharingChanged, this, &MainWindow::showScreenSharing);
+    connect(controller_, &AppController::cameraSharingChanged, this, &MainWindow::showCameraSharing);
     connect(controller_, &AppController::appContextChanged, this, &MainWindow::showAppContext);
     connect(phonePanel_, &PhonePanel::phoneChanged, this, &MainWindow::showPhonePanel);
     connect(controller_, &AppController::themeChanged, this,
@@ -1551,6 +1569,18 @@ void MainWindow::showScreenSharing(bool shared) {
     showCoreMode(controller_->coreMode());  // the hint beside the core says it too
 }
 
+void MainWindow::showCameraSharing(bool shared) {
+    if (shareCameraAction_) {
+        const QSignalBlocker blocker(shareCameraAction_);
+        shareCameraAction_->setChecked(shared);
+    }
+    if (hudCameraBtn_) {
+        const QSignalBlocker blocker(hudCameraBtn_);
+        hudCameraBtn_->setChecked(shared);
+        hudCameraBtn_->setText(shared ? tr("Camera ON") : tr("Camera"));
+    }
+}
+
 void MainWindow::buildMission() {
     MissionControl *mission = controller_->mission();
     tasks_ = new TaskListModel(mission, this);
@@ -1963,6 +1993,15 @@ void MainWindow::buildHud() {
     hudVisionBtn_->setToolTip(tr("Allow Nexa to see your screen (screenshots & UI control · Ctrl+Shift+S)"));
     connect(hudVisionBtn_, &QPushButton::toggled, controller_, &AppController::setAutoShareScreen);
     bl->addWidget(hudVisionBtn_);
+
+    hudCameraBtn_ = new QPushButton(controller_->isCameraShared() ? tr("Camera ON") : tr("Camera"), bar);
+    hudCameraBtn_->setObjectName(u"topChip"_s);
+    hudCameraBtn_->setCheckable(true);
+    hudCameraBtn_->setChecked(controller_->isCameraShared());
+    hudCameraBtn_->setCursor(Qt::PointingHandCursor);
+    hudCameraBtn_->setToolTip(tr("Allow Nexa to take opt-in camera snapshots (Ctrl+Shift+C)"));
+    connect(hudCameraBtn_, &QPushButton::toggled, controller_, &AppController::setAutoShareCamera);
+    bl->addWidget(hudCameraBtn_);
 
     hudCallBtn_ = new QPushButton(tr("Call Phone"), bar);
     hudCallBtn_->setObjectName(u"topChip"_s);

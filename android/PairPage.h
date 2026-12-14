@@ -3,9 +3,11 @@
 #include <QString>
 #include <QWidget>
 
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QPushButton;
+class QScrollArea;
 
 namespace nexa {
 
@@ -21,16 +23,25 @@ public:
     QString deviceName() const;
     void setBusy(bool busy);
     void setError(const QString &text);
+    void askTrust(const QString &host, const QString &fingerprint);
+    void hideTrust();
 
 signals:
     void pairRequested(const QString &address, const QString &code, const QString &name);
+    void trustAccepted();
+    void trustCancelled();
+    void standaloneRequested();
 
 private:
     void submit();
 
+    QScrollArea *scroll_{nullptr};
     QLineEdit *address_{nullptr};
     QLineEdit *code_{nullptr};
     QLineEdit *name_{nullptr};
+    QFrame *trustCard_{nullptr};
+    QLabel *trustTitle_{nullptr};
+    QLabel *trustFingerprint_{nullptr};
     QPushButton *pair_{nullptr};
     QLabel *error_{nullptr};
 };

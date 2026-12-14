@@ -153,3 +153,19 @@ TEST_CASE("parseModels sorts, de-duplicates and accepts bare arrays") {
 
     CHECK_FALSE(OpenAiProvider::parseModels("<html>").isOk());
 }
+
+TEST_CASE("buildChatBody normalizes empty and truncated tool-call arguments to valid JSON objects") {
+    const ChatRequest request =
+        ChatRequestBuilder()
+            .model(u"nexa-fast"_s)
+            .user(u"write deck"_s)
+            .assistant({}, {ToolCall{.id = u"c1"_s, .name = u"take_screenshot"_s, .argumentsJson = {}},
+                            ToolCall{.id = u"c2"_s, .name = u"write_file"_s, .argumentsJson = u"{\"path\":\"index.html\",\"content\":\"<!DOCTYPE"_s}})
+            .build();
+    const QJsonObject body = OpenAiProvider::buildChatBody(request, true);
+    const QJsonArray calls = body.value(u"messages"_s).toArray().at(1).toObject().value(u"tool_calls"_s).toArray();
+    REQUIRE(calls.size() == 2);
+    CHECK(calls.at(0).toObject().value(u"function"_s).toObject().value(u"arguments"_s).toString() == u"{}"_s);
+    const QString sanitized = calls.at(1).toObject().value(u"function"_s).toObject().value(u"arguments"_s).toString();
+    CHECK(QJsonDocument::fromJson(sanitized.toUtf8()).isObject());
+}

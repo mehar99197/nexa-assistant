@@ -91,7 +91,8 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
-            -DNEXA_PACKAGED=ON -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=ON -DNEXA_BUILD_PHONE=OFF \
+            -DNEXA_PACKAGED=ON -DNEXA_ENGINE_DIR=/usr/lib/nexa-assistant \
+            -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=ON -DNEXA_BUILD_PHONE=OFF \
             -DNEXA_HARDEN_RELEASE=ON -DNEXA_OBFUSCATE_LICENSE=ON \
             -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
           cmake --build build

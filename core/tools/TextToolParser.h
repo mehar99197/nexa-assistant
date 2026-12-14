@@ -4,6 +4,7 @@
 #include "core/tools/ToolSpec.h"
 
 #include <QList>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
@@ -23,12 +24,19 @@ public:
         QList<ToolCall> calls;      // ids "text_call_1", … — the caller may give its own
     };
 
-    // Recognises <tool_call>…</tool_call> blocks (Hermes/Qwen/instructions), Anthropic-style
-    // <function_calls><invoke name="…"><parameter name="…">…</parameter></invoke></function_calls>
-    // (including <antml:function_calls> variants), and a reply that is nothing but a JSON object —
-    // bare or in a ```json block — naming a tool. Only names in `known` count: prose that merely looks
-    // like JSON or XML is left alone.
+    // Recognises <tool_call>…</tool_call>, <tool_use>…</tool_use>, <|tool_call|>…<|/tool_call|>,
+    // Anthropic-style <function_calls><invoke name="…"><parameter name="…">…</parameter></invoke></function_calls>
+    // (including <antml:function_calls> variants), Mistral/Llama [TOOL_CALLS] JSON blocks, fenced
+    // ```json / ```tool_call blocks naming a known tool (with or without surrounding prose), and a
+    // reply that is nothing but a JSON object/array naming a tool. Only names in `known` count:
+    // prose that merely looks like JSON or XML is left alone.
     static Parsed parse(const QString &reply, const QStringList &known);
+    static Parsed parse(const QString &reply, const QSet<QString> &known);
+
+    // True when `reply` contains tool-call tags (<tool_call, <tool_use, <|tool_call|>, <function_calls,
+    // <antml:function_calls, [TOOL_CALLS]) — used by the agent loop to detect malformed or unknown
+    // tool calls when parse() extracted no valid calls.
+    static bool hasToolMarkup(const QString &reply);
 
     // The system-prompt addendum that teaches the convention and lists the tools.
     static QString instructions(const QList<ToolSpec> &tools);

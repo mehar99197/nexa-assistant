@@ -21,15 +21,16 @@ using namespace Qt::StringLiterals;
 
 namespace nexa {
 
-CallPage::CallPage(QWidget *parent) : QWidget(parent) {
+CallPage::CallPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens(ThemeScheme::Dark)) {
+    setObjectName(u"callPage"_s);
     setAutoFillBackground(false);
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(14, 14, 14, 20);
+    root->setContentsMargins(14, 14, 14, 18);
     root->setSpacing(8);
 
     // Top row: "• PC LINK / route" on left, Pocket lock chip + "00:00" timer on right.
     auto *top = new QHBoxLayout();
-    top->setSpacing(6);
+    top->setSpacing(8);
     auto *leftCol = new QVBoxLayout();
     leftCol->setSpacing(2);
     auto *linkDot = new QLabel(u"●  PC LINK"_s, this);
@@ -43,11 +44,10 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     pocketBtn_ = new QPushButton(tr("Pocket"), this);
     pocketBtn_->setObjectName(u"topChip"_s);
     pocketBtn_->setCursor(Qt::PointingHandCursor);
-    pocketBtn_->setFixedHeight(28);
     top->addWidget(pocketBtn_, 0, Qt::AlignTop);
 
     timerLabel_ = new QLabel(u"00:00"_s, this);
-    timerLabel_->setStyleSheet(u"font-family: Consolas, monospace; font-size: 14px; font-weight: 600; padding-top: 4px;"_s);
+    timerLabel_->setObjectName(u"callTimerLabel"_s);
     top->addWidget(timerLabel_, 0, Qt::AlignTop);
     root->addLayout(top);
 
@@ -60,7 +60,7 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     core_ = new NexaCoreWidget(liveBody_);
     core_->setDiameter(0);
     core_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    core_->setMinimumSize(180, 210);
+    core_->setMinimumSize(176, 196);
     core_->setShowNodes(false);
     core_->setInteractive3d(true);
     core_->setAvatarLook(AvatarLook::FemaleLight);
@@ -68,7 +68,7 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
 
     personaLabel_ = new QLabel(u"NEXA"_s, liveBody_);
     personaLabel_->setAlignment(Qt::AlignCenter);
-    personaLabel_->setStyleSheet(u"font-size: 22px; font-weight: 700; letter-spacing: 5px;"_s);
+    personaLabel_->setObjectName(u"callPersonaLabel"_s);
     liveLay->addWidget(personaLabel_);
 
     stateLabel_ = new QLabel(u"●  Listening"_s, liveBody_);
@@ -85,8 +85,7 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     captionLabel_ = new QLabel(liveBody_);
     captionLabel_->setAlignment(Qt::AlignCenter);
     captionLabel_->setWordWrap(true);
-    captionLabel_->setStyleSheet(
-        u"color: #cbd5e1; font-size: 12px; padding: 6px 10px; background: rgba(15, 23, 42, 140); border-radius: 8px;"_s);
+    captionLabel_->setObjectName(u"callCaptionCard"_s);
     captionLabel_->hide();
     liveLay->addWidget(captionLabel_);
 
@@ -98,12 +97,10 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     tasksHeader_ = new QLabel(tr("SIDE-BY-SIDE TASKS"), tasksWrap_);
     tasksHeader_->setObjectName(u"sectionTag"_s);
     tasksList_ = new QListWidget(tasksWrap_);
+    tasksList_->setObjectName(u"callTasksList"_s);
     tasksList_->setMaximumHeight(92);
     tasksList_->setSelectionMode(QAbstractItemView::NoSelection);
     tasksList_->setFocusPolicy(Qt::NoFocus);
-    tasksList_->setStyleSheet(
-        u"QListWidget { background: rgba(15, 23, 42, 165); border: 1px solid #253047; border-radius: 8px; font-size: 11px; color: #e2e8f0; }"
-        "QListWidget::item { padding: 4px 6px; }"_s);
     twLay->addWidget(tasksHeader_);
     twLay->addWidget(tasksList_);
     tasksWrap_->hide();
@@ -117,21 +114,18 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     sumLay->setContentsMargins(2, 12, 2, 8);
     sumLay->setSpacing(10);
     auto *sumHeading = new QLabel(tr("Call Summary"), summaryPanel_);
-    sumHeading->setStyleSheet(u"font-size: 20px; font-weight: 700;"_s);
+    sumHeading->setObjectName(u"callSummaryHeading"_s);
     summaryMeta_ = new QLabel(summaryPanel_);
     summaryMeta_->setObjectName(u"mutedCaption"_s);
     summaryText_ = new QPlainTextEdit(summaryPanel_);
+    summaryText_->setObjectName(u"callSummaryText"_s);
     summaryText_->setReadOnly(true);
-    summaryText_->setStyleSheet(
-        u"background: rgba(15, 23, 42, 200); color: #e2e8f0; border: 1px solid #2a3449; border-radius: 10px; padding: 10px; font-size: 13px;"_s);
     auto *sumBtns = new QHBoxLayout;
     sumBtns->setSpacing(10);
     auto *copyBtn = new QPushButton(tr("Copy Summary"), summaryPanel_);
-    copyBtn->setObjectName(u"topChip"_s);
-    copyBtn->setMinimumHeight(44);
+    copyBtn->setObjectName(u"callSummaryCopyBtn"_s);
     auto *doneBtn = new QPushButton(tr("Back to Chat"), summaryPanel_);
     doneBtn->setObjectName(u"primary"_s);
-    doneBtn->setMinimumHeight(44);
     sumBtns->addWidget(copyBtn);
     sumBtns->addWidget(doneBtn, 1);
     sumLay->addWidget(sumHeading);
@@ -144,54 +138,57 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
     // Incoming call bar (Answer / Decline).
     incomingBar_ = new QWidget(this);
     auto *inLayout = new QHBoxLayout(incomingBar_);
-    inLayout->setSpacing(28);
-    inLayout->addStretch(1);
+    inLayout->setContentsMargins(8, 0, 8, 0);
+    inLayout->setSpacing(20);
     declineBtn_ = new QPushButton(tr("Decline"), incomingBar_);
     declineBtn_->setObjectName(u"callDecline"_s);
-    declineBtn_->setFixedSize(112, 54);
+    declineBtn_->setMinimumHeight(52);
+    declineBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     answerBtn_ = new QPushButton(tr("Answer"), incomingBar_);
     answerBtn_->setObjectName(u"callAnswer"_s);
-    answerBtn_->setFixedSize(112, 54);
-    inLayout->addWidget(declineBtn_);
-    inLayout->addWidget(answerBtn_);
-    inLayout->addStretch(1);
+    answerBtn_->setMinimumHeight(52);
+    answerBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    inLayout->addWidget(declineBtn_, 1);
+    inLayout->addWidget(answerBtn_, 1);
     root->addWidget(incomingBar_);
 
-    // Active call bar (Mute, Speak/Send, Summary, End) — 296px total, fits 360px narrow Android screens cleanly.
+    // Active call bar (Mute, Speak/Send, Recap, End) — 4 equal expanding pills across full width so
+    // "Unmute", "Speak", "Recap", and "End" never clip on narrow 360px screens.
     activeBar_ = new QWidget(this);
     auto *actLayout = new QHBoxLayout(activeBar_);
     actLayout->setContentsMargins(0, 0, 0, 0);
     actLayout->setSpacing(8);
-    actLayout->addStretch(1);
     muteBtn_ = new QPushButton(tr("Mute"), activeBar_);
     muteBtn_->setCheckable(true);
-    muteBtn_->setObjectName(u"topChip"_s);
-    muteBtn_->setFixedSize(64, 48);
+    muteBtn_->setObjectName(u"callActionBtn"_s);
+    muteBtn_->setMinimumHeight(46);
+    muteBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     speakBtn_ = new QPushButton(tr("Speak"), activeBar_);
-    speakBtn_->setObjectName(u"topChip"_s);
-    speakBtn_->setFixedSize(68, 48);
+    speakBtn_->setObjectName(u"callActionBtn"_s);
+    speakBtn_->setMinimumHeight(46);
+    speakBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     speakBtn_->setToolTip(tr("Tap to send what you just said or start speaking immediately"));
     summaryBtn_ = new QPushButton(tr("Recap"), activeBar_);
-    summaryBtn_->setObjectName(u"topChip"_s);
-    summaryBtn_->setFixedSize(64, 48);
+    summaryBtn_->setObjectName(u"callActionBtn"_s);
+    summaryBtn_->setMinimumHeight(46);
+    summaryBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     summaryBtn_->setToolTip(tr("Summarize our conversation and side-by-side tasks now"));
     endBtn_ = new QPushButton(tr("End"), activeBar_);
-    endBtn_->setObjectName(u"callEnd"_s);
-    endBtn_->setFixedSize(68, 52);
-    actLayout->addWidget(muteBtn_);
-    actLayout->addWidget(speakBtn_);
-    actLayout->addWidget(summaryBtn_);
-    actLayout->addWidget(endBtn_);
-    actLayout->addStretch(1);
+    endBtn_->setObjectName(u"callEndBtn"_s);
+    endBtn_->setMinimumHeight(46);
+    endBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    actLayout->addWidget(muteBtn_, 1);
+    actLayout->addWidget(speakBtn_, 1);
+    actLayout->addWidget(summaryBtn_, 1);
+    actLayout->addWidget(endBtn_, 1);
     root->addWidget(activeBar_);
 
     // Pocket lock overlay (dims screen to prevent accidental taps).
     pocketOverlay_ = new QWidget(this);
-    pocketOverlay_->setStyleSheet(u"background: rgba(5, 7, 10, 235);"_s);
+    pocketOverlay_->setObjectName(u"pocketOverlay"_s);
     auto *poLay = new QVBoxLayout(pocketOverlay_);
     auto *poBtn = new QPushButton(tr("Pocket Mode Active\nTap here to unlock"), pocketOverlay_);
-    poBtn->setFlat(true);
-    poBtn->setStyleSheet(u"color: #8b95a7; font-size: 14px; border: 1px dashed #252e3d; padding: 24px;"_s);
+    poBtn->setObjectName(u"pocketUnlockBtn"_s);
     poLay->addStretch(1);
     poLay->addWidget(poBtn, 0, Qt::AlignCenter);
     poLay->addStretch(1);
@@ -216,6 +213,28 @@ CallPage::CallPage(QWidget *parent) : QWidget(parent) {
 
     tickTimer_.setInterval(500);
     connect(&tickTimer_, &QTimer::timeout, this, &CallPage::updateTimerText);
+}
+
+void CallPage::setTokens(const ThemeTokens &tokens) {
+    tokens_ = tokens;
+    if (core_) {
+        core_->setGroundColor(tokens_.ground);
+        core_->setPanelColor(tokens_.panel);
+        core_->setLineColor(tokens_.line);
+        core_->setTextColor(tokens_.text);
+        core_->setMutedColor(tokens_.muted);
+        core_->setIdleColor(tokens_.idle);
+        core_->setWakeColor(tokens_.wake);
+        core_->setListenColor(tokens_.listen);
+        core_->setSttColor(tokens_.stt);
+        core_->setThinkColor(tokens_.think);
+        core_->setActColor(tokens_.act);
+        core_->setSpeakColor(tokens_.speak);
+        core_->setFastColor(tokens_.fast);
+        core_->setErrorColor(tokens_.error);
+    }
+    rebuildBackgroundCache();
+    update();
 }
 
 void CallPage::showIncoming(const QString &persona, const QString &reason) {
@@ -383,9 +402,11 @@ void CallPage::rebuildBackgroundCache() {
     const qreal dpr = devicePixelRatioF();
     bgCache_ = QPixmap(QSize(std::max(1, int(std::ceil(width() * dpr))), std::max(1, int(std::ceil(height() * dpr)))));
     bgCache_.setDevicePixelRatio(dpr);
-    bgCache_.fill(QColor(u"#070A0F"_s));
+    bgCache_.fill(tokens_.ground);
     QPainter bp(&bgCache_);
-    bp.setPen(QColor(34, 211, 238, 14));
+    QColor gridCol = tokens_.idle;
+    gridCol.setAlpha(18);
+    bp.setPen(gridCol);
     for (int x = 0; x < width(); x += 28) bp.drawLine(x, 0, x, height());
     for (int y = 0; y < height(); y += 28) bp.drawLine(0, y, width(), y);
 }
@@ -407,7 +428,7 @@ void CallPage::paintEvent(QPaintEvent *event) {
         const QRectF src(dirty.x() * dpr, dirty.y() * dpr, dirty.width() * dpr, dirty.height() * dpr);
         p.drawPixmap(dirty, bgCache_, src);
     } else {
-        p.fillRect(rect(), QColor(u"#070A0F"_s));
+        p.fillRect(rect(), tokens_.ground);
     }
 
     if (phase_ == Phase::Active || phase_ == Phase::Incoming) {
@@ -418,7 +439,9 @@ void CallPage::paintEvent(QPaintEvent *event) {
             const int span = std::min(width() - 80, 210);
             const int x0 = (width() - span) / 2;
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(34, 211, 238, recording_ ? 210 : 120));
+            QColor barCol = recording_ ? tokens_.listen : tokens_.idle;
+            barCol.setAlpha(recording_ ? 215 : 125);
+            p.setBrush(barCol);
             for (int i = 0; i < bars; ++i) {
                 const double env = std::sin(double(i) / (bars - 1) * 3.14159265);
                 const double amp = std::max(0.12, level_ * env);

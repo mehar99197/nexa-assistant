@@ -280,3 +280,25 @@ TEST_CASE("The chain says whether any of its providers can see, and lists the fi
     CHECK(seeing.chain->takesImages(u"m1"_s) == std::optional<bool>(true));
     CHECK(seeing.chain->imageModels() == QStringList{u"one-vision"_s});
 }
+
+TEST_CASE("When vision links fail on a picture request, the chain strips images and falls back to healthy text links") {
+    Chain c{{new FakeLink(u"Agy"_s), u"m1"_s}, {new FakeLink(u"NexaAI"_s), u"m2"_s}};
+    c.fakes[0]->images = false;
+    c.fakes[1]->images = true;
+    c.fakes[1]->outcomes = {{{}, Error{ErrorCode::Http, u"HTTP 403: Forbidden"_s}}};
+
+    const Chain::Outcome outcome = c.ask(withPicture());
+    REQUIRE_FALSE(outcome.error);
+    CHECK(outcome.text == u"from Agy"_s);
+    REQUIRE(c.fakes[0]->requests.size() == 1);
+    CHECK(c.fakes[0]->requests.first().messages.first().images.isEmpty());
+    CHECK(c.fakes[0]->requests.first().messages.first().text.contains(u"image attachment was omitted"_s));
+    CHECK(ProviderChain::meansUnavailable(Error{ErrorCode::Http, u"HTTP 403: Forbidden"_s}));
+
+    // And on the immediately following turn while the vision link is still sitting out, the chain
+    // must still strip images and use the healthy text link rather than failing with "cannot see images".
+    const Chain::Outcome secondTurn = c.ask(withPicture());
+    REQUIRE_FALSE(secondTurn.error);
+    CHECK(secondTurn.text == u"from Agy"_s);
+    CHECK(c.fakes[0]->requests.size() == 2);
+}

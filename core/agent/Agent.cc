@@ -1,6 +1,7 @@
 #include "core/agent/Agent.h"
 
 #include "core/Logging.h"
+#include "core/agent/CompletionGuard.h"
 #include "core/agent/Conversation.h"
 #include "core/ai/IAiProvider.h"
 #include "core/tools/TextToolParser.h"
@@ -27,6 +28,9 @@ void Agent::run(IAiProvider *provider, Conversation *conversation, const QString
     model_ = model;
     source_ = source;
     step_ = 0;
+    consecutiveContinuations_ = 0;
+    lastFailedSignature_.clear();
+    sameFailureCount_ = 0;
     pendingCalls_.clear();
     currentCall_.reset();
     pendingImages_.clear();
@@ -72,6 +76,14 @@ QList<ToolSpec> Agent::offeredTools() const {
         tools.removeIf([this](const ToolSpec &spec) { return hidden_.contains(spec.name); });
     }
     return tools;
+}
+
+QSet<QString> Agent::knownToolNames() const {
+    QSet<QString> names;
+    const QList<ToolSpec> tools = offeredTools();
+    names.reserve(tools.size());
+    for (const ToolSpec &spec : tools) names.insert(spec.name);
+    return names;
 }
 
 void Agent::requestStep() {
@@ -203,34 +215,68 @@ void Agent::onStepFinished(ChatStream *stream, FinishReason reason) {
 
     // Calls written as text: the convention for providers without tools, and a habit of some
     // models even with them.
+    const QSet<QString> knownNames = knownToolNames();
     if (calls.isEmpty()) {
-        QStringList known;
-        for (const ToolSpec &spec : offeredTools()) known.append(spec.name);
-        TextToolParser::Parsed parsed = TextToolParser::parse(text, known);
+        TextToolParser::Parsed parsed = TextToolParser::parse(text, knownNames);
         if (!parsed.calls.isEmpty()) {
             for (qsizetype i = 0; i < parsed.calls.size(); ++i) parsed.calls[i].id = u"text_%1_%2"_s.arg(step_).arg(i + 1);
             text = parsed.text;
             calls = parsed.calls;
         }
     }
-    // What the filter held back while the reply streamed: everything after the words already shown.
-    if (filtering_) {
+    const auto flushFiltered = [this](const QString &visible) {
+        if (!filtering_) return;
         const QString shown = filter_.shown();
         qsizetype start = 0;    // the filter never shows leading whitespace
-        while (start < text.size() && text.at(start).isSpace()) ++start;
+        while (start < visible.size() && visible.at(start).isSpace()) ++start;
         qsizetype common = 0;
-        while (common < shown.size() && start + common < text.size() && shown.at(common) == text.at(start + common)) {
+        while (common < shown.size() && start + common < visible.size() && shown.at(common) == visible.at(start + common)) {
             ++common;
         }
-        if (const QString rest = text.mid(start + common); !rest.trimmed().isEmpty()) emit textDelta(rest);
+        if (const QString rest = visible.mid(start + common); !rest.trimmed().isEmpty()) emit textDelta(rest);
+    };
+
+    if (calls.isEmpty() && autoContinue_ && step_ < maxSteps_) {
+        const CompletionGuard::Decision decision =
+            CompletionGuard::evaluate(reason, text, knownNames, consecutiveContinuations_, maxContinuations_);
+        if (decision.trigger != CompletionGuard::Trigger::None) {
+            const bool hideBrokenMarkup = decision.trigger == CompletionGuard::Trigger::MalformedToolCall;
+            const QString visible = hideBrokenMarkup ? CompletionGuard::cleanVisibleText(text) : text;
+            flushFiltered(visible);
+            if (!visible.trimmed().isEmpty() && !visible.endsWith(u'\n')) emit textDelta(u"\n"_s);
+            if (!text.isEmpty()) conversation_->addAssistant(text);
+            conversation_->addUser(decision.prompt);
+            ++consecutiveContinuations_;
+            qCDebug(lcAi) << "Agent auto-continuing after mid-task stop (trigger" << int(decision.trigger)
+                          << "round" << consecutiveContinuations_ << "of" << maxContinuations_ << ")";
+            requestStep();
+            return;
+        }
     }
+
+    // What the filter held back while the reply streamed: everything after the words already shown.
+    flushFiltered(text);
 
     if (calls.isEmpty()) {
         if (!text.isEmpty()) conversation_->addAssistant(text);
         stop(std::nullopt, reason);
         return;
     }
-    conversation_->addAssistant(text, calls);
+    consecutiveContinuations_ = 0;
+    QList<ToolCall> storedCalls = calls;
+    for (ToolCall &stored : storedCalls) {
+        const QString trimmed = stored.argumentsJson.trimmed();
+        if (trimmed.isEmpty()) {
+            stored.argumentsJson = u"{}"_s;
+            continue;
+        }
+        QJsonParseError parseError{};
+        const QJsonDocument parsed = QJsonDocument::fromJson(trimmed.toUtf8(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !parsed.isObject()) {
+            stored.argumentsJson = u"{\"_invalid_or_truncated_arguments\":true}"_s;
+        }
+    }
+    conversation_->addAssistant(text, storedCalls);
     pendingCalls_ = calls;
     runNextTool();
 }
@@ -251,7 +297,14 @@ void Agent::runNextTool() {
     QJsonParseError parseError;
     const QJsonDocument arguments = QJsonDocument::fromJson(call.argumentsJson.toUtf8(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !arguments.isObject()) {
-        const QString message = u"Error: the arguments were not a valid JSON object (%1)."_s.arg(parseError.errorString());
+        QString message = u"Error: the arguments were not a valid JSON object (%1)."_s.arg(parseError.errorString());
+        if (call.argumentsJson.size() > 1'500) {
+            message += u" The tool call output was likely truncated at the token limit — write large files in smaller "
+                       "parts (for example, write a skeleton first and append sections via run_command/python3 or "
+                       "smaller edits)."_s;
+        } else {
+            message += u" Re-issue the tool call with a valid JSON object of arguments and continue completing the request."_s;
+        }
         conversation_->addToolResult(call.id, call.name, message);
         currentCall_.reset();
         emit toolFinished(call.name, false, message, 0);
@@ -280,7 +333,24 @@ void Agent::runNextTool() {
                        [this, generation, call, timer](Result<ToolResult> result) {
         if (generation != generation_) return;  // cancelled meanwhile
         currentCall_.reset();
-        const QString text = result ? result.value().text : u"Error: "_s + result.error().message;
+        QString text = result ? result.value().text : u"Error: "_s + result.error().message;
+        if (result) {
+            lastFailedSignature_.clear();
+            sameFailureCount_ = 0;
+        } else {
+            const QString sig = call.name + u':' + call.argumentsJson.trimmed();
+            if (sig == lastFailedSignature_) {
+                ++sameFailureCount_;
+            } else {
+                lastFailedSignature_ = sig;
+                sameFailureCount_ = 1;
+            }
+            if (sameFailureCount_ >= 2) {
+                text += u"\n[Note: This exact tool call failed %1 times in a row. Do not repeat identical arguments — "
+                        "inspect current state first or switch to an alternative tool to finish the user's request.]"_s
+                            .arg(sameFailureCount_);
+            }
+        }
         conversation_->addToolResult(call.id, call.name, text);
         if (result && result.value().image) pendingImages_.append(*result.value().image);
         emit toolFinished(call.name, result.isOk(), summarize(text), timer.elapsed());

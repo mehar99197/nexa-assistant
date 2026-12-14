@@ -32,6 +32,7 @@ public:
 
     explicit CallPage(QWidget *parent = nullptr);
 
+    void setTokens(const ThemeTokens &tokens);
     void showIncoming(const QString &persona, const QString &reason);
     void showActive(const QString &persona, const QString &via = {});
     void showSummary(const QString &summary, int durationSec = 0);
@@ -67,6 +68,7 @@ private:
     QRect waveStripRect() const;
     void rebuildBackgroundCache();
 
+    ThemeTokens tokens_;
     Phase phase_{Phase::Active};
     bool muted_{false};
     bool pocket_{false};

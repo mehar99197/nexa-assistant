@@ -4,6 +4,7 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -14,6 +15,7 @@
 #include <QScrollArea>
 #include <QScroller>
 #include <QSignalBlocker>
+#include <QStyle>
 #include <QVBoxLayout>
 
 using namespace Qt::StringLiterals;
@@ -26,19 +28,21 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     outer->setSpacing(0);
 
     // Compact header bar.
-    auto *header = new QHBoxLayout;
-    header->setContentsMargins(12, 10, 12, 8);
+    auto *headerBar = new QWidget(this);
+    headerBar->setObjectName(u"phoneHeader"_s);
+    auto *header = new QHBoxLayout(headerBar);
+    header->setContentsMargins(12, 8, 12, 8);
     header->setSpacing(8);
-    auto *back = new QPushButton(tr("← Back"), this);
+    auto *back = new QPushButton(tr("← Back"), headerBar);
     back->setObjectName(u"topChip"_s);
     back->setCursor(Qt::PointingHandCursor);
     connect(back, &QPushButton::clicked, this, &ConnectPage::backClicked);
-    auto *title = new QLabel(tr("Connect & Call"), this);
-    title->setStyleSheet(u"font-size: 16px; font-weight: 700;"_s);
+    auto *title = new QLabel(tr("Connect & Assistant"), headerBar);
+    title->setObjectName(u"connectTitle"_s);
     header->addWidget(back);
     header->addWidget(title);
     header->addStretch(1);
-    outer->addLayout(header);
+    outer->addWidget(headerBar);
 
     auto *scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
@@ -53,10 +57,15 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     lay->setContentsMargins(14, 6, 14, 20);
     lay->setSpacing(12);
 
-    statusBanner_ = new QLabel(body);
+    statusCard_ = new QFrame(body);
+    statusCard_->setObjectName(u"connectStatusCard"_s);
+    auto *statusLay = new QVBoxLayout(statusCard_);
+    statusLay->setContentsMargins(12, 10, 12, 10);
+    statusBanner_ = new QLabel(statusCard_);
+    statusBanner_->setObjectName(u"connectStatusText"_s);
     statusBanner_->setWordWrap(true);
-    statusBanner_->setStyleSheet(u"padding: 10px; border-radius: 8px; border: 1px solid #2A323D;"_s);
-    lay->addWidget(statusBanner_);
+    statusLay->addWidget(statusBanner_);
+    lay->addWidget(statusCard_);
 
     // 1. Connection method selector (2x3 grid fits 360px comfortably).
     auto *routeTag = new QLabel(tr("CONNECTION MODE"), body);
@@ -78,11 +87,11 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     int idx = 0;
     for (const auto &[key, label] : modes) {
         auto *btn = new QPushButton(label, body);
-        btn->setObjectName(u"personaCard"_s);
+        btn->setObjectName(u"routeModeBtn"_s);
         btn->setCheckable(true);
         btn->setAutoExclusive(false);
         btn->setCursor(Qt::PointingHandCursor);
-        btn->setMinimumHeight(38);
+        btn->setMinimumHeight(40);
         group->addButton(btn);
         routeBtns_.insert(key, btn);
         grid->addWidget(btn, idx / 2, idx % 2);
@@ -176,6 +185,88 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     sumBtns->addStretch(1);
     lay->addLayout(sumBtns);
 
+    // 5. On-Device Android Assistant (Gemini-like voice & screen control).
+    auto *assistTag = new QLabel(tr("ON-DEVICE ANDROID ASSISTANT"), body);
+    assistTag->setObjectName(u"sectionTag"_s);
+    lay->addWidget(assistTag);
+
+    a11yStatusLabel_ = new QLabel(body);
+    a11yStatusLabel_->setWordWrap(true);
+    a11yStatusLabel_->setObjectName(u"mutedCaption"_s);
+    lay->addWidget(a11yStatusLabel_);
+
+    auto *assistSysBtns = new QHBoxLayout;
+    assistSysBtns->setSpacing(6);
+    auto *a11yBtn = new QPushButton(tr("Screen Control"), body);
+    a11yBtn->setObjectName(u"topChip"_s);
+    a11yBtn->setCursor(Qt::PointingHandCursor);
+    a11yBtn->setToolTip(tr("Open Android Accessibility Settings to enable Nexa Screen & Voice Control"));
+    connect(a11yBtn, &QPushButton::clicked, this, &ConnectPage::openAccessibilityRequested);
+    auto *defAssistBtn = new QPushButton(tr("Default Assistant"), body);
+    defAssistBtn->setObjectName(u"topChip"_s);
+    defAssistBtn->setCursor(Qt::PointingHandCursor);
+    defAssistBtn->setToolTip(tr("Open Android Digital Assistant settings to set Nexa as your voice assistant"));
+    connect(defAssistBtn, &QPushButton::clicked, this, &ConnectPage::openDefaultAssistantRequested);
+    assistSysBtns->addWidget(a11yBtn, 1);
+    assistSysBtns->addWidget(defAssistBtn, 1);
+    lay->addLayout(assistSysBtns);
+
+    auto *presetLbl = new QLabel(tr("On-device AI provider (when away from PC):"), body);
+    presetLbl->setObjectName(u"mutedCaption"_s);
+    lay->addWidget(presetLbl);
+    aiPresetCombo_ = new QComboBox(body);
+    aiPresetCombo_->setObjectName(u"aiPresetCombo"_s);
+    aiPresetCombo_->addItem(tr("Google Gemini"), u"gemini"_s);
+    aiPresetCombo_->addItem(tr("OpenRouter"), u"openrouter"_s);
+    aiPresetCombo_->addItem(tr("Groq"), u"groq"_s);
+    aiPresetCombo_->addItem(tr("OpenAI"), u"openai"_s);
+    aiPresetCombo_->addItem(tr("Custom OpenAI-compatible"), u"custom"_s);
+    lay->addWidget(aiPresetCombo_);
+
+    aiBaseUrlEdit_ = makeField(tr("API Base URL:"), u"https://generativelanguage.googleapis.com/v1beta/openai"_s);
+    auto *keyLbl = new QLabel(tr("API Key:"), body);
+    keyLbl->setObjectName(u"mutedCaption"_s);
+    aiApiKeyEdit_ = new QLineEdit(body);
+    aiApiKeyEdit_->setObjectName(u"aiApiKeyEdit"_s);
+    aiApiKeyEdit_->setEchoMode(QLineEdit::PasswordEchoOnEdit);
+    aiApiKeyEdit_->setPlaceholderText(tr("Paste API key for standalone AI"));
+    aiApiKeyEdit_->setClearButtonEnabled(true);
+    lay->addWidget(keyLbl);
+    lay->addWidget(aiApiKeyEdit_);
+    aiModelEdit_ = makeField(tr("Model ID:"), u"gemini-2.5-flash"_s);
+
+    phoneSpeakCheck_ = new QCheckBox(tr("Speak assistant replies aloud on this phone"), body);
+    phoneSpeakCheck_->setChecked(true);
+    lay->addWidget(phoneSpeakCheck_);
+
+    connect(aiPresetCombo_, &QComboBox::activated, this, [this](int idx) {
+        const QString p = aiPresetCombo_->itemData(idx).toString();
+        if (p == u"gemini"_s) {
+            aiBaseUrlEdit_->setText(u"https://generativelanguage.googleapis.com/v1beta/openai"_s);
+            aiModelEdit_->setText(u"gemini-2.5-flash"_s);
+        } else if (p == u"openrouter"_s) {
+            aiBaseUrlEdit_->setText(u"https://openrouter.ai/api/v1"_s);
+            aiModelEdit_->setText(u"google/gemini-2.5-flash"_s);
+        } else if (p == u"groq"_s) {
+            aiBaseUrlEdit_->setText(u"https://api.groq.com/openai/v1"_s);
+            aiModelEdit_->setText(u"llama-3.3-70b-versatile"_s);
+        } else if (p == u"openai"_s) {
+            aiBaseUrlEdit_->setText(u"https://api.openai.com/v1"_s);
+            aiModelEdit_->setText(u"gpt-4o-mini"_s);
+        }
+    });
+
+    auto *saveAssistBtn = new QPushButton(tr("Save Assistant Settings"), body);
+    saveAssistBtn->setObjectName(u"topChip"_s);
+    saveAssistBtn->setCursor(Qt::PointingHandCursor);
+    saveAssistBtn->setMinimumHeight(40);
+    connect(saveAssistBtn, &QPushButton::clicked, this, [this] {
+        emit assistantConfigChanged(aiPresetCombo_->currentData().toString(), aiBaseUrlEdit_->text().trimmed(),
+                                    aiApiKeyEdit_->text().trimmed(), aiModelEdit_->text().trimmed(),
+                                    phoneSpeakCheck_->isChecked());
+    });
+    lay->addWidget(saveAssistBtn);
+
     fpLabel_ = new QLabel(body);
     fpLabel_->setWordWrap(true);
     fpLabel_->setObjectName(u"mutedCaption"_s);
@@ -200,6 +291,21 @@ void ConnectPage::load(const State &s) {
     parallelCheck_->setChecked(s.parallelWork);
     autoSummaryCheck_->setChecked(s.autoSummary);
     summaryView_->setPlainText(s.lastSummary);
+    if (a11yStatusLabel_) {
+        a11yStatusLabel_->setText(
+            s.accessibilityEnabled
+                ? tr("● Phone Screen Control (Accessibility): ENABLED — Nexa can read screens, tap, type & scroll.")
+                : tr("○ Phone Screen Control (Accessibility): OFF — enable in Android Settings for full UI control."));
+    }
+    if (aiPresetCombo_) {
+        const QSignalBlocker b(aiPresetCombo_);
+        const int at = aiPresetCombo_->findData(s.aiPreset);
+        aiPresetCombo_->setCurrentIndex(at >= 0 ? at : 0);
+    }
+    if (aiBaseUrlEdit_) aiBaseUrlEdit_->setText(s.aiBaseUrl);
+    if (aiApiKeyEdit_) aiApiKeyEdit_->setText(s.aiApiKey);
+    if (aiModelEdit_) aiModelEdit_->setText(s.aiModel);
+    if (phoneSpeakCheck_) phoneSpeakCheck_->setChecked(s.phoneSpeakReplies);
 
     QStringList lines;
     if (!s.primaryAddress.isEmpty()) lines.append(tr("Paired: %1").arg(s.primaryAddress));
@@ -224,6 +330,12 @@ void ConnectPage::setConnectionStatus(bool online, const QString &via) {
     } else {
         statusBanner_->setText(tr("○ Offline — pick a route below and tap Save & Connect"));
     }
+    if (statusCard_) {
+        statusCard_->setProperty("online", online);
+        statusCard_->style()->unpolish(statusCard_);
+        statusCard_->style()->polish(statusCard_);
+        statusCard_->update();
+    }
     if (inAppCallBtn_) inAppCallBtn_->setEnabled(online);
     if (pstnCallBtn_) pstnCallBtn_->setEnabled(online);
 }
@@ -236,6 +348,11 @@ QString ConnectPage::selectedRoute() const {
 }
 
 void ConnectPage::emitApply() {
+    if (aiPresetCombo_ && aiBaseUrlEdit_ && aiApiKeyEdit_ && aiModelEdit_ && phoneSpeakCheck_) {
+        emit assistantConfigChanged(aiPresetCombo_->currentData().toString(), aiBaseUrlEdit_->text().trimmed(),
+                                    aiApiKeyEdit_->text().trimmed(), aiModelEdit_->text().trimmed(),
+                                    phoneSpeakCheck_->isChecked());
+    }
     emit applyConnectionRequested(selectedRoute(), tailscaleEdit_->text().trimmed(), domainEdit_->text().trimmed(),
                                   ngrokEdit_->text().trimmed(),
                                   callNumberEdit_ ? callNumberEdit_->text().trimmed() : QString(),

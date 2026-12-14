@@ -3,8 +3,8 @@ Version: @VERSION@
 Architecture: amd64
 Maintainer: Nexa Maintainers <tauseeqtufail649@gmail.com>
 Installed-Size: @INSTALLED_SIZE@
-Depends: libc6 (>= @GLIBC@), libstdc++6, libgcc-s1, libgl1, libglx0, libopengl0, libglvnd0, libegl1, libgbm1, libdrm2, dbus, polkitd | policykit-1, systemd
-Recommends: adb, wireplumber, libreoffice-writer, poppler-utils
+Depends: libc6 (>= @GLIBC@), libstdc++6, libgcc-s1, libssl3t64 | libssl3, ca-certificates, libgl1, libglx0, libopengl0, libglvnd0, libegl1, libgbm1, libdrm2, dbus, polkitd | policykit-1, systemd
+Recommends: adb, wireplumber, libreoffice-writer, poppler-utils, nodejs, npm
 Section: utils
 Priority: optional
 Homepage: https://assistant.nexadownloadmanager.com

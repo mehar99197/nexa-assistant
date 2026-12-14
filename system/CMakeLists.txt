@@ -24,6 +24,8 @@ add_library(nexa_system STATIC
     browser/BrowserService.h browser/BrowserService.cc
     browser/ChromeProfiles.h browser/ChromeProfiles.cc
     browser/PlaywrightInstaller.h browser/PlaywrightInstaller.cc
+    camera/CameraCapture.h camera/CameraCapture.cc
+    camera/CameraTools.h camera/CameraTools.cc
     commands/LocalCommandRunner.h commands/LocalCommandRunner.cc
     files/FileAccess.h files/FileAccess.cc
     files/AttachmentLoader.h files/AttachmentLoader.cc
@@ -57,6 +59,7 @@ target_link_libraries(nexa_system
         nexa_core
         nexa_proto
         Qt6::Gui
+        Qt6::Multimedia
     PRIVATE
         nexa_options
 )

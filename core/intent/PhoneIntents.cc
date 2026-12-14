@@ -160,6 +160,15 @@ std::optional<IntentMatch> keys(const IntentInput &input) {
     if (whole(u"lock\\s+"_s + kPhone + u"|lock(?:\\s+the\\s+screen)?"_s + kOnPhone, text).hasMatch()) {
         return tool(u"android_key"_s, {{u"key"_s, u"lock"_s}});
     }
+    if (whole(u"wake(?:\\s+up)?\\s+"_s + kPhone + u"|wake(?:\\s+up)?(?:\\s+the\\s+screen)?"_s + kOnPhone, text).hasMatch()) {
+        return tool(u"android_key"_s, {{u"key"_s, u"wake"_s}});
+    }
+    if (whole(u"(?:open\\s+|show\\s+)?(?:recents|recent\\s+apps)"_s + kOnPhone
+                  + u"|"_s + kPhone + u"\\s+(?:recents|recent\\s+apps)"_s,
+              text)
+            .hasMatch()) {
+        return tool(u"android_key"_s, {{u"key"_s, u"recents"_s}});
+    }
     if (QRegularExpressionMatch m = whole(u"(?:go\\s+|press\\s+)?(home|back)"_s + kOnPhone + u"|"_s + kPhone + u"\\s+(home|back)"_s,
                                           text);
         m.hasMatch()) {
@@ -168,10 +177,84 @@ std::optional<IntentMatch> keys(const IntentInput &input) {
     return std::nullopt;
 }
 
+std::optional<IntentMatch> status(const IntentInput &input) {
+    const QString &text = input.normalized;
+    if (whole(u"(?:check\\s+)?(?:what(?:'s| is)\\s+)?"_s + kPhone + u"\\s+(?:status|battery(?:\\s+level)?)"
+                  + u"|(?:check\\s+)?(?:the\\s+)?(?:battery(?:\\s+level)?|status)"_s + kOnPhone
+                  + u"|is\\s+"_s + kPhone + u"\\s+connected"_s,
+              text)
+            .hasMatch()) {
+        return tool(u"android_status"_s, {});
+    }
+    return std::nullopt;
+}
+
+std::optional<IntentMatch> swipe(const IntentInput &input) {
+    const QString &text = input.normalized;
+    if (QRegularExpressionMatch m = whole(u"scroll\\s+(down|up)"_s + kOnPhone
+                                              + u"|(?:on|in)\\s+"_s + kPhone + u"\\s*,?\\s+scroll\\s+(down|up)"_s,
+                                          text);
+        m.hasMatch()) {
+        const QString dir = m.captured(1).isEmpty() ? m.captured(2) : m.captured(1);
+        return tool(u"android_swipe"_s, {{u"direction"_s, dir == u"down" ? u"up"_s : u"down"_s}});
+    }
+    if (QRegularExpressionMatch m = whole(u"swipe\\s+(up|down|left|right)"_s + kOnPhone
+                                              + u"|(?:on|in)\\s+"_s + kPhone + u"\\s*,?\\s+swipe\\s+(up|down|left|right)"_s,
+                                          text);
+        m.hasMatch()) {
+        const QString dir = m.captured(1).isEmpty() ? m.captured(2) : m.captured(1);
+        return tool(u"android_swipe"_s, {{u"direction"_s, dir}});
+    }
+    return std::nullopt;
+}
+
+std::optional<IntentMatch> tapLabel(const IntentInput &input) {
+    const QString &text = input.normalized;
+    static const QString element = u"(?:on\\s+)?(?:the\\s+)?[\"']?(.+?)[\"']?(?:\\s+button)?"_s;
+    QRegularExpressionMatch m = whole(u"(?:on|in)\\s+"_s + kPhone + u"\\s*,?\\s+(?:tap|click)\\s+"_s + element, text);
+    if (!m.hasMatch()) m = whole(u"(?:tap|click)\\s+"_s + element + kOnPhone, text);
+    if (!m.hasMatch()) return std::nullopt;
+    const QString label = m.captured(1).trimmed();
+    if (label.isEmpty() || label == u"home" || label == u"back" || label == u"recents") return std::nullopt;
+    return tool(u"android_tap"_s, {{u"label"_s, label}});
+}
+
+std::optional<IntentMatch> typeOnPhone(const IntentInput &input) {
+    QRegularExpressionMatch m = whole(u"(?:on|in)\\s+"_s + kPhone + u"\\s*,?\\s+type\\s+(.+)"_s, input.raw, true);
+    if (!m.hasMatch()) m = whole(u"type\\s+(.+?)"_s + kOnPhone, input.raw, true);
+    if (!m.hasMatch()) return std::nullopt;
+    QString payload = m.captured(1).trimmed();
+    if (payload.size() >= 2 && (payload.front() == u'"' || payload.front() == u'\'') && payload.back() == payload.front()) {
+        payload = payload.mid(1, payload.size() - 2);
+    }
+    if (payload.isEmpty()) return std::nullopt;
+    IntentMatch match = tool(u"android_type"_s, {{u"text"_s, payload}});
+    match.verbatimPayload = true;
+    return match;
+}
+
+std::optional<IntentMatch> phoneCamera(const IntentInput &input) {
+    const QString &text = input.normalized;
+    if (whole(u"(?:see|look)\\s+through\\s+"_s + kPhone + u"\\s+camera"
+                  + u"|what\\s+do\\s+you\\s+see\\s+(?:on|through)\\s+"_s + kPhone + u"\\s+camera"_s,
+              text)
+            .hasMatch()) {
+        return askAfter(u"android_camera_photo"_s, u"Describe objectively what my phone's camera sees."_s);
+    }
+    if (whole(u"take\\s+(?:a\\s+)?(?:photo|picture)"_s + kOnPhone
+                  + u"|take\\s+(?:a\\s+)?(?:photo|picture)\\s+with\\s+"_s + kPhone + u"(?:\\s+camera)?"_s,
+              text)
+            .hasMatch()) {
+        return IntentMatch{.toolName = u"android_camera_photo"_s, .arguments = {{u"take_photo"_s, true}},
+                           .forwardToAgent = true, .agentPrompt = u"I took a photo with my phone camera — describe it."_s};
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 std::optional<IntentMatch> PhoneIntent::match(const IntentInput &input) const {
-    for (const auto handler : {screen, openApp, volume, media, call, message, inbox, keys}) {
+    for (const auto handler : {phoneCamera, screen, status, openApp, volume, media, call, message, inbox, keys, swipe, tapLabel, typeOnPhone}) {
         if (std::optional<IntentMatch> found = handler(input)) return found;
     }
     return std::nullopt;

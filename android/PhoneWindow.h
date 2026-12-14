@@ -9,16 +9,20 @@
 #include <QString>
 #include <QTimer>
 
+#include <memory>
 #include <optional>
 
 class QStackedWidget;
 
 namespace nexa {
 
+class AndroidPhoneDeviceBridge;
 class CallPage;
 class ChatPage;
 class ConnectPage;
+class IPhoneDeviceBridge;
 class PairPage;
+class PhoneAssistant;
 class PhoneSettings;
 class Recorder;
 class RingtonePlayer;
@@ -36,14 +40,32 @@ public:
 
     PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder *recorder, SpeechPlayer *player,
                 QWidget *parent = nullptr);
+    ~PhoneWindow() override;
 
     void setScheme(ThemeScheme scheme);
     // Paired: connect. Otherwise the pairing page.
     void start();
     // The PC handed over where it is and the code (over adb): pair as if they had been typed.
     void pairWith(const QString &address, const QString &code, const QString &name);
+    // Standalone Gemini-like on-device Android Assistant mode (works with or without a PC).
+    void enterStandaloneMode();
+    void triggerAssistant(const QString &query = {});
+    void setDeviceBridge(IPhoneDeviceBridge *bridge);
+    PhoneAssistant *assistant() const { return assistant_; }
+
+protected:
+    void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private:
+    struct PendingTrust {
+        RemoteEndpoint endpoint;
+        QString code;
+        QString name;
+        QString fingerprint;
+    };
+
+    void updateSafeAreaInsets();
     void showPairPage(const QString &reason = {});
     void onPairRequested(const QString &address, const QString &code, const QString &name);
     void pairAfterTrust(const RemoteEndpoint &endpoint, const QString &code, const QString &name);
@@ -57,9 +79,12 @@ private:
     void onRoutesLearned(const QList<nexa::RemoteRoute> &routes, const QString &fingerprint);
     void useLearnedRoutes();
     void onAsk(const QString &text);
+    void submitPrompt(const QString &text, bool fromVoice);
     void onAskWithFiles(const QString &text, const QStringList &filePaths);
     void onTalkPressed();
     void onTalkReleased();
+    void startNativeVoiceRecognition();
+    void pollBridgeEvents();
     void beginRecording();
     void startCallListening();
     void openConnectPage();
@@ -80,6 +105,11 @@ private:
     CallPage *call_{nullptr};
     ConnectPage *connect_{nullptr};
     RingtonePlayer *ringtone_{nullptr};
+    std::unique_ptr<AndroidPhoneDeviceBridge> defaultBridge_;
+    IPhoneDeviceBridge *deviceBridge_{nullptr};
+    PhoneAssistant *assistant_{nullptr};
+    QTimer bridgePollTimer_;
+    bool nativeSttActive_{false};
     QString activeCallId_;
     QString activeVia_;
     QString activePersonaName_;
@@ -96,6 +126,7 @@ private:
     CoreMode pcMode_{CoreMode::Idle};
     CoreNodes pcNodes_{NoNode};
     std::optional<CoreMode> localMode_;
+    std::optional<PendingTrust> pendingTrust_;
 };
 
 } // namespace nexa

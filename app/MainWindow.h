@@ -145,6 +145,7 @@ private:
     void showPhone(const QString &description);
     void showRemote();
     void showScreenSharing(bool shared);
+    void showCameraSharing(bool shared);
     void showBrowser();
     void showPhonePanel(bool connected);
     void showAppContext(const QString &name, const QString &hint);
@@ -211,6 +212,7 @@ private:
     QPushButton *stopAllButton_{nullptr};
     QAction *themeAction_{nullptr};
     QAction *shareScreenAction_{nullptr};
+    QAction *shareCameraAction_{nullptr};
     QAction *hardcoreAction_{nullptr};      // the Hardcore switch beside Share screen
     QLabel *hardcoreBanner_{nullptr};       // the countdown, the lock and its ways out, at the top of every design
     QLabel *statusLabel_{nullptr};
@@ -270,6 +272,7 @@ private:
     QLabel *hudHotkeyKey_{nullptr};
     QPushButton *hudHandsFreeBtn_{nullptr};
     QPushButton *hudVisionBtn_{nullptr};
+    QPushButton *hudCameraBtn_{nullptr};
     QPushButton *hudCallBtn_{nullptr};
     QPushButton *hudFloatBtn_{nullptr};
     QPushButton *hudMissionsBtn_{nullptr};

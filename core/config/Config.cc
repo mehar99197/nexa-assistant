@@ -248,12 +248,16 @@ RemoteConfig RemoteConfig::fromJson(const QJsonObject &json) {
 }
 
 QJsonObject AgentConfig::toJson() const {
-    return QJsonObject{{u"maxToolRounds"_s, maxToolRounds}};
+    return QJsonObject{{u"maxToolRounds"_s, maxToolRounds},
+                       {u"autoContinue"_s, autoContinue},
+                       {u"maxContinuations"_s, maxContinuations}};
 }
 
 AgentConfig AgentConfig::fromJson(const QJsonObject &json) {
     AgentConfig config;
     config.maxToolRounds = std::clamp(json.value(u"maxToolRounds"_s).toInt(config.maxToolRounds), 1, kMaxToolRounds);
+    config.autoContinue = json.value(u"autoContinue"_s).toBool(config.autoContinue);
+    config.maxContinuations = std::clamp(json.value(u"maxContinuations"_s).toInt(config.maxContinuations), 0, kMaxContinuations);
     return config;
 }
 
@@ -314,6 +318,7 @@ QJsonObject UiConfig::toJson() const {
                        {u"floating"_s, floating},
                        {u"startWithWindows"_s, startWithWindows},
                        {u"autoShareScreen"_s, autoShareScreen},
+                       {u"autoShareCamera"_s, autoShareCamera},
                        {u"pushToTalkKey"_s, pushToTalkKey}};
 }
 
@@ -327,6 +332,7 @@ UiConfig UiConfig::fromJson(const QJsonObject &json) {
     config.floating = json.value(u"floating"_s).toBool(false);
     config.startWithWindows = json.value(u"startWithWindows"_s).toBool(false);
     config.autoShareScreen = json.value(u"autoShareScreen"_s).toBool(false);
+    config.autoShareCamera = json.value(u"autoShareCamera"_s).toBool(false);
     const QString ptt = json.value(u"pushToTalkKey"_s).toString(config.pushToTalkKey).trimmed();
     if (!ptt.isEmpty() && ptt.size() <= 24) config.pushToTalkKey = ptt;
     return config;

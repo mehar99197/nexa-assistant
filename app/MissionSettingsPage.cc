@@ -2,6 +2,7 @@
 
 #include "core/mission/AgentRole.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -74,6 +75,26 @@ MissionSettingsPage::MissionSettingsPage(const Config &config, QWidget *parent) 
         form->addRow(row);
     }
     column->addWidget(box);
+
+    auto *completionBox = new QGroupBox(tr("Small-model completion & recovery"), this);
+    auto *compCol = new QVBoxLayout(completionBox);
+    autoContinue_ = new QCheckBox(tr("Auto-continue when a model stops mid-task or emits malformed tool markup"),
+                                  completionBox);
+    autoContinue_->setObjectName(u"autoContinue"_s);
+    autoContinue_->setChecked(config.agent.autoContinue);
+    compCol->addWidget(autoContinue_);
+    auto *contRow = new QHBoxLayout;
+    maxContinuations_ = new QSpinBox(completionBox);
+    maxContinuations_->setObjectName(u"maxContinuations"_s);
+    maxContinuations_->setRange(0, AgentConfig::kMaxContinuations);
+    maxContinuations_->setValue(config.agent.maxContinuations);
+    maxContinuations_->setEnabled(config.agent.autoContinue);
+    connect(autoContinue_, &QCheckBox::toggled, maxContinuations_, &QWidget::setEnabled);
+    contRow->addWidget(new QLabel(tr("Max recovery rounds per turn:"), completionBox));
+    contRow->addWidget(maxContinuations_);
+    contRow->addStretch();
+    compCol->addLayout(contRow);
+    column->addWidget(completionBox);
     column->addStretch();
 }
 
@@ -86,6 +107,11 @@ void MissionSettingsPage::store(MissionConfig &mission) const {
         if (!provider || !model || provider->currentData().toString().isEmpty()) continue;
         mission.roleModels.insert(roleKey(role), ModelChoice{provider->currentData().toString(), model->text().trimmed()});
     }
+}
+
+void MissionSettingsPage::storeAgent(AgentConfig &agent) const {
+    if (autoContinue_) agent.autoContinue = autoContinue_->isChecked();
+    if (maxContinuations_) agent.maxContinuations = maxContinuations_->value();
 }
 
 } // namespace nexa

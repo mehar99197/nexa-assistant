@@ -56,6 +56,10 @@ public:
     // The ProviderChain Nexa asks: the first choice (config.active()), then every other provider with
     // `fallback`, in list order. One that cannot be created is left out; none at all is an error.
     Result<std::unique_ptr<IAiProvider>> createChain(const Config &config) const;
+    // Builds a ProviderChain starting with `firstId` (optionally overriding its default model) and
+    // chaining all other `fallback == true` providers behind it.
+    Result<std::unique_ptr<IAiProvider>> createChainFrom(const Config &config, const QString &firstId,
+                                                         const QString &firstModel = {}) const;
 
     // The programs first (opencode, agy, Codex, Claude Code), then the hand-tuned entries, then every catalogue entry whose id is
     // not already there; the hand-tuned one wins on a clash and takes the catalogue's category, website, hint and

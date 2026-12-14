@@ -39,8 +39,11 @@ SHERPA_TOP='sherpa-onnx-v2.0.1-linux-x64-shared-lib'
 PIPER_URL='https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz'
 PIPER_SHA256='a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992'
 # Never bundled — the host's: glibc (tied to the kernel), libstdc++/libgcc (forward compatible, safer from the
-# host) and the GPU/GL driver stack (a driver bundled for one GPU crashes on another).
-DENY='^(ld-linux.*|libc|libm|libmvec|libanl|libdl|libpthread|librt|libresolv|libnss_[a-z]+|libstdc\+\+|libgcc_s|libGL|libGLX|libGLdispatch|libOpenGL|libEGL|libdrm|libgbm|libglapi)\.so'
+# host), OpenSSL 3 (libcrypto/libssl — Qt's TLS backend and FFmpeg stub dlopen libssl.so.3 at runtime, so bundling
+# only libcrypto.so.3 causes an OPENSSL_3.3.0 version mismatch against host libssl.so.3 on newer distros; keeping
+# both on the host gives matching ABI, OS security updates, and host CA/config compatibility), and the GPU/GL driver
+# stack (a driver bundled for one GPU crashes on another).
+DENY='^(ld-linux.*|libc|libm|libmvec|libanl|libdl|libpthread|librt|libresolv|libnss_[a-z]+|libstdc\+\+|libgcc_s|libcrypto|libssl|libGL|libGLX|libGLdispatch|libOpenGL|libEGL|libdrm|libgbm|libglapi)\.so'
 
 VERSION="$(sed -n 's/^\s*VERSION \([0-9][0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt" | head -1)"
 [[ -n "$VERSION" ]] || { echo "could not read the version from CMakeLists.txt" >&2; exit 1; }
@@ -50,11 +53,18 @@ echo "== Nexa Assistant $VERSION"
 if [[ $CONFIGURE -eq 1 || ! -f "$BUILD/build.ninja" ]]; then
     cmake -S "$ROOT" -B "$BUILD" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
-        -DNEXA_PACKAGED=ON -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=OFF -DNEXA_BUILD_PHONE=OFF \
+        -DNEXA_PACKAGED=ON -DNEXA_ENGINE_DIR=/usr/lib/nexa-assistant \
+        -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=OFF -DNEXA_BUILD_PHONE=OFF \
         -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
 fi
 grep -q 'NEXA_PACKAGED:BOOL=ON' "$BUILD/CMakeCache.txt" || { echo "$BUILD is not a packaged build (NEXA_PACKAGED=ON)" >&2; exit 1; }
 grep -q 'CMAKE_INSTALL_PREFIX:PATH=/usr$' "$BUILD/CMakeCache.txt" || { echo "$BUILD must be configured with CMAKE_INSTALL_PREFIX=/usr" >&2; exit 1; }
+# The engines are staged in /usr/lib/nexa-assistant below; a binary compiled to look anywhere else never finds them.
+grep -q '^NEXA_ENGINE_DIR:STRING=/usr/lib/nexa-assistant$' "$BUILD/CMakeCache.txt" || {
+    echo "$BUILD must be configured with -DNEXA_ENGINE_DIR=/usr/lib/nexa-assistant (the engines are staged there)" >&2
+    echo "  it has: $(grep '^NEXA_ENGINE_DIR:' "$BUILD/CMakeCache.txt" || echo 'no NEXA_ENGINE_DIR')" >&2
+    exit 1
+}
 cmake --build "$BUILD"
 
 # ── Stage ────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -133,6 +133,8 @@ TaskId MissionControl::add(const TaskRequest &request) {
 TaskRunner *MissionControl::makeRunner(Task &task) {
     auto runner = std::make_unique<TaskRunner>(task.id, task.source, executor_, registry_, this);
     runner->setMaxSteps(environment_->maxSteps());
+    runner->setAutoContinue(environment_->autoContinue());
+    runner->setMaxContinuations(environment_->maxContinuations());
     if (task.depth >= 1) {
         runner->setHiddenTools({QString(DelegateTool::kName)}, u"a sub-task cannot hand its work on again"_s);
     }

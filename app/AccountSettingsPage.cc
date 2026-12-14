@@ -30,7 +30,7 @@ AccountSettingsPage::AccountSettingsPage(const LocalApiConfig &localApi, Account
     auto *layout = new QVBoxLayout(this);
 
     // ---- Account & Licence
-    auto *accountBox = new QGroupBox(tr("Nexa Account & Licence"), this);
+    auto *accountBox = new QGroupBox(tr("Nexa Account && Licence"), this);
     auto *accountForm = new QFormLayout(accountBox);
 
     planLabel_ = new QLabel(accountBox);
@@ -117,7 +117,7 @@ AccountSettingsPage::AccountSettingsPage(const LocalApiConfig &localApi, Account
     updateProgress_->hide();
     checkUpdateButton_ = new QPushButton(tr("Check for updates"), updateBox);
     checkUpdateButton_->setObjectName(u"checkUpdatesButton"_s);
-    downloadUpdateButton_ = new QPushButton(tr("Download & Install"), updateBox);
+    downloadUpdateButton_ = new QPushButton(tr("Download && Install"), updateBox);
     downloadUpdateButton_->setObjectName(u"downloadUpdateButton"_s);
     downloadUpdateButton_->hide();
     auto *updateButtons = new QHBoxLayout;
@@ -200,7 +200,7 @@ AccountSettingsPage::AccountSettingsPage(const LocalApiConfig &localApi, Account
         if (account_) account_->deactivate();
     });
     connect(refreshUsageButton_, &QPushButton::clicked, this, [this] {
-        if (account_) account_->fetchUsage();
+        if (account_) account_->refresh();
     });
 
     connect(checkUpdateButton_, &QPushButton::clicked, this, &AccountSettingsPage::checkUpdates);
@@ -251,14 +251,16 @@ AccountSettingsPage::AccountSettingsPage(const LocalApiConfig &localApi, Account
                         updateNotesLabel_->show();
                     }
                     checkUpdateButton_->setEnabled(true);
-                    downloadUpdateButton_->setText(tr("Download & Install"));
+                    downloadUpdateButton_->setText(tr("Download && Install"));
                     downloadUpdateButton_->show();
                     downloadUpdateButton_->setEnabled(true);
                 });
         connect(updater_, &UpdateChecker::upToDate, this, [this] {
             checkUpdateButton_->setEnabled(true);
-            updateStatusLabel_->setText(
-                tr("You are on the latest version (%1).").arg(QCoreApplication::applicationVersion()));
+            const QString ver = QCoreApplication::applicationVersion().isEmpty()
+                ? QString::fromLatin1(NEXA_VERSION)
+                : QCoreApplication::applicationVersion();
+            updateStatusLabel_->setText(tr("You are on the latest version (%1).").arg(ver));
             downloadUpdateButton_->hide();
             updateNotesLabel_->hide();
         });
@@ -337,11 +339,14 @@ void AccountSettingsPage::refreshUsage() {
         return;
     }
     const Entitlements ent = account_->verifiedFeatures();
+    const bool canRefreshAccount = account_->isSignedIn() || account_->hasLicenseKey();
     if (!ent.nexaAi) {
         usageLabel_->setText(tr("Free plan — upgrade to Pro or Team for 1,000 Nexa AI requests/month."));
-        refreshUsageButton_->setEnabled(false);
+        refreshUsageButton_->setText(canRefreshAccount ? tr("Refresh plan && quota") : tr("Refresh quota"));
+        refreshUsageButton_->setEnabled(canRefreshAccount);
         return;
     }
+    refreshUsageButton_->setText(tr("Refresh quota"));
     refreshUsageButton_->setEnabled(true);
     const NexaAiUsage &u = account_->aiUsage();
     if (!u.known) {
@@ -359,6 +364,20 @@ void AccountSettingsPage::refreshUsage() {
 void AccountSettingsPage::refreshUpdateUi() {
     if (!updater_) {
         updateStatusLabel_->setText(tr("Updater unavailable."));
+        return;
+    }
+    if (const auto &latest = updater_->latestUpdate(); latest.has_value()) {
+        pendingVersion_ = latest->version;
+        pendingUrl_ = latest->url;
+        pendingSha256_ = latest->sha256;
+        updateStatusLabel_->setText(tr("Version %1 is available (verified signature).").arg(latest->version));
+        if (!latest->notes.trimmed().isEmpty()) {
+            updateNotesLabel_->setText(latest->notes.trimmed());
+            updateNotesLabel_->show();
+        }
+        downloadUpdateButton_->setText(tr("Download && Install"));
+        downloadUpdateButton_->show();
+        downloadUpdateButton_->setEnabled(true);
         return;
     }
     const QString ver = QCoreApplication::applicationVersion().isEmpty()

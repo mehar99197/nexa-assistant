@@ -44,6 +44,7 @@ public:
 
     void setScheme(ThemeScheme scheme);
     void applyRemoteTheme(const remote::ThemeStyle &style);
+    const ThemeTokens &tokens() const { return tokens_; }
     void setCustomAvatarPixmap(const QPixmap &pixmap);
     void setStatus(const QString &text, Status status);
     // The core's state, the satellites lit, and the words under the state's name.
@@ -76,6 +77,8 @@ signals:
     void callRequested();
     void pstnCallRequested();
     void connectRequested();
+    void accessibilityRequested();
+    void pairRequested();
     void summaryRequested();
     void unlockRequested();
     void approvalAnswered(quint64 id, bool allow);

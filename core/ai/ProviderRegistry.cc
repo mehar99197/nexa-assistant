@@ -81,20 +81,29 @@ Result<std::unique_ptr<IAiProvider>> ProviderRegistry::create(const ProviderConf
 Result<std::unique_ptr<IAiProvider>> ProviderRegistry::createChain(const Config &config) const {
     const ProviderConfig *first = config.active();
     if (!first) return Error{ErrorCode::NotFound, u"No AI provider is configured — open Settings."_s};
+    return createChainFrom(config, first->id);
+}
+
+Result<std::unique_ptr<IAiProvider>> ProviderRegistry::createChainFrom(const Config &config,
+                                                                       const QString &firstId,
+                                                                       const QString &firstModel) const {
+    const ProviderConfig *first = config.provider(firstId);
+    if (!first) return Error{ErrorCode::NotFound, u"No AI provider is configured — open Settings."_s};
     std::vector<ProviderChain::Link> links;
     std::optional<Error> firstError;
-    const auto add = [&](const ProviderConfig &provider) {
+    const auto add = [&](const ProviderConfig &provider, const QString &modelOverride) {
         Result<std::unique_ptr<IAiProvider>> created = create(provider);
         if (!created) {
             qCInfo(lcAi) << "left out of the chain:" << provider.name << "—" << created.error().message;
             if (!firstError) firstError = created.error();
             return;
         }
-        links.push_back({std::move(created).value(), provider.defaultModel});
+        links.push_back({std::move(created).value(),
+                         modelOverride.isEmpty() ? provider.defaultModel : modelOverride});
     };
-    add(*first);
+    add(*first, firstModel);
     for (const ProviderConfig &provider : config.providers) {
-        if (provider.id != first->id && provider.fallback) add(provider);
+        if (provider.id != first->id && provider.fallback) add(provider, {});
     }
     if (links.empty()) return *firstError;
     return std::unique_ptr<IAiProvider>(std::make_unique<ProviderChain>(std::move(links)));
@@ -217,7 +226,9 @@ ProviderPreset ProviderRegistry::nexaAiPreset() {
         .baseUrl = u"https://nexadownloadmanager.com/api/assistant/v1"_s,
         .requiresKey = false,
         .defaultModel = u"nexa-fast"_s,
-        .sttModel = u"nexa-fast"_s,
+        .sttModel = u"nexa-transcribe"_s,
+        .ttsModel = u"nexa-tts"_s,
+        .ttsVoice = u"nova"_s,
         .category = u"Cloud"_s,
         .website = u"https://nexadownloadmanager.com/assistant"_s,
         .hint = u"Managed Nexa AI relay (Pro & Team plans, 1,000 requests/month via your Nexa account)."_s,

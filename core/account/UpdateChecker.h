@@ -3,8 +3,10 @@
 #include <QObject>
 #include <QString>
 
+#include <memory>
 #include <optional>
 
+class QFile;
 class QNetworkAccessManager;
 class QNetworkReply;
 
@@ -36,6 +38,8 @@ public:
     // Launches the downloaded .exe installer on Windows or opens the .deb/folder on Linux.
     [[nodiscard]] static bool launchInstaller(const QString &filePath);
 
+    [[nodiscard]] const std::optional<ReleaseInfo> &latestUpdate() const { return latestUpdate_; }
+
     [[nodiscard]] static QString platformKey();
     [[nodiscard]] static bool isNewer(const QString &remote, const QString &current);
 
@@ -53,6 +57,9 @@ signals:
 private:
     QNetworkAccessManager *nam_{nullptr};
     QNetworkReply *downloadReply_{nullptr};
+    std::shared_ptr<QFile> activePartFile_;
+    QString activePartPath_;
+    std::optional<ReleaseInfo> latestUpdate_;
 };
 
 } // namespace nexa

@@ -186,6 +186,39 @@ TEST_CASE("Phone keys") {
     CHECK(key(u"lock my phone"_s) == u"lock"_s);
     CHECK(key(u"go home on my phone"_s) == u"home"_s);
     CHECK(key(u"phone back"_s) == u"back"_s);
+    CHECK(key(u"wake up my phone"_s) == u"wake"_s);
+    CHECK(key(u"recent apps on my phone"_s) == u"recents"_s);
+}
+
+TEST_CASE("Phone status, scrolling, tapping by label, typing and camera fast paths") {
+    const Fixture f;
+    CHECK(f.tool(u"check my phone battery"_s) == u"android_status"_s);
+    CHECK(f.tool(u"is my phone connected"_s) == u"android_status"_s);
+
+    const auto scrollDown = f.route(u"scroll down on my phone"_s);
+    REQUIRE(scrollDown);
+    CHECK(scrollDown->toolName == u"android_swipe"_s);
+    CHECK(scrollDown->arguments.value(u"direction"_s).toString() == u"up"_s);
+
+    const auto swipeLeft = f.route(u"swipe left on my phone"_s);
+    REQUIRE(swipeLeft);
+    CHECK(swipeLeft->toolName == u"android_swipe"_s);
+    CHECK(swipeLeft->arguments.value(u"direction"_s).toString() == u"left"_s);
+
+    const auto tap = f.route(u"tap Search on my phone"_s);
+    REQUIRE(tap);
+    CHECK(tap->toolName == u"android_tap"_s);
+    CHECK(tap->arguments.value(u"label"_s).toString() == u"search"_s);
+
+    const auto typed = f.route(u"type Hello World on my phone"_s);
+    REQUIRE(typed);
+    CHECK(typed->toolName == u"android_type"_s);
+    CHECK(typed->arguments.value(u"text"_s).toString() == u"Hello World"_s);
+
+    const auto cam = f.route(u"look through my phone camera"_s);
+    REQUIRE(cam);
+    CHECK(cam->toolName == u"android_camera_photo"_s);
+    CHECK(cam->forwardToAgent);
 }
 
 TEST_CASE("Sentences about a phone are not phone commands") {

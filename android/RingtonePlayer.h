@@ -24,11 +24,14 @@ public:
     bool isRinging() const { return ringing_; }
 
 private:
+    bool ensureSink();
     void playPulse();
 
     std::unique_ptr<QAudioSink> sink_;
     std::unique_ptr<QBuffer> buffer_;
     QByteArray chimePcm_;
+    QByteArray adaptedPcm_;
+    QByteArray sinkDeviceId_;
     QTimer repeat_;
     bool ringing_{false};
 };

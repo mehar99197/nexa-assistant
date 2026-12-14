@@ -287,3 +287,62 @@ TEST_CASE("AccountManager: OAuth device flow sign-in polls and acquires assistan
     CHECK_FALSE(account.isSignedIn());
     CHECK_FALSE(account.isPaid());
 }
+
+TEST_CASE("AccountManager: recovers Pro plan via /api/license/heartbeat when /api/license/validate returns HTTP 429", "[account]") {
+    credentialstore::clearForTesting();
+    const auto cleanup = qScopeGuard([] {
+        credentialstore::clearForTesting();
+        qunsetenv("NEXA_LICENSE_API_URL");
+        qunsetenv("NEXA_ALLOW_INSECURE_LICENSE_API");
+    });
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString settingsPath = dir.filePath(u"account.ini"_s);
+    const QString fp = AccountManager::deviceFingerprint(settingsPath);
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const QString signedJwt = test::signAssistantJwt(
+        u"pro"_s, fp, now, now + 86400,
+        QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiMonthlyRequests"_s, 1000},
+                    {u"ownVoice"_s, true}, {u"awayFromHome"_s, true}, {u"seats"_s, 1}},
+        u"assistant"_s, test::devSeed(), 42);
+
+    credentialstore::writeAccountToken(u"acct-tok-pro"_s);
+    int validateCalls = 0;
+    int heartbeatCalls = 0;
+    MockApiServer api([&](const QByteArray &, const QString &path, const QJsonObject &body, const QByteArray &) {
+        if (path == u"/api/license/validate"_s) {
+            ++validateCalls;
+            return MockApiServer::Reply{429, QByteArrayLiteral("{\"ok\":false}")};
+        }
+        if (path == u"/api/license/heartbeat"_s) {
+            ++heartbeatCalls;
+            CHECK(body.value(u"device_token"_s).toString() == u"acct-tok-pro"_s);
+            return MockApiServer::Reply{200, QJsonDocument(QJsonObject{
+                {u"valid"_s, true},
+                {u"activeSeats"_s, 1},
+                {u"token"_s, signedJwt},
+            }).toJson(QJsonDocument::Compact)};
+        }
+        if (path == u"/api/assistant/v1/usage"_s) {
+            return MockApiServer::Reply{200, QJsonDocument(QJsonObject{
+                {u"enabled"_s, true}, {u"plan"_s, u"pro"_s}, {u"used"_s, 5}, {u"limit"_s, 1000}, {u"remaining"_s, 995},
+            }).toJson(QJsonDocument::Compact)};
+        }
+        return MockApiServer::Reply{404, {}};
+    });
+
+    qputenv("NEXA_LICENSE_API_URL", api.licenseValidateUrl().toUtf8());
+    qputenv("NEXA_ALLOW_INSECURE_LICENSE_API", "1");
+
+    AccountManager account(settingsPath);
+    account.start();
+    REQUIRE(QTest::qWaitFor([&] { return account.isPaid(); }, 3000));
+    CHECK(validateCalls == 1);
+    CHECK(heartbeatCalls == 1);
+    CHECK(account.plan() == u"pro"_s);
+    CHECK(account.licenseToken() == signedJwt);
+    CHECK(account.verifiedFeatures().nexaAi);
+    REQUIRE(QTest::qWaitFor([&] { return account.aiUsage().known; }, 3000));
+    CHECK(account.aiUsage().remaining == 995);
+}

@@ -37,20 +37,19 @@ int main(int argc, char **argv) {
     const QCommandLineOption pairOption(u"pair"_s, u"Pair with Nexa at <address> on start."_s, u"address"_s);
     const QCommandLineOption codeOption(u"code"_s, u"The six-digit pairing code Settings → Remote shows."_s, u"code"_s);
     const QCommandLineOption nameOption(u"name"_s, u"What the PC lists this phone as."_s, u"name"_s);
-    parser.addOptions({pairOption, codeOption, nameOption});
+    const QCommandLineOption assistOption(u"assist"_s, u"Open directly into voice Assistant mode."_s);
+    const QCommandLineOption queryOption(u"query"_s, u"Optional prompt to run in Assistant mode."_s, u"text"_s);
+    parser.addOptions({pairOption, codeOption, nameOption, assistOption, queryOption});
 #ifdef Q_OS_ANDROID
     parser.parse(app.arguments());
 #else
     parser.process(app);
 #endif
 
-    // Nexa's own look, dark or light as the phone is set; then finger-sized controls.
-    const nexa::ThemeScheme scheme = nexa::NexaTheme::schemeFor(u"system"_s);
+    // Nexa Phone always wears Nexa's dark HUD theme so CallPage, PairPage, ConnectPage, and ChatPage
+    // stay visually cohesive regardless of Android's daytime system light mode.
+    const nexa::ThemeScheme scheme = nexa::ThemeScheme::Dark;
     nexa::NexaTheme::apply(&app, scheme);
-    app.setStyleSheet(app.styleSheet()
-                      + u"\nQPushButton { min-height: 44px; padding: 0 16px; }"
-                        "QLineEdit { min-height: 40px; }"
-                        "QToolButton#moreButton { min-height: 44px; min-width: 44px; }"_s);
 
     nexa::PhoneSettings settings;
     nexa::RemoteClient client;
@@ -71,10 +70,18 @@ int main(int argc, char **argv) {
     if (parser.isSet(pairOption)) intent.address = parser.value(pairOption);
     if (parser.isSet(codeOption)) intent.code = parser.value(codeOption);
     if (parser.isSet(nameOption)) intent.name = parser.value(nameOption);
+    if (parser.isSet(assistOption)) intent.assist = true;
+    if (parser.isSet(queryOption)) {
+        intent.assist = true;
+        intent.query = parser.value(queryOption);
+    }
     // Plain qWarning: the default category always reaches logcat, whatever the rules.
     if (intent.isPairing()) {
         qWarning().noquote() << "nexa launch: pairing with" << intent.address << "as" << intent.name;
         window.pairWith(intent.address, intent.code, intent.name);
+    } else if (intent.isAssist()) {
+        qWarning().noquote() << "nexa launch: assistant mode triggered";
+        window.triggerAssistant(intent.query);
     } else {
         qWarning().noquote() << "nexa launch: nothing handed over" << (intent.address.isEmpty() ? "(no address)" : "(no code)");
     }

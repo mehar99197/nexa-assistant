@@ -27,8 +27,8 @@ namespace nexa {
 
 namespace {
 
-constexpr int kProbeTimeoutMs = 10'000;
-constexpr int kRequestTimeoutMs = 15'000;
+constexpr int kProbeTimeoutMs = 4'500;
+constexpr int kRequestTimeoutMs = 10'000;
 
 bool isLoopback(const QString &host) {
     return host.compare(u"localhost"_s, Qt::CaseInsensitive) == 0 || QHostAddress(host).isLoopback();
@@ -181,6 +181,7 @@ void RemoteClient::pair(const QString &code, const QString &deviceName, std::fun
     QNetworkRequest request{QUrl(endpoint_.url(u"/api/pair"_s))};
     request.setRawHeader("ngrok-skip-browser-warning", "1");
     request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     request.setTransferTimeout(kRequestTimeoutMs);
     const QByteArray body = QJsonDocument(QJsonObject{{u"code"_s, code}, {u"name"_s, deviceName}}).toJson(QJsonDocument::Compact);
     QNetworkReply *reply = network_->post(request, body);
@@ -269,7 +270,7 @@ void RemoteClient::tryNext() {
     ++triedThisRound_;
     if (triedThisRound_ < count) {
         current_ = (current_ + 1) % count;
-        retry_.start(300);      // the next way at once — a phone away from home should not wait for each
+        retry_.start(120);      // the next way at once — a phone away from home should not wait for each
         setState(State::Connecting, u"trying another way…"_s);
         return;
     }
@@ -329,15 +330,19 @@ void RemoteClient::open() {
     rejected_ = false;
     welcomed_ = false;
     setState(State::Connecting, u"connecting…"_s);
-    QNetworkRequest request{QUrl(current().socketUrl())};
+    const RemoteEndpoint way = current();
+    QNetworkRequest request{QUrl(way.socketUrl())};
     // ngrok's free plan shows a browser a warning page first; an app says it is not one.
     request.setRawHeader("ngrok-skip-browser-warning", "1");
-    connectTimeout_.start();
+    const int timeoutMs = (!way.tls || isLoopback(way.host)) ? 1'200
+                        : way.tunnel                         ? 6'000
+                                                             : 3'500;
+    connectTimeout_.start(timeoutMs);
     socket_->open(request);
 }
 
 void RemoteClient::onConnected() {
-    connectTimeout_.start();    // also bound waiting for Welcome on lossy mobile networks
+    connectTimeout_.start(current().tunnel ? 6'000 : 3'500);    // also bound waiting for Welcome on lossy mobile networks
     socket_->sendTextMessage(QString::fromUtf8(remote::hello(token_)));
 }
 
@@ -501,6 +506,7 @@ void RemoteClient::uploadAsk(const QString &text, const QStringList &filePaths, 
     request.setRawHeader("ngrok-skip-browser-warning", "1");
     request.setRawHeader("Authorization", "Bearer " + token_.toUtf8());
     request.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     request.setTransferTimeout(kRequestTimeoutMs);
     const QByteArray body = QJsonDocument(QJsonObject{
         {u"text"_s, text.trimmed()},
@@ -602,6 +608,7 @@ bool RemoteClient::sendCallMode(bool parallelWork, bool autoSummary) {
 void RemoteClient::fetch(const QString &path, std::function<void(Result<QByteArray>)> done) {
     QNetworkRequest request{QUrl(current().url(path))};
     request.setRawHeader("ngrok-skip-browser-warning", "1");
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     request.setTransferTimeout(kRequestTimeoutMs);
     QNetworkReply *reply = network_->get(request);
     guard(reply);

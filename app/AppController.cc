@@ -39,9 +39,56 @@ namespace {
 
 const QLatin1StringView kScreenshotTool{"take_screenshot"};
 const QLatin1StringView kBrowserScreenshotTool{"browser_take_screenshot"};
+const QLatin1StringView kCameraSnapshotTool{"camera_snapshot"};
 // The screen as text (M27): the same consent as a picture of it.
 const QLatin1StringView kScreenTools[] = {"screen_snapshot"_L1, "screen_read"_L1, "screen_click"_L1, "screen_type"_L1,
                                           "screen_wait_for"_L1};
+
+const PersonaSpec *resolvePersonaByQuery(const QString &raw) {
+    const QString q = raw.trimmed().toLower();
+    if (q.isEmpty()) return nullptr;
+    static const QHash<QString, QString> aliases{
+        {u"companion"_s, u"best_friend"_s},
+        {u"friend"_s, u"best_friend"_s},
+        {u"commander"_s, u"jarvis"_s},
+        {u"butler"_s, u"jarvis"_s},
+        {u"engineer"_s, u"developer"_s},
+        {u"coder"_s, u"developer"_s},
+        {u"dev"_s, u"developer"_s},
+        {u"security"_s, u"cybersec"_s},
+        {u"cybersecurity"_s, u"cybersec"_s},
+        {u"hacker"_s, u"hacker_analyst"_s},
+        {u"red team"_s, u"hacker_analyst"_s},
+        {u"scientist"_s, u"researcher"_s},
+        {u"tutor"_s, u"teacher"_s},
+        {u"productivity"_s, u"coach"_s},
+        {u"startup"_s, u"founder"_s},
+        {u"finance"_s, u"finance_guide"_s},
+        {u"lawyer"_s, u"lawyer_analyst"_s},
+        {u"contract"_s, u"lawyer_analyst"_s},
+        {u"gf"_s, u"girlfriend"_s},
+        {u"bf"_s, u"boyfriend"_s},
+        {u"sensei"_s, u"anime_sensei"_s},
+        {u"shinobi"_s, u"anime_sensei"_s},
+        {u"ninja"_s, u"anime_sensei"_s},
+        {u"health"_s, u"wellness"_s},
+        {u"default"_s, u"assistant"_s},
+    };
+    const QString mapped = aliases.value(q, q);
+    if (const PersonaSpec *exact = CharacterCatalog::findPersona(mapped)) return exact;
+    for (const PersonaSpec &spec : CharacterCatalog::allPersonas()) {
+        if (spec.name.compare(q, Qt::CaseInsensitive) == 0
+            || spec.id.compare(q, Qt::CaseInsensitive) == 0) {
+            return &spec;
+        }
+    }
+    for (const PersonaSpec &spec : CharacterCatalog::allPersonas()) {
+        if (spec.name.contains(q, Qt::CaseInsensitive) || spec.id.contains(q, Qt::CaseInsensitive)) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
 
 // A gateway's auto/* routing combos are slow, so never pick one as the default.
 QString pickDefaultModel(const QStringList &models) {
@@ -69,6 +116,7 @@ AppController::AppController(AppServices services, Config config, QString enviro
       config_(std::move(config)),
       environment_(std::move(environment)) {
     applyScreenSharing();   // off until asked: the model works without looking
+    applyCameraSharing();   // off until explicitly enabled by the user
     contextExpiry_.setSingleShot(true);
     connect(&contextExpiry_, &QTimer::timeout, this, &AppController::refreshAppContext);
     services_.policy->setMode(PolicyEngine::modeFromString(config_.policyMode));
@@ -206,10 +254,18 @@ AppController::AppController(AppServices services, Config config, QString enviro
 
     if (AccountManager *account = services_.account) {
         const auto onAccountUpdated = [this] {
-            applyVoiceConfig();
-            const ProviderConfig *active = config_.active();
-            if (provider_ && active && ProviderRegistry::isNexaManaged(*active) && !isBusy()) {
-                reloadProviders();
+            const bool usesNexaAi = std::any_of(config_.providers.cbegin(), config_.providers.cend(),
+                                                &ProviderRegistry::isNexaManaged);
+            if (!usesNexaAi) {
+                applyVoiceConfig();
+                return;
+            }
+            spare_.reset();
+            if (provider_ && !isBusy()) {
+                reloadProviders();      // start() rebuilds providers and applies voice config once
+            } else {
+                if (provider_) rebuildProvider();
+                applyVoiceConfig();
             }
         };
         connect(account, &AccountManager::entitlementChanged, this, onAccountUpdated);
@@ -252,14 +308,21 @@ void AppController::start() {
 
 void AppController::updateConfig(const Config &config) {
     // Running tasks go on with the providers they have; the next ones are made from the new settings.
+    const bool providersChanged = config_.activeProvider != config.activeProvider || config_.providers != config.providers;
+    const bool voiceChanged = config_.voice != config.voice;
+    const bool themeDidChange = config_.ui.theme != config.ui.theme;
     config_ = config;
     services_.policy->setMode(PolicyEngine::modeFromString(config_.policyMode));
     mission_->setConfig(config_.mission);
     refreshAppContext();    // a new policy may change whether commands are typed
     persist();
     emit configChanged(config_);
-    emit themeChanged(config_.ui.theme);
-    start();    // rebuilds the provider and the voice backends
+    if (themeDidChange) emit themeChanged(config_.ui.theme);
+    if (providersChanged || !provider_) {
+        start();    // rebuilds the provider and the voice backends
+    } else if (voiceChanged) {
+        applyVoiceConfig();
+    }
 }
 
 void AppController::reloadProviders() {
@@ -383,6 +446,11 @@ quint64 AppController::submit(const QString &text, const QString &source, const 
         request.answer = screenShared_ ? tr("Your screen is shared: I will look at it when a request needs that.")
                                        : tr("Screen sharing is off: I will work through commands and tools without "
                                             "looking at your screen.");
+    } else if (match && match->shareCamera) {
+        setCameraShared(*match->shareCamera);
+        request.answer = cameraShared_
+                             ? tr("Camera sharing is on: I can take an opt-in camera snapshot when you ask.")
+                             : tr("Camera sharing is off: camera_snapshot is withheld until you enable it again.");
     } else if (match) {
         request.fastPath = match;
         // A command asked for while the user is in a terminal Nexa opened is typed into that terminal, where they can
@@ -480,8 +548,8 @@ QList<quint64> AppController::addTasks(const QStringList &lines, const std::opti
         request.model = model;
         request.hardcore = hardcore || (hardcore_ && hardcore_->isSwitchOn());
         if (!model) {
-            if (const std::optional<IntentMatch> match = services_.router->route(text); match && !match->panic
-                                                                                      && !match->shareScreen) {
+            if (const std::optional<IntentMatch> match = services_.router->route(text);
+                match && !match->panic && !match->shareScreen && !match->shareCamera) {
                 request.fastPath = match;
             }
         }
@@ -566,6 +634,22 @@ void AppController::carryOut(const IntentMatch &match, const QString &source) {
         hardcore_->setSwitch(true);
         return acknowledge(tr("Hardcore mode is on: the next task locks your keyboard and mouse until it is done. %1")
                                .arg(hardcoreWaysOut()),
+                           source);
+    }
+    case Control::SwitchPersona: {
+        const PersonaSpec *spec = resolvePersonaByQuery(match.target);
+        if (!spec) {
+            return acknowledge(tr("Unknown character persona “%1”. Open the Character tab to pick from all 20 personas.")
+                                   .arg(match.target),
+                               source);
+        }
+        config_.character.persona = spec->id;
+        if (config_.character.avatarLook != u"custom"_s && !spec->suggestedAvatar.isEmpty()) {
+            config_.character.avatarLook = spec->suggestedAvatar;
+        }
+        persist();
+        emit configChanged(config_);
+        return acknowledge(tr("Switched character to %1 (full system and Android control stays active).").arg(spec->name),
                            source);
     }
     }
@@ -748,6 +832,27 @@ void AppController::setAutoShareScreen(bool shared) {
     persist();
 }
 
+void AppController::setCameraShared(bool shared) {
+    if (cameraShared_ == shared) return;
+    cameraShared_ = shared;
+    applyCameraSharing();
+    qCInfo(lcApp) << "camera sharing" << (shared ? "on" : "off");
+    emit cameraSharingChanged(shared);
+}
+
+void AppController::setAutoShareCamera(bool shared) {
+    setCameraShared(shared);
+    if (config_.ui.autoShareCamera == shared) return;
+    config_.ui.autoShareCamera = shared;
+    persist();
+}
+
+void AppController::askAboutCamera(const QString &question) {
+    if (!cameraShared_) setCameraShared(true);
+    askAboutPicture(u"camera_snapshot"_s, {}, question,
+                    tr("Describe objectively what is visible in front of my camera."));
+}
+
 QString AppController::appContextName() const {
     return services_.context && services_.context->isActive() ? services_.context->app().name : QString();
 }
@@ -804,6 +909,17 @@ void AppController::applyScreenSharing() {
                                             "browser, browser_snapshot reads the page as text); if the request cannot be "
                                             "done without the screen, ask the user to switch Share screen on."_s);
         }
+    }
+}
+
+void AppController::applyCameraSharing() {
+    if (!services_.tools) return;
+    if (cameraShared_) {
+        services_.tools->offer(kCameraSnapshotTool);
+    } else {
+        services_.tools->withhold(kCameraSnapshotTool,
+                                  u"camera sharing is off. Ask the user to enable Share camera (Ctrl+Shift+C or the "
+                                  "Camera toggle) before capturing a webcam frame."_s);
     }
 }
 
@@ -992,7 +1108,8 @@ Result<std::shared_ptr<IAiProvider>> AppController::createProvider(const ModelCh
         !services_.account->verifiedFeatures().nexaAi) {
         return Error{ErrorCode::Unauthorized, tr("Nexa AI requires a Pro or Team plan (Settings → Account).")};
     }
-    Result<std::unique_ptr<IAiProvider>> created = services_.providers->create(runtimeProvider(*chosen));
+    Result<std::unique_ptr<IAiProvider>> created =
+        services_.providers->createChainFrom(runtimeConfig(), chosen->id, modelFor(choice));
     if (!created) return created.error();
     return shareProvider(std::move(created).value());
 }
@@ -1001,13 +1118,20 @@ QString AppController::modelFor(const ModelChoice &choice) {
     if (choice.isAuto()) return currentModel();
     const ProviderConfig *chosen = config_.provider(choice.provider);
     if (!choice.model.isEmpty()) {
-        // When routing nexa-smart / nexa-fast on the managed Nexa AI relay, fall back gracefully to the
-        // loaded active model if this relay's /models response does not expose the requested alias yet.
-        const ProviderConfig *active = config_.active();
-        if (chosen && ProviderRegistry::isNexaManaged(*chosen) && active && active->id == chosen->id
-            && !models_.isEmpty() && !models_.contains(choice.model)
-            && (choice.model == u"nexa-smart"_s || choice.model == u"nexa-fast"_s)) {
-            return currentModel();
+        // When routing nexa-smart / nexa-fast on the managed Nexa AI relay, fall back gracefully to
+        // nexa-fast (or currentModel()) whenever /models has not advertised nexa-smart yet — including
+        // before /models finishes loading or when Nexa AI is not the active provider.
+        if (chosen && ProviderRegistry::isNexaManaged(*chosen)) {
+            const ProviderConfig *active = config_.active();
+            const bool activeHasIt = active && active->id == chosen->id && models_.contains(choice.model);
+            if (choice.model == u"nexa-smart"_s && !activeHasIt) {
+                if (active && active->id == chosen->id && !models_.isEmpty()) return currentModel();
+                return chosen->defaultModel.isEmpty() ? u"nexa-fast"_s : chosen->defaultModel;
+            }
+            if (choice.model == u"nexa-fast"_s && active && active->id == chosen->id
+                && !models_.isEmpty() && !models_.contains(choice.model)) {
+                return currentModel();
+            }
         }
         return choice.model;
     }
@@ -1050,6 +1174,14 @@ int AppController::maxSteps() {
     return config_.agent.maxToolRounds;
 }
 
+bool AppController::autoContinue() {
+    return config_.agent.autoContinue;
+}
+
+int AppController::maxContinuations() {
+    return config_.agent.maxContinuations;
+}
+
 void AppController::setWakeWordForced(bool on) {
     wakeForced_ = on;
     applyVoiceConfig();
@@ -1079,6 +1211,10 @@ void AppController::refreshCoreMode() {
 void AppController::credentialsRequired(const Error &error, bool told) {
     const ProviderConfig *active = config_.active();
     if (active && ProviderRegistry::isNexaManaged(*active)) {
+        if (services_.account && services_.account->verifiedFeatures().nexaAi) {
+            services_.account->sendHeartbeat();
+            return;
+        }
         const QString msg = describe(error);
         if (!told) emit replyNotice(msg);
         emit accountRequired(msg);
@@ -1105,25 +1241,28 @@ ProviderConfig AppController::runtimeProvider(const ProviderConfig &provider) co
         // Enable cloud-first speech through Nexa AI automatically when signed in
         // (falls back to other cloud voice providers and then local whisper.cpp / Piper / OS speech).
         if (!copy.apiKey.isEmpty() && services_.account->verifiedFeatures().nexaAi) {
-            if (copy.sttModel.trimmed().isEmpty()) {
+            const QString trimmedStt = copy.sttModel.trimmed();
+            if (trimmedStt.isEmpty() || trimmedStt == u"nexa-fast"_s || trimmedStt == u"nexa-smart"_s) {
                 QString sttModel;
                 if (const ProviderConfig *active = config_.active(); active && active->id == copy.id) {
                     for (const QString &m : models_) {
-                        if (m.startsWith(u"nexa-stt"_s, Qt::CaseInsensitive)) {
+                        if (m.startsWith(u"nexa-transcribe"_s, Qt::CaseInsensitive)
+                            || m.startsWith(u"nexa-stt"_s, Qt::CaseInsensitive)) {
                             sttModel = m;
                             break;
                         }
                         if (sttModel.isEmpty() && CloudVoices::isRecognitionModel(m)) sttModel = m;
                     }
                 }
-                copy.sttModel = sttModel.isEmpty() ? u"nexa-fast"_s : sttModel;
+                copy.sttModel = sttModel.isEmpty() ? u"nexa-transcribe"_s : sttModel;
             }
             if (copy.ttsModel.trimmed().isEmpty() && !models_.isEmpty()) {
                 const ProviderConfig *active = config_.active();
                 if (active && active->id == copy.id) {
                     QString voiceModel;
                     for (const QString &m : models_) {
-                        if (m.startsWith(u"nexa-voice"_s, Qt::CaseInsensitive)) {
+                        if (m.startsWith(u"nexa-tts"_s, Qt::CaseInsensitive)
+                            || m.startsWith(u"nexa-voice"_s, Qt::CaseInsensitive)) {
                             voiceModel = m;
                             break;
                         }
@@ -1174,6 +1313,12 @@ QString AppController::basePrompt(const QString &source) const {
                persona && !persona->systemPrompt.isEmpty()) {
         prompt += u"\n\nPersona (%1): %2"_s.arg(persona->name, persona->systemPrompt);
     }
+    prompt += u"\n\nCharacter & Full-Control Execution Discipline: Keep the active character's communication style while "
+              "remaining reality-grounded as a software AI assistant, and keep 100% of Nexa's desktop, browser, screen, "
+              "camera, and Android control tools active regardless of character persona. Never announce an action "
+              "(\"Let me check...\", \"Next I'll...\") without issuing the tool call in the same turn, and never stop "
+              "mid-task: execute every required step in an Observe → Act → Verify loop until the user's request is "
+              "completed and verified."_s;
     if (services_.voice) prompt += u"\n\n"_s + voicePromptParagraph(config_.voice.wakeName);
     if (!screenShared_) {
         prompt += u"\n\nThe user is not sharing their screen, so you cannot see it: take_screenshot and the screen_* tools "
@@ -1185,6 +1330,14 @@ QString AppController::basePrompt(const QString &source) const {
                   "text — every element has a ref for screen_click, screen_type and screen_read, and it works whether or "
                   "not you can see images — and take_screenshot when only a picture will do (drawings, photos, a game, or "
                   "a window that exposes nothing)."_s;
+    }
+    if (cameraShared_) {
+        prompt += u"\n\nCamera sharing is ON (opt-in visual snapshots). When the user asks you to look through the "
+                  "camera or inspect something held up to the webcam, call camera_snapshot (or camera_list to see "
+                  "available cameras) and describe objective visual observations (visible objects, text, lighting, "
+                  "posture) clearly without claiming literal human sight or feeling human emotions."_s;
+    } else {
+        prompt += u"\n\nCamera sharing is OFF: camera_snapshot is withheld until the user switches Share camera on."_s;
     }
     if (const QString browser = browserParagraph(); !browser.isEmpty()) prompt += u"\n\n"_s + browser;
     if (services_.context) {
@@ -1238,6 +1391,12 @@ QString AppController::describe(const Error &error) const {
         return tr("Cannot reach %1 at %2 — is it running?").arg(name, active ? active->baseUrl : QString());
     case ErrorCode::Unauthorized:
         if (active && ProviderRegistry::isNexaManaged(*active)) {
+            if (services_.account && services_.account->verifiedFeatures().nexaAi) {
+                if (error.message.startsWith(u"HTTP 403"_s)) {
+                    return tr("Nexa AI gateway refused the request (%1). Try again in a moment.").arg(error.message);
+                }
+                return tr("Nexa AI session token is refreshing (%1) — please try again.").arg(error.message);
+            }
             return tr("Nexa AI requires an active Pro or Team licence in Settings → Account (%1).").arg(error.message);
         }
         if (active && ProviderRegistry::isProgramKind(active->kind)) {

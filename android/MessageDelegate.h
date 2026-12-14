@@ -4,6 +4,7 @@
 #include "ui/NexaTheme.h"
 
 #include <QFont>
+#include <QHash>
 #include <QRect>
 #include <QStyledItemDelegate>
 
@@ -42,6 +43,8 @@ private:
     BubbleStyle bubbles_{BubbleStyle::Bubbles};
     int radius_{14};
     FontFace face_{FontFace::Sans};
+    mutable QHash<quint64, Shape> shapeCache_;
+    mutable QString cachedFontKey_;
 };
 
 } // namespace nexa

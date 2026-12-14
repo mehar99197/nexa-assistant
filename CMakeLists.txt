@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(Nexa
-    VERSION 1.5.0
+    VERSION 1.6.1
     DESCRIPTION "Nexa — Mission Control AI assistant (C++20, Qt 6 Widgets)"
     LANGUAGES CXX)
 
@@ -83,7 +83,9 @@ if(NEXA_PACKAGED)
     if(WIN32)
         set(NEXA_ENGINE_DIR_DEFAULT "engines")
     else()
-        set(NEXA_ENGINE_DIR_DEFAULT "${CMAKE_INSTALL_FULL_LIBDIR}/nexa-assistant")
+        # Not CMAKE_INSTALL_FULL_LIBDIR: on Debian with the prefix /usr that is the multiarch lib/x86_64-linux-gnu,
+        # while scripts/build-deb.sh stages the engines in <prefix>/lib/nexa-assistant.
+        set(NEXA_ENGINE_DIR_DEFAULT "${CMAKE_INSTALL_PREFIX}/lib/nexa-assistant")
     endif()
 else()
     set(NEXA_ENGINE_DIR_DEFAULT "")
@@ -149,7 +151,9 @@ if(UNIX AND NOT ANDROID AND NOT APPLE)
         DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/system-services")
     install(FILES packaging/org.nexa.Helper.conf DESTINATION /etc/dbus-1/system.d)
     install(FILES packaging/org.nexa.helper.policy DESTINATION "${CMAKE_INSTALL_DATADIR}/polkit-1/actions")
-    install(FILES "${CMAKE_BINARY_DIR}/packaging/nexa-helper.service" DESTINATION "${CMAKE_INSTALL_LIBDIR}/systemd/system")
+    # lib/systemd/system, never CMAKE_INSTALL_LIBDIR: on Debian that is lib/x86_64-linux-gnu, which systemd does
+    # not read (it reads /usr/lib/systemd/system and /usr/local/lib/systemd/system), and D-Bus activation fails.
+    install(FILES "${CMAKE_BINARY_DIR}/packaging/nexa-helper.service" DESTINATION "lib/systemd/system")
     install(FILES packaging/org.nexa.Assistant.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
     install(FILES packaging/org.nexa.Assistant.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
 endif()

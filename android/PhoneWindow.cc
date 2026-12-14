@@ -4,6 +4,8 @@
 #include "ChatPage.h"
 #include "ConnectPage.h"
 #include "PairPage.h"
+#include "PhoneAssistant.h"
+#include "PhoneDeviceBridge.h"
 #include "PhoneSettings.h"
 #include "Recorder.h"
 #include "RingtonePlayer.h"
@@ -11,14 +13,22 @@
 #include "core/Logging.h"
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDesktopServices>
-#include <QMessageBox>
 #include <QPermissions>
 #include <QPixmap>
 #include <QPointer>
 #include <QPushButton>
+#include <QResizeEvent>
+#include <QShowEvent>
 #include <QStackedWidget>
 #include <QUrl>
+#ifdef Q_OS_ANDROID
+#include <QJniEnvironment>
+#include <QJniObject>
+#endif
+
+#include <cmath>
 
 using namespace Qt::StringLiterals;
 
@@ -48,6 +58,9 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     call_ = new CallPage(pages_);
     connect_ = new ConnectPage(pages_);
     ringtone_ = new RingtonePlayer(this);
+    defaultBridge_ = std::make_unique<AndroidPhoneDeviceBridge>();
+    deviceBridge_ = defaultBridge_.get();
+    assistant_ = new PhoneAssistant(settings_, deviceBridge_, this);
     pages_->addWidget(pair_);
     pages_->addWidget(chat_);
     pages_->addWidget(call_);
@@ -55,14 +68,37 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     setCentralWidget(pages_);
 
     connect(pair_, &PairPage::pairRequested, this, &PhoneWindow::onPairRequested);
+    connect(pair_, &PairPage::trustAccepted, this, [this] {
+        if (!pendingTrust_) return;
+        const PendingTrust trusted = std::exchange(pendingTrust_, std::nullopt).value();
+        client_->setPinnedFingerprint(trusted.fingerprint);
+        pairNow(trusted.endpoint, trusted.code, trusted.name);
+    });
+    connect(pair_, &PairPage::trustCancelled, this, [this] {
+        pendingTrust_.reset();
+        showPairPage();
+    });
+    connect(pair_, &PairPage::standaloneRequested, this, &PhoneWindow::enterStandaloneMode);
     connect(chat_, &ChatPage::askRequested, this, &PhoneWindow::onAsk);
     connect(chat_, &ChatPage::askWithFilesRequested, this, &PhoneWindow::onAskWithFiles);
-    connect(chat_, &ChatPage::cancelRequested, client_, &RemoteClient::cancel);
+    connect(chat_, &ChatPage::cancelRequested, this, [this] {
+        client_->cancel();
+        if (assistant_) assistant_->cancel();
+    });
     connect(chat_, &ChatPage::unlockRequested, client_, &RemoteClient::unlock);
     connect(chat_, &ChatPage::approvalAnswered, client_, &RemoteClient::answer);
     connect(chat_, &ChatPage::talkPressed, this, &PhoneWindow::onTalkPressed);
     connect(chat_, &ChatPage::talkReleased, this, &PhoneWindow::onTalkReleased);
     connect(chat_, &ChatPage::forgetRequested, this, &PhoneWindow::forget);
+    connect(chat_, &ChatPage::pairRequested, this, [this] { showPairPage(); });
+    connect(chat_, &ChatPage::accessibilityRequested, this, [this] {
+        if (deviceBridge_ && deviceBridge_->isAvailable()) {
+            const PhoneActionResult r = deviceBridge_->openSettings(u"accessibility"_s);
+            chat_->addMessage(r.ok ? ChatPage::Kind::Step : ChatPage::Kind::Error, r.message);
+        } else {
+            openConnectPage();
+        }
+    });
     connect(chat_, &ChatPage::callRequested, this, [this] {
         if (!client_->isOnline()) {
             openConnectPage();
@@ -92,7 +128,9 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     });
 
     connect(connect_, &ConnectPage::backClicked, this, [this] {
-        pages_->setCurrentWidget(settings_->isPaired() ? static_cast<QWidget *>(chat_) : static_cast<QWidget *>(pair_));
+        pages_->setCurrentWidget(
+            (settings_->isPaired() || settings_->standaloneMode()) ? static_cast<QWidget *>(chat_)
+                                                                   : static_cast<QWidget *>(pair_));
     });
     connect(connect_, &ConnectPage::applyConnectionRequested, this,
             [this](const QString &preferred, const QString &ts, const QString &dom, const QString &ng,
@@ -140,6 +178,59 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(connect_, &ConnectPage::summarizeNowRequested, this, [this] {
         if (client_->isOnline()) client_->requestCallSummary(activeCallId_);
     });
+    connect(connect_, &ConnectPage::assistantConfigChanged, this,
+            [this](const QString &preset, const QString &baseUrl, const QString &apiKey, const QString &model,
+                   bool speakReplies) {
+                settings_->setAiProviderPreset(preset);
+                settings_->setAiBaseUrl(baseUrl);
+                settings_->setAiApiKey(apiKey);
+                settings_->setAiModel(model);
+                settings_->setPhoneSpeakReplies(speakReplies);
+                if (!client_->isOnline() && (settings_->standaloneMode() || !apiKey.isEmpty())) {
+                    chat_->setStatus(apiKey.isEmpty() ? tr("On-Device Assistant · Ready")
+                                                      : tr("On-Device AI · %1").arg(model),
+                                     ChatPage::Status::Ok);
+                }
+                showCore();
+            });
+    connect(connect_, &ConnectPage::openAccessibilityRequested, this, [this] {
+        if (deviceBridge_ && deviceBridge_->isAvailable()) {
+            const PhoneActionResult r = deviceBridge_->openSettings(u"accessibility"_s);
+            chat_->addMessage(r.ok ? ChatPage::Kind::Step : ChatPage::Kind::Error, r.message);
+        }
+    });
+    connect(connect_, &ConnectPage::openDefaultAssistantRequested, this, [this] {
+        if (deviceBridge_ && deviceBridge_->isAvailable()) {
+            const PhoneActionResult r = deviceBridge_->openSettings(u"assistant"_s);
+            chat_->addMessage(r.ok ? ChatPage::Kind::Step : ChatPage::Kind::Error, r.message);
+        }
+    });
+
+    connect(assistant_, &PhoneAssistant::busyChanged, this, [this](bool busy) {
+        chat_->setBusy(busy);
+        setLocalMode(busy ? std::optional<CoreMode>(CoreMode::Thinking) : std::nullopt);
+    });
+    connect(assistant_, &PhoneAssistant::stepExecuted, this, [this](const QString &summary, bool ok) {
+        chat_->addMessage(ok ? ChatPage::Kind::Step : ChatPage::Kind::StepFailed, summary);
+    });
+    connect(assistant_, &PhoneAssistant::replyFinished, this, [this](const QString &replyText, bool speakReply) {
+        chat_->endReply();
+        chat_->addMessage(ChatPage::Kind::Nexa, replyText);
+        if (speakReply && settings_->phoneSpeakReplies() && deviceBridge_ && deviceBridge_->isAvailable()) {
+            setLocalMode(CoreMode::Speaking);
+            deviceBridge_->speak(replyText);
+        }
+    });
+    connect(assistant_, &PhoneAssistant::replyFailed, this, [this](const QString &error) {
+        chat_->endReply();
+        chat_->addMessage(ChatPage::Kind::Error, error);
+    });
+
+    bridgePollTimer_.setInterval(200);
+    connect(&bridgePollTimer_, &QTimer::timeout, this, &PhoneWindow::pollBridgeEvents);
+#ifdef Q_OS_ANDROID
+    bridgePollTimer_.start();
+#endif
 
     connect(call_, &CallPage::answerClicked, this, [this] {
         ringtone_->stop();
@@ -211,6 +302,7 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(client_, &RemoteClient::welcomed, this, &PhoneWindow::onWelcomed);
     connect(client_, &RemoteClient::themeChanged, this, [this](const remote::ThemeStyle &style) {
         chat_->applyRemoteTheme(style);
+        if (call_) call_->setTokens(chat_->tokens());
         if (!style.avatarName.trimmed().isEmpty()) activePersonaName_ = style.avatarName.trimmed();
         if (call_) {
             if (!style.avatarLook.isEmpty()) call_->setAvatarLook(avatarLookFromId(style.avatarLook));
@@ -309,8 +401,84 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     });
 }
 
+PhoneWindow::~PhoneWindow() = default;
+
 void PhoneWindow::setScheme(ThemeScheme scheme) {
     chat_->setScheme(scheme);
+    if (call_) call_->setTokens(chat_->tokens());
+}
+
+void PhoneWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
+    updateSafeAreaInsets();
+}
+
+void PhoneWindow::resizeEvent(QResizeEvent *event) {
+    QMainWindow::resizeEvent(event);
+    updateSafeAreaInsets();
+}
+
+void PhoneWindow::updateSafeAreaInsets() {
+#ifdef Q_OS_ANDROID
+    if (!pages_) return;
+    QJniEnvironment env;
+    const auto clearJniError = [&env]() {
+        if (env.checkAndClearExceptions()) return true;
+        return false;
+    };
+    const QJniObject activity = QNativeInterface::QAndroidApplication::context();
+    if (!activity.isValid() || clearJniError()) return;
+    const QJniObject win = activity.callObjectMethod("getWindow", "()Landroid/view/Window;");
+    if (!win.isValid() || clearJniError()) return;
+    const QJniObject decor = win.callObjectMethod("getDecorView", "()Landroid/view/View;");
+    if (!decor.isValid() || clearJniError()) return;
+    const int decorHeightPx = decor.callMethod<jint>("getHeight");
+    if (clearJniError() || decorHeightPx <= 0) return;
+    const QJniObject insets = decor.callObjectMethod("getRootWindowInsets", "()Landroid/view/WindowInsets;");
+    if (!insets.isValid() || clearJniError()) return;
+
+    int topPx = 0;
+    int bottomPx = 0;
+    int leftPx = 0;
+    int rightPx = 0;
+    const jint sdkInt = QJniObject::getStaticField<jint>("android/os/Build$VERSION", "SDK_INT");
+    clearJniError();
+    if (sdkInt >= 30) {
+        const jint sysBars = QJniObject::callStaticMethod<jint>("android/view/WindowInsets$Type", "systemBars");
+        const jint cutout = QJniObject::callStaticMethod<jint>("android/view/WindowInsets$Type", "displayCutout");
+        if (!clearJniError()) {
+            const QJniObject rect = insets.callObjectMethod("getInsets", "(I)Landroid/graphics/Insets;", sysBars | cutout);
+            if (rect.isValid() && !clearJniError()) {
+                topPx = rect.getField<jint>("top");
+                bottomPx = rect.getField<jint>("bottom");
+                leftPx = rect.getField<jint>("left");
+                rightPx = rect.getField<jint>("right");
+                clearJniError();
+            }
+        }
+    } else {
+        topPx = insets.callMethod<jint>("getSystemWindowInsetTop");
+        bottomPx = insets.callMethod<jint>("getSystemWindowInsetBottom");
+        leftPx = insets.callMethod<jint>("getSystemWindowInsetLeft");
+        rightPx = insets.callMethod<jint>("getSystemWindowInsetRight");
+        clearJniError();
+    }
+
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+    const int topDp = std::max(0, int(std::lround(topPx / dpr)));
+    const int bottomDp = std::max(0, int(std::lround(bottomPx / dpr)));
+    const int leftDp = std::max(0, int(std::lround(leftPx / dpr)));
+    const int rightDp = std::max(0, int(std::lround(rightPx / dpr)));
+    const int decorHeightDp = int(std::lround(decorHeightPx / dpr));
+
+    // Only pad when Android 15+ (SDK 35) edge-to-edge mode draws Qt's surface behind system/cutout bars;
+    // when fitsSystemWindows or IME adjustResize has already inset our window height, avoid double margins.
+    if (height() > decorHeightDp - (topDp + bottomDp) + 8) {
+        pages_->setContentsMargins(leftDp, topDp, rightDp, bottomDp);
+    } else {
+        pages_->setContentsMargins(leftDp, 0, rightDp, 0);
+    }
+#endif
 }
 
 void PhoneWindow::start() {
@@ -321,6 +489,10 @@ void PhoneWindow::start() {
                                                                         : u"%1:%2"_s.arg(endpoint.host).arg(endpoint.port));
     }
     if (!settings_->isPaired()) {
+        if (settings_->standaloneMode()) {
+            enterStandaloneMode();
+            return;
+        }
         showPairPage();
         return;
     }
@@ -329,7 +501,57 @@ void PhoneWindow::start() {
     client_->setToken(settings_->token());
     useLearnedRoutes();
     pages_->setCurrentWidget(chat_);
+#ifdef Q_OS_ANDROID
+    chat_->setVoiceAvailable(true);
+#endif
     client_->connectToNexa();
+}
+
+void PhoneWindow::setDeviceBridge(IPhoneDeviceBridge *bridge) {
+    deviceBridge_ = bridge ? bridge : defaultBridge_.get();
+    if (assistant_) assistant_->setDeviceBridge(deviceBridge_);
+    if (deviceBridge_ && deviceBridge_->isAvailable() && !bridgePollTimer_.isActive()) {
+        bridgePollTimer_.start();
+    }
+}
+
+void PhoneWindow::enterStandaloneMode() {
+    settings_->setStandaloneMode(true);
+    pages_->setCurrentWidget(chat_);
+    if (deviceBridge_ && (deviceBridge_->isAvailable() || deviceBridge_->isSpeechRecognitionAvailable())) {
+        chat_->setVoiceAvailable(true);
+    }
+    chat_->setStatus(assistant_ && assistant_->hasAiConfigured()
+                         ? tr("On-Device AI · %1").arg(settings_->aiModel())
+                         : tr("On-Device Assistant · Ready"),
+                     ChatPage::Status::Ok);
+    showCore();
+}
+
+void PhoneWindow::triggerAssistant(const QString &query) {
+    if (!settings_->isPaired()) {
+        enterStandaloneMode();
+    } else {
+        pages_->setCurrentWidget(chat_);
+        if (deviceBridge_ && (deviceBridge_->isAvailable() || deviceBridge_->isSpeechRecognitionAvailable())) {
+            chat_->setVoiceAvailable(true);
+        }
+    }
+    show();
+    raise();
+    activateWindow();
+    const QString trimmed = query.trimmed();
+    if (!trimmed.isEmpty()) {
+        submitPrompt(trimmed, true);
+        return;
+    }
+    if (!client_->isOnline() && deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()) {
+        startNativeVoiceRecognition();
+    } else if (client_->isOnline()) {
+        tapRecording_ = true;
+        wantTalk_ = false;
+        beginRecording();
+    }
 }
 
 void PhoneWindow::useLearnedRoutes() {
@@ -371,6 +593,12 @@ void PhoneWindow::syncConnectPage() {
     st.parallelWork = settings_->callParallelWork();
     st.autoSummary = settings_->callAutoSummary();
     st.lastSummary = settings_->lastCallSummary();
+    st.accessibilityEnabled = deviceBridge_ && deviceBridge_->isAccessibilityEnabled();
+    st.aiPreset = settings_->aiProviderPreset();
+    st.aiBaseUrl = settings_->aiBaseUrl();
+    st.aiApiKey = settings_->aiApiKey();
+    st.aiModel = settings_->aiModel();
+    st.phoneSpeakReplies = settings_->phoneSpeakReplies();
     connect_->load(st);
 }
 
@@ -400,6 +628,8 @@ void PhoneWindow::pairWith(const QString &address, const QString &code, const QS
 
 void PhoneWindow::showPairPage(const QString &reason) {
     if (!reason.isEmpty()) qWarning().noquote() << "nexa pairing:" << reason;
+    pendingTrust_.reset();
+    pair_->hideTrust();
     pair_->setBusy(false);
     pair_->setError(reason);
     pages_->setCurrentWidget(pair_);
@@ -411,6 +641,7 @@ void PhoneWindow::onPairRequested(const QString &address, const QString &code, c
         pair_->setError(tr("That is not an address Nexa can be reached at."));
         return;
     }
+    pendingTrust_.reset();
     pair_->setBusy(true);
     settings_->setDeviceName(name);
     client_->disconnectFromNexa();
@@ -435,23 +666,10 @@ void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &
             self->pairNow(endpoint, code, name);
             return;
         }
-        QMessageBox ask(self);
-        ask.setIcon(QMessageBox::Question);
-        ask.setWindowTitle(tr("Is this your Nexa?"));
-        ask.setText(tr("Nexa at %1 shows this certificate:").arg(endpoint.host));
-        ask.setInformativeText(certificate.fingerprint + u"\n\n"_s
-                               + tr("Settings → Remote on the PC shows the fingerprint of the real one. "
-                                    "Trust it only if the two are the same."));
-        QPushButton *trust = ask.addButton(tr("They match — trust it"), QMessageBox::AcceptRole);
-        ask.addButton(QMessageBox::Cancel);
-        ask.exec();
-        if (!self) return;
-        if (ask.clickedButton() != trust) {
-            self->showPairPage();
-            return;
-        }
-        self->client_->setPinnedFingerprint(certificate.fingerprint);
-        self->pairNow(endpoint, code, name);
+        // Inline non-blocking verification card on PairPage (never nested QMessageBox::exec() on Android).
+        self->pendingTrust_ = PendingTrust{endpoint, code, name, certificate.fingerprint};
+        self->pages_->setCurrentWidget(self->pair_);
+        self->pair_->askTrust(endpoint.host, certificate.fingerprint);
     });
 }
 
@@ -662,7 +880,42 @@ void PhoneWindow::onCertificateRejected(const QString &fingerprint) {
 }
 
 void PhoneWindow::onAsk(const QString &text) {
-    if (!client_->ask(text)) chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
+    submitPrompt(text, false);
+}
+
+void PhoneWindow::submitPrompt(const QString &text, bool fromVoice) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return;
+
+    if (assistant_) {
+        const PhoneAssistant::LocalCommandOutcome local = assistant_->tryLocalCommand(trimmed, client_->isOnline());
+        if (local.handled) {
+            chat_->endReply();
+            chat_->addMessage(fromVoice ? ChatPage::Kind::Heard : ChatPage::Kind::User,
+                              fromVoice ? u"“%1”"_s.arg(trimmed) : trimmed);
+            chat_->addMessage(local.ok ? ChatPage::Kind::Step : ChatPage::Kind::StepFailed, local.stepLabel);
+            chat_->addMessage(local.ok ? ChatPage::Kind::Nexa : ChatPage::Kind::Error, local.reply);
+            if (fromVoice && settings_->phoneSpeakReplies() && deviceBridge_ && deviceBridge_->isAvailable()) {
+                setLocalMode(CoreMode::Speaking);
+                deviceBridge_->speak(local.reply);
+            }
+            return;
+        }
+    }
+
+    if (client_->isOnline()) {
+        if (!client_->ask(trimmed)) chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
+        return;
+    }
+
+    chat_->endReply();
+    chat_->addMessage(fromVoice ? ChatPage::Kind::Heard : ChatPage::Kind::User,
+                      fromVoice ? u"“%1”"_s.arg(trimmed) : trimmed);
+    if (assistant_) {
+        assistant_->askAi(trimmed, fromVoice && settings_->phoneSpeakReplies());
+    } else {
+        chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
+    }
 }
 
 void PhoneWindow::onAskWithFiles(const QString &text, const QStringList &filePaths) {
@@ -673,6 +926,17 @@ void PhoneWindow::onAskWithFiles(const QString &text, const QStringList &filePat
 }
 
 void PhoneWindow::onTalkPressed() {
+    if (!client_->isOnline() && deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()) {
+        if (nativeSttActive_) {
+            deviceBridge_->stopSpeechRecognition();
+            nativeSttActive_ = false;
+            chat_->setRecording(false);
+            setLocalMode(std::nullopt);
+            return;
+        }
+        startNativeVoiceRecognition();
+        return;
+    }
     // A tap while a tapped recording runs sends it.
     if (recorder_->isRecording() && tapRecording_) {
         recorder_->stop();
@@ -751,7 +1015,86 @@ void PhoneWindow::beginRecording() {
     setLocalMode(CoreMode::Listening);
 }
 
+void PhoneWindow::startNativeVoiceRecognition() {
+    if (!deviceBridge_ || !deviceBridge_->isSpeechRecognitionAvailable()) return;
+    if (deviceBridge_->isSpeaking()) deviceBridge_->stopSpeaking();
+#if QT_CONFIG(permissions)
+    QMicrophonePermission microphone;
+    switch (qApp->checkPermission(microphone)) {
+    case Qt::PermissionStatus::Undetermined:
+        qApp->requestPermission(microphone, this, [this](const QPermission &permission) {
+            if (permission.status() == Qt::PermissionStatus::Granted) startNativeVoiceRecognition();
+            else chat_->addMessage(ChatPage::Kind::Error, tr("Without the microphone, Nexa cannot hear you."));
+        });
+        return;
+    case Qt::PermissionStatus::Denied:
+        chat_->addMessage(ChatPage::Kind::Error, tr("Allow the microphone for Nexa in the phone's settings."));
+        return;
+    case Qt::PermissionStatus::Granted:
+        break;
+    }
+#endif
+    const PhoneActionResult res = deviceBridge_->startSpeechRecognition();
+    if (!res.ok) {
+        chat_->addMessage(ChatPage::Kind::Error, res.message);
+        return;
+    }
+    nativeSttActive_ = true;
+    chat_->setRecording(true);
+    chat_->setStatus(tr("listening on phone…"), ChatPage::Status::Recording);
+    setLocalMode(CoreMode::Listening);
+    if (!bridgePollTimer_.isActive()) bridgePollTimer_.start();
+}
+
+void PhoneWindow::pollBridgeEvents() {
+    if (!deviceBridge_) return;
+    const QList<PhoneBridgeEvent> events = deviceBridge_->pollEvents();
+    for (const PhoneBridgeEvent &ev : events) {
+        if (ev.type == u"assist"_s) {
+            triggerAssistant(ev.text);
+        } else if (ev.type == u"pair"_s && !ev.address.isEmpty() && !ev.code.isEmpty()) {
+            pairWith(ev.address, ev.code, ev.name);
+        } else if (ev.type == u"stt_ready"_s) {
+            nativeSttActive_ = true;
+            chat_->setRecording(true);
+            setLocalMode(CoreMode::Listening);
+        } else if (ev.type == u"stt_partial"_s && !ev.text.isEmpty()) {
+            chat_->setCore(CoreMode::Listening, VoiceNode, u"“%1”"_s.arg(ev.text));
+        } else if (ev.type == u"stt_rms"_s) {
+            chat_->setLevel(ev.level);
+        } else if (ev.type == u"stt_final"_s) {
+            nativeSttActive_ = false;
+            chat_->setRecording(false);
+            setLocalMode(std::nullopt);
+            if (!client_->isOnline() && settings_->standaloneMode()) {
+                chat_->setStatus(assistant_ && assistant_->hasAiConfigured()
+                                     ? tr("On-Device AI · %1").arg(settings_->aiModel())
+                                     : tr("On-Device Assistant · Ready"),
+                                 ChatPage::Status::Ok);
+            } else {
+                onStateChanged(client_->state(), device_);
+            }
+            if (!ev.text.trimmed().isEmpty()) submitPrompt(ev.text.trimmed(), true);
+        } else if (ev.type == u"stt_error"_s) {
+            nativeSttActive_ = false;
+            chat_->setRecording(false);
+            setLocalMode(std::nullopt);
+            if (!client_->isOnline() && settings_->standaloneMode()) {
+                chat_->setStatus(assistant_ && assistant_->hasAiConfigured()
+                                     ? tr("On-Device AI · %1").arg(settings_->aiModel())
+                                     : tr("On-Device Assistant · Ready"),
+                                 ChatPage::Status::Ok);
+            } else {
+                onStateChanged(client_->state(), device_);
+            }
+        } else if (ev.type == u"tts_done"_s) {
+            if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
+        }
+    }
+}
+
 void PhoneWindow::onTalkReleased() {
+    if (nativeSttActive_) return;
     wantTalk_ = false;
     if (!pressClock_.isValid()) return;
     const bool tap = pressClock_.elapsed() < kHoldMs;
@@ -797,6 +1140,11 @@ void PhoneWindow::forget() {
     client_->disconnectFromNexa();
     client_->setToken({});
     settings_->forgetToken();
+    settings_->setStandaloneMode(false);
+    if (assistant_) {
+        assistant_->cancel();
+        assistant_->clearHistory();
+    }
     chat_->clear();
     showPairPage();
 }
@@ -808,13 +1156,20 @@ void PhoneWindow::setLocalMode(std::optional<CoreMode> mode) {
 
 void PhoneWindow::showCore() {
     const bool online = client_->isOnline();
-    const CoreMode mode = !online ? CoreMode::Offline : localMode_.value_or(pcMode_);
+    const bool onDeviceReady = settings_->standaloneMode() || (assistant_ && assistant_->hasAiConfigured())
+                               || (deviceBridge_ && deviceBridge_->isAvailable());
+    const CoreMode mode = (!online && !onDeviceReady) ? CoreMode::Offline
+                        : !online                     ? localMode_.value_or(CoreMode::Idle)
+                                                      : localMode_.value_or(pcMode_);
     const CoreNodes nodes = online && !localMode_ ? pcNodes_ : NoNode;
     // The phone's own listening, recognising and reading aloud say what to do here; the PC's say it is the PC.
-    const bool mine = localMode_.has_value();
+    const bool mine = localMode_.has_value() || (!online && onDeviceReady);
     QString hint;
     switch (mode) {
-    case CoreMode::Idle: hint = tr("Say a request, or type one."); break;
+    case CoreMode::Idle:
+        hint = (!online && onDeviceReady) ? tr("On-device Assistant ready — tap Talk or type a request.")
+                                          : tr("Say a request, or type one.");
+        break;
     case CoreMode::WakeWord: hint = tr("The PC is listening for its name."); break;
     case CoreMode::Listening:
         hint = !mine ? tr("The PC is listening.") : tapRecording_ ? tr("Tap again, or pause, to send.") : tr("Let go to send.");

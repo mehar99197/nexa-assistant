@@ -23,6 +23,20 @@ LaunchIntent LaunchIntent::fromActivity() {
     intent.address = extra("nexa.address");
     intent.code = extra("nexa.code");
     intent.name = extra("nexa.name");
+    const QJniObject actionObj = launch.callObjectMethod("getAction", "()Ljava/lang/String;");
+    const QString action = actionObj.isValid() ? actionObj.toString() : QString();
+    const bool assistExtra = launch.callMethod<jboolean>(
+        "getBooleanExtra", "(Ljava/lang/String;Z)Z",
+        QJniObject::fromString(QStringLiteral("nexa.assist")).object<jstring>(), jboolean(JNI_FALSE)) == JNI_TRUE;
+    if (assistExtra || action == QStringLiteral("android.intent.action.ASSIST")
+        || action == QStringLiteral("android.intent.action.VOICE_COMMAND")
+        || action == QStringLiteral("android.intent.action.SEARCH_LONG_PRESS")
+        || action == QStringLiteral("android.speech.action.WEB_SEARCH")) {
+        intent.assist = true;
+        intent.query = extra("nexa.query");
+        if (intent.query.isEmpty()) intent.query = extra("query");
+        if (intent.query.isEmpty()) intent.query = extra("android.intent.extra.TEXT");
+    }
     return intent;
 }
 

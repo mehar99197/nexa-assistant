@@ -4,6 +4,7 @@
 
 #include <QWidget>
 
+class QCheckBox;
 class QSpinBox;
 
 namespace nexa {
@@ -17,9 +18,12 @@ public:
     MissionSettingsPage(const Config &config, QWidget *parent = nullptr);
 
     void store(MissionConfig &mission) const;
+    void storeAgent(AgentConfig &agent) const;
 
 private:
     QSpinBox *slots_;
+    QCheckBox *autoContinue_{nullptr};
+    QSpinBox *maxContinuations_{nullptr};
 };
 
 } // namespace nexa

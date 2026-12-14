@@ -129,6 +129,7 @@ void AssetDownloader::fetch() {
     received_ = resumedFrom_;
     QNetworkRequest request{QUrl(current_.url)};
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     request.setHeader(QNetworkRequest::UserAgentHeader, u"nexa-assistant"_s);
     if (resumedFrom_ > 0) request.setRawHeader("Range", "bytes=" + QByteArray::number(resumedFrom_) + "-");
     reply_ = manager_.get(request);

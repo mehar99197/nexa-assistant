@@ -32,6 +32,7 @@ enum class Control {
     EndConversation,    // "that's all", "go to sleep": the conversation by voice ends
     Unlock,             // "unlock", "hardcore off": the laptop's keyboard and mouse back now (hardcore mode)
     HardcoreOn,         // "hardcore on": the tasks started from now lock the keyboard and mouse while they run
+    SwitchPersona,      // "switch persona to jarvis": switch active CharacterCatalog persona (`target`)
 };
 
 struct IntentMatch {
@@ -44,6 +45,7 @@ struct IntentMatch {
     QString agentPrompt;        // what the model is asked when forwarding
     bool verbatimPayload{false};// the payload is user text (a command, text to type): skip the compound check
     std::optional<bool> shareScreen;    // "share my screen" / "stop sharing": switch screen sharing, no tool
+    std::optional<bool> shareCamera;    // "share my camera" / "stop sharing my camera": switch camera sharing, no tool
     QString textToolName;       // the tool instead when the model cannot see images: screen_snapshot for take_screenshot
 };
 

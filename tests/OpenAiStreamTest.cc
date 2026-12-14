@@ -252,3 +252,38 @@ TEST_CASE("listModels asks modelsUrl when one is set") {
     CHECK(models->value() == QStringList{u"m"_s});
     CHECK(server.requestHead().startsWith("GET /v1/catalog "));
 }
+
+TEST_CASE("OpenAiProvider escapes WAF-triggering ${ sequences on the wire while preserving decoded JSON") {
+    FakeHttpServer server;
+    server.respond({.chunks = {sse(R"({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})"),
+                               sse("[DONE]")}});
+
+    HttpClient http;
+    OpenAiProvider provider(configFor(server.baseUrl()), &http);
+    const QString payload = u"PowerShell ${env:ProgramFiles(x86)} and ${jndi:ldap://example}"_s;
+    std::shared_ptr<ChatStream> stream = provider.chat(ChatRequestBuilder().user(payload).build());
+    bool ended = false;
+    QObject::connect(stream.get(), &ChatStream::finished, [&](FinishReason) { ended = true; });
+    REQUIRE(QTest::qWaitFor([&] { return ended; }, kWaitMs));
+
+    CHECK_FALSE(server.requestBody().contains("${"));
+    CHECK(server.requestBody().contains("$\\u007b"));
+    const QJsonObject decoded = QJsonDocument::fromJson(server.requestBody()).object();
+    const QString wireText = decoded.value(u"messages"_s).toArray().first().toObject().value(u"content"_s).toString();
+    CHECK(wireText == payload);
+}
+
+TEST_CASE("OpenAiProvider retries transient pre-token HTTP 502 gateway errors") {
+    FakeHttpServer server;
+    server.enqueue({.status = 502, .contentType = "text/plain", .chunks = {"Bad Gateway"}});
+    server.enqueue({.chunks = {sse(R"({"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]})"),
+                               sse("[DONE]")}});
+
+    HttpClient http;
+    OpenAiProvider provider(configFor(server.baseUrl()), &http);
+    const StreamOutcome outcome = runChat(provider);
+
+    CHECK_FALSE(outcome.error.has_value());
+    CHECK(outcome.text == u"recovered"_s);
+    CHECK(server.requestHeads().size() == 2);
+}

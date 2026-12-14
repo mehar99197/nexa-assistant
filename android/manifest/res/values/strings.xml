@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="nexa_accessibility_description">Allows Nexa Assistant to inspect active screen buttons and carry out voice-requested taps, typing, scrolling, and system navigation directly on your Android device.</string>
+</resources>

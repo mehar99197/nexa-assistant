@@ -2,7 +2,9 @@
 // server on this machine: pairing by code, the conversation both ways, cancel, forgetting the PC,
 // and trust on first use over TLS with the fingerprint dialog.
 
+#include "CallPage.h"
 #include "ChatPage.h"
+#include "ConnectPage.h"
 #include "PairPage.h"
 #include "PhoneSettings.h"
 #include "PhoneWindow.h"
@@ -296,46 +298,44 @@ TEST_CASE("Over the network the phone app shows Nexa's fingerprint and trusts it
     Fixture f;
     REQUIRE(f.wired());
     REQUIRE(f.start());
+    f.window.resize(360, 800);
     f.window.show();
     f.window.start();
     f.pairing.startPairing();
     f.address->setText(u"%1:%2"_s.arg(lan).arg(f.port));
     f.code->setText(f.pairing.code());
 
-    // The dialog is modal: a timer plays the user, who compares the fingerprints and trusts.
-    QString shown;
-    int dialogs = 0;
-    QTimer user;
-    user.setInterval(50);
-    QObject::connect(&user, &QTimer::timeout, [&] {
-        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-        if (!box) return;
-        ++dialogs;
-        shown = box->informativeText();
-        for (QAbstractButton *button : box->buttons()) {
-            if (box->buttonRole(button) == QMessageBox::AcceptRole) {
-                button->click();
-                return;
-            }
-        }
-    });
-    user.start();
+    auto *trustCard = f.pair->findChild<QFrame *>(u"trustCard"_s);
+    auto *trustFp = f.pair->findChild<QLabel *>(u"trustFingerprint"_s);
+    auto *trustAccept = f.pair->findChild<QAbstractButton *>(u"trustAcceptButton"_s);
+    REQUIRE(trustCard);
+    REQUIRE(trustFp);
+    REQUIRE(trustAccept);
+    CHECK_FALSE(trustCard->isVisibleTo(f.pair));
+
     f.clickPair();
+    REQUIRE(QTest::qWaitFor([&] { return trustCard->isVisibleTo(f.pair); }, 10'000));
+    snapshot(f.window, u"phone-360-trust"_s);
+
+    QString shown = trustFp->text();
+    shown.replace(u'\n', u':');
+    CHECK(shown == f.server.fingerprint());
+    CHECK(trustFp->property("rawFingerprint").toString() == f.server.fingerprint());
+
+    QTest::mouseClick(trustAccept, Qt::LeftButton);
     REQUIRE(QTest::qWaitFor([&f] { return f.onChat(); }, 20'000));
-    CHECK(dialogs == 1);
-    CHECK(shown.contains(f.server.fingerprint()));
+    CHECK_FALSE(trustCard->isVisibleTo(f.pair));
     CHECK(f.settings.fingerprint() == f.server.fingerprint());
     CHECK(f.settings.endpoint().tls);
     CHECK(f.settings.endpoint().host == lan);
     CHECK(f.settings.endpoint().port == f.port);
 
-    // Next time the certificate is known: straight in, no dialog.
+    // Next time the certificate is known: straight in, no trust prompt.
     f.client.disconnectFromNexa();
     CHECK(QTest::qWaitFor([&f] { return f.server.clientCount() == 0; }, 5000));
     f.window.start();
     REQUIRE(QTest::qWaitFor([&f] { return f.onChat(); }, 10'000));
-    CHECK(dialogs == 1);
-    user.stop();
+    CHECK_FALSE(trustCard->isVisibleTo(f.pair));
 }
 
 TEST_CASE("The phone app shows the PC locked, unlocks it, and answers the question a task waits on") {
@@ -576,4 +576,71 @@ TEST_CASE("PhoneSettings persists route choice, custom Tailscale/Domain/ngrok UR
     CHECK(reloaded.callParallelWork());
     CHECK_FALSE(reloaded.callAutoSummary());
     CHECK(reloaded.lastCallSummary() == u"Call Summary · 01:10"_s);
+}
+
+TEST_CASE("ConnectPage and CallPage fit 360px phones cleanly without clipped controls") {
+    if (!haveOpenssl()) SKIP("openssl is needed to make the certificate");
+    Fixture f;
+    REQUIRE(f.wired());
+    REQUIRE(f.start());
+    f.server.setRoutes({{RemoteRoute::Kind::Tailscale, u"https://100.101.102.103:%1"_s.arg(f.port)},
+                        {RemoteRoute::Kind::Cloudflare, u"https://nexa.nexacodesolutions.online"_s}});
+    f.window.resize(360, 800);
+    f.window.show();
+    f.window.start();
+    f.address->setText(u"127.0.0.1:%1"_s.arg(f.port + 1));
+    f.pairing.startPairing();
+    f.code->setText(f.pairing.code());
+    f.clickPair();
+    REQUIRE(QTest::qWaitFor([&f] { return f.onChat(); }, 10'000));
+
+    // Populate a realistic conversation on ChatPage and capture 360px chat bubble hierarchy.
+    f.server.onUserMessage(u"Check server status and summarize today's tasks"_s);
+    f.server.onReplyStarted(u"gui"_s);
+    f.server.onReplyDelta(u"All systems online. Build pipeline green and 2 pull requests ready for review."_s);
+    f.server.onReplyStep(u"git_status — clean worktree · 12 ms"_s, true);
+    f.server.onReplyFinished(u"stop"_s);
+    REQUIRE(QTest::qWaitFor([&f] { return f.messages->count() >= 3; }, 5'000));
+    snapshot(f.window, u"phone-360-conversation"_s);
+
+    auto *connectPage = f.window.findChild<ConnectPage *>();
+    auto *callPage = f.window.findChild<CallPage *>();
+    REQUIRE(connectPage);
+    REQUIRE(callPage);
+
+    // Open Connect & Call hub at 360x800.
+    emit f.chat->connectRequested();
+    REQUIRE(f.pages->currentWidget() == connectPage);
+    QTest::qWait(80);
+    CHECK(connectPage->minimumSizeHint().width() <= 360);
+    snapshot(f.window, u"phone-360-connect"_s);
+
+    // Incoming call screen at 360x800.
+    callPage->showIncoming(u"Nexa"_s, u"Build finished — ready to deploy v1.5.1?"_s);
+    f.pages->setCurrentWidget(callPage);
+    QTest::qWait(80);
+    CHECK(callPage->minimumSizeHint().width() <= 360);
+    snapshot(f.window, u"phone-360-call-incoming"_s);
+
+    // Active live call screen with side-by-side task + Unmute label check at 360x800.
+    callPage->showActive(u"Nexa"_s, u"Wi-Fi"_s);
+    callPage->setCaption(u"nexa"_s, u"Running unit tests side-by-side while we talk."_s);
+    callPage->upsertTask(1, u"Run Catch2 test suite"_s, u"done"_s, u"All assertions passed"_s);
+    callPage->upsertTask(2, u"Package Android arm64 APK"_s, u"running"_s, u"Signing release bundle"_s);
+    callPage->setMuted(true); // widest label ("Unmute") must fit inside its button on 360px
+    QTest::qWait(80);
+    const auto callBtns = callPage->findChildren<QPushButton *>(u"callActionBtn"_s);
+    REQUIRE(callBtns.size() == 3);
+    for (QPushButton *btn : callBtns) {
+        const QRect box(btn->mapTo(&f.window, QPoint(0, 0)), btn->size());
+        CHECK(QRect(0, 0, 360, 800).contains(box));
+        CHECK(btn->fontMetrics().horizontalAdvance(btn->text()) + 12 <= btn->width());
+    }
+    snapshot(f.window, u"phone-360-call-active"_s);
+
+    // Post-call summary card at 360x800.
+    callPage->showSummary(u"Call Recap · 03:42\n• Verified Pro license validation & 429 fallback\n"
+                          "• Completed Android dark HUD redesign\n• 2 side-by-side tasks finished"_s, 222);
+    QTest::qWait(80);
+    snapshot(f.window, u"phone-360-call-summary"_s);
 }

@@ -32,6 +32,23 @@ public:
             index = chain_->firstUsable(index + 1);
         }
         if (index >= chain_->links_.size()) {
+            // If every usable vision-capable link failed (or is currently sitting out from the
+            // previous turn) while healthy text-only links (e.g. agy) were skipped solely because
+            // of an attached screenshot, strip the images once and let the remaining links finish
+            // the task instead of aborting mid-conversation.
+            if (pictures_ && !strippedImages_ && !unseeing_.isEmpty()) {
+                strippedImages_ = true;
+                pictures_ = false;
+                unseeing_.clear();
+                for (ChatMessage &msg : request_.messages) {
+                    if (!msg.images.isEmpty()) {
+                        msg.images.clear();
+                        msg.text += u"\n[An image attachment was omitted because vision providers were unavailable.]"_s;
+                    }
+                }
+                attempt(0);
+                return;
+            }
             fail(Error{lastCode_, (failures_ + unseeing_).join(u"; "_s)});
             return;
         }
@@ -41,7 +58,7 @@ public:
         if (!link.provider->capabilities().nativeTools && !request.tools.isEmpty()) {
             request = TextToolParser::asTextRequest(request);
         }
-        if (index > 0) {
+        if (index > 0 || strippedImages_) {
             const QString route = request.model.isEmpty() ? link.provider->displayName()
                                                           : link.provider->displayName() + u" · "_s + request.model;
             const QStringList why = failures_ + unseeing_;
@@ -94,6 +111,7 @@ private:
     ErrorCode lastCode_{ErrorCode::Unknown};
     bool output_{false};
     bool pictures_{false};      // the request has a picture, and some link can see it
+    bool strippedImages_{false};
 };
 
 ProviderChain::ProviderChain(std::vector<Link> links, QObject *parent)
@@ -175,7 +193,7 @@ bool ProviderChain::meansUnavailable(const Error &error) {
         const QRegularExpressionMatch match = status.match(error.message);
         if (!match.hasMatch()) return false;
         const int code = match.captured(1).toInt();
-        return code == 402 || code == 429 || code >= 500;     // out of credits, rate limited, down
+        return code == 402 || code == 403 || code == 429 || code >= 500;     // out of credits, forbidden/WAF, rate limited, down
     }
     default:
         return false;

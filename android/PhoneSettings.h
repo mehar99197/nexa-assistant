@@ -4,6 +4,7 @@
 
 #include <QSettings>
 #include <QString>
+#include <QTimer>
 
 namespace nexa {
 
@@ -14,6 +15,8 @@ class PhoneSettings {
 public:
     // The app's own store, or a file of its own (the tests').
     explicit PhoneSettings(const QString &file = {});
+    ~PhoneSettings();
+    void flush();
 
     RemoteEndpoint endpoint() const;
     QString token() const;
@@ -57,8 +60,26 @@ public:
     QString lastCallSummary() const;
     void setLastCallSummary(const QString &summary);
 
+    // On-device Android Assistant (Gemini-like standalone mode, works with or without a PC).
+    bool standaloneMode() const;
+    void setStandaloneMode(bool on);
+    QString aiProviderPreset() const;
+    void setAiProviderPreset(const QString &preset);
+    QString aiBaseUrl() const;
+    void setAiBaseUrl(const QString &url);
+    QString aiApiKey() const;
+    void setAiApiKey(const QString &key);
+    QString aiModel() const;
+    void setAiModel(const QString &model);
+    bool phoneSpeakReplies() const;
+    void setPhoneSpeakReplies(bool on);
+
 private:
+    void scheduleSync();
+
     QSettings settings_;
+    QTimer syncTimer_;
+    bool dirty_{false};
 };
 
 } // namespace nexa

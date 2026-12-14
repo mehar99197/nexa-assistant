@@ -36,6 +36,19 @@ std::optional<IntentMatch> ControlIntent::match(const IntentInput &input) const 
     if (everything.match(input.normalized).hasMatch()) return IntentMatch{.panic = true};
     if (talking.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::StopSpeaking};
     if (task.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::StopTask};
+
+    static const QRegularExpression personaSwitch(
+        u"^(?:(?:switch|change|set)\\s+(?:your\\s+)?(?:persona|character|personality|mode)\\s+(?:to\\s+)?(.+)"
+        "|(?:persona|character)\\s+mode\\s+(.+)"
+        "|(?:use|activate)\\s+(?:the\\s+)?(.+?)\\s+(?:persona|character)"
+        "|be\\s+my\\s+(.+))$"_s);
+    if (const QRegularExpressionMatch m = personaSwitch.match(input.normalized); m.hasMatch()) {
+        QString target = m.captured(1);
+        if (target.isEmpty()) target = m.captured(2);
+        if (target.isEmpty()) target = m.captured(3);
+        if (target.isEmpty()) target = m.captured(4);
+        return IntentMatch{.control = Control::SwitchPersona, .target = target.trimmed()};
+    }
     return std::nullopt;
 }
 
@@ -121,6 +134,32 @@ std::optional<IntentMatch> ScreenIntent::match(const IntentInput &input) const {
     const QString &text = input.normalized;
     if (shareOn.match(text).hasMatch()) return IntentMatch{.shareScreen = true};
     if (shareOff.match(text).hasMatch()) return IntentMatch{.shareScreen = false};
+
+    static const QRegularExpression cameraOn(
+        u"^(?:(?:start|begin)\\s+)?shar(?:e|ing)\\s+(?:my|the)\\s+(?:camera|webcam)(?:\\s+with\\s+you)?$"
+        "|^(?:turn|switch)\\s+(?:on\\s+(?:camera|webcam)(?:\\s+shar(?:e|ing))?|(?:camera|webcam)(?:\\s+shar(?:e|ing))?\\s+on)$"
+        "|^(?:camera|webcam)\\s+shar(?:e|ing)\\s+on$|^share\\s+(?:camera|webcam)$"_s);
+    static const QRegularExpression cameraOff(
+        u"^(?:stop|end|quit)\\s+sharing\\s+(?:my|the)\\s+(?:camera|webcam)$|^unshare\\s+(?:my|the)\\s+(?:camera|webcam)$"
+        "|^(?:turn|switch)\\s+(?:off\\s+(?:camera|webcam)(?:\\s+shar(?:e|ing))?|(?:camera|webcam)(?:\\s+shar(?:e|ing))?\\s+off)$"
+        "|^(?:camera|webcam)\\s+shar(?:e|ing)\\s+off$|^stop\\s+(?:camera|webcam)\\s+shar(?:e|ing)$"_s);
+    static const QRegularExpression cameraDescribe(
+        u"^(?:(?:take|grab|capture)\\s+(?:a\\s+)?(?:camera|webcam)\\s+(?:photo|picture|snapshot|shot)"
+        "|(?:see|look)\\s+through\\s+(?:my|the)\\s+(?:camera|webcam)"
+        "|(?:check|describe)\\s+(?:my|the)\\s+(?:camera|webcam)(?:\\s+view)?)$"_s);
+    static const QRegularExpression cameraQuestion(
+        u"^(?:what\\s+do\\s+you\\s+see\\s+(?:on|in|through)\\s+(?:my|the)\\s+(?:camera|webcam)"
+        "|what(?:'s| is)\\s+in\\s+front\\s+of\\s+(?:my|the)\\s+(?:camera|webcam))$"_s);
+
+    if (cameraOn.match(text).hasMatch()) return IntentMatch{.shareCamera = true};
+    if (cameraOff.match(text).hasMatch()) return IntentMatch{.shareCamera = false};
+    if (cameraQuestion.match(text).hasMatch()) {
+        return IntentMatch{.toolName = u"camera_snapshot"_s, .forwardToAgent = true, .agentPrompt = input.text};
+    }
+    if (cameraDescribe.match(text).hasMatch()) {
+        return IntentMatch{.toolName = u"camera_snapshot"_s, .forwardToAgent = true,
+                           .agentPrompt = u"Describe objectively what is visible in front of my camera."_s};
+    }
     if (question.match(text).hasMatch()) {
         return IntentMatch{.toolName = u"take_screenshot"_s, .forwardToAgent = true, .agentPrompt = input.text,
                            .textToolName = u"screen_snapshot"_s};

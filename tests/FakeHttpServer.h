@@ -37,6 +37,7 @@ public:
 
     QUrl baseUrl() const { return QUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(server_.serverPort())); }
     void respond(Response response) { response_ = std::move(response); }
+    void enqueue(Response response) { queue_.append(std::move(response)); }
 
     const QByteArray &requestHead() const { return requestHead_; }
     const QByteArray &requestBody() const { return requestBody_; }
@@ -96,28 +97,29 @@ private:
     }
 
     void send(QTcpSocket *socket) {
-        int status = response_.status;
-        QList<QByteArray> chunks = response_.chunks;
+        const Response active = queue_.isEmpty() ? response_ : queue_.takeFirst();
+        int status = active.status;
+        QList<QByteArray> chunks = active.chunks;
         QByteArray extra;
-        if (!response_.body.isEmpty()) {
-            QByteArray body = response_.body;
+        if (!active.body.isEmpty()) {
+            QByteArray body = active.body;
             const qint64 start = rangeStart(requestHead_);
-            if (response_.honourRange && start > 0 && start < body.size()) {
+            if (active.honourRange && start > 0 && start < body.size()) {
                 status = 206;
                 extra += "Content-Range: bytes " + QByteArray::number(start) + '-' + QByteArray::number(body.size() - 1)
                          + '/' + QByteArray::number(body.size()) + "\r\n";
                 body = body.mid(start);
             }
             extra += "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
-            if (response_.sendOnly >= 0) body.truncate(response_.sendOnly);
+            if (active.sendOnly >= 0) body.truncate(active.sendOnly);
             const qsizetype piece = std::max<qsizetype>(1, body.size() / 3);
             chunks.clear();
             for (qsizetype at = 0; at < body.size(); at += piece) chunks.append(body.mid(at, piece));
         }
         const QByteArray reason = status < 400 ? "OK" : "Error";
         QByteArray head = "HTTP/1.1 " + QByteArray::number(status) + ' ' + reason + "\r\n"
-            + "Content-Type: " + response_.contentType + "\r\n" + extra;
-        if (!response_.holdOpen) head += "Connection: close\r\n";
+            + "Content-Type: " + active.contentType + "\r\n" + extra;
+        if (!active.holdOpen) head += "Connection: close\r\n";
         socket->write(head + "\r\n");
 
         int delay = 0;
@@ -125,13 +127,14 @@ private:
             delay += 5;
             QTimer::singleShot(delay, socket, [socket, chunk] { socket->write(chunk); });
         }
-        if (!response_.holdOpen) {
+        if (!active.holdOpen) {
             QTimer::singleShot(delay + 10, socket, [socket] { socket->disconnectFromHost(); });
         }
     }
 
     QTcpServer server_;
     Response response_;
+    QList<Response> queue_;
     QByteArray requestHead_;
     QByteArray requestBody_;
     QList<QByteArray> requestHeads_;

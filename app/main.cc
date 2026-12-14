@@ -59,6 +59,8 @@
 #include "system/audio/WpctlAudioController.h"
 #include "system/browser/BrowserService.h"
 #include "system/browser/PlaywrightInstaller.h"
+#include "system/camera/CameraCapture.h"
+#include "system/camera/CameraTools.h"
 #include "system/commands/LocalCommandRunner.h"
 #include "system/commands/RootCommandRunner.h"
 #include "system/helper/HelperClient.h"
@@ -387,6 +389,9 @@ int main(int argc, char *argv[]) {
     MprisController media;
     FileAccess files;
     ScreenCapture screen;
+    CameraCapture camera;
+    registerCameraTools(tools, &camera);
+    panic.addHandler([&camera] { camera.cancel(); });
 
     // Root commands and input injection go through nexa-helper, which is started by D-Bus only
     // when one of them is actually used, and authorises every call against polkit. Putting the
@@ -694,16 +699,34 @@ int main(int argc, char *argv[]) {
                                : reason == FinishReason::Cancelled ? u"cancelled"_s
                                                                    : u"other"_s);
     });
-    const auto applyRemote = [&remote, &remoteBridge, &remoteAccess, &phone, &controller](const Config &updated) {
-        remoteBridge.applyConfig(controller.runtimeConfig());
-        remoteAccess.apply(updated.remote);
+    std::optional<VoiceConfig> lastRemoteVoice;
+    QList<ProviderConfig> lastRemoteProviders;
+    QString lastRemoteActiveProvider;
+    std::optional<RemoteConfig> lastRemoteAccessCfg;
+    const auto applyRemote = [&remote, &remoteBridge, &remoteAccess, &phone, &controller,
+                              &lastRemoteVoice, &lastRemoteProviders, &lastRemoteActiveProvider,
+                              &lastRemoteAccessCfg](const Config &updated) {
+        const Config rt = controller.runtimeConfig();
+        if (!lastRemoteVoice || *lastRemoteVoice != rt.voice || lastRemoteProviders != rt.providers
+            || lastRemoteActiveProvider != rt.activeProvider) {
+            lastRemoteVoice = rt.voice;
+            lastRemoteProviders = rt.providers;
+            lastRemoteActiveProvider = rt.activeProvider;
+            remoteBridge.applyConfig(rt);
+        }
         remote.setCallConfig(updated.calls);
+        const bool remoteAccessChanged = !lastRemoteAccessCfg || *lastRemoteAccessCfg != updated.remote;
+        lastRemoteAccessCfg = updated.remote;
         if (!updated.remote.enabled) {
+            if (remoteAccessChanged) remoteAccess.apply(updated.remote);
             remote.stop();
             return;
         }
         phone.setReversePort(updated.remote.port + 1);
-        if (remote.isRunning() && remote.port() == updated.remote.port) return;
+        if (remote.isRunning() && remote.port() == updated.remote.port) {
+            if (remoteAccessChanged) remoteAccess.apply(updated.remote);
+            return;
+        }
         remote.start(updated.remote.port, [](Result<QString> started) {
             qCInfo(lcApp).noquote() << (started ? started.value() : started.error().message);
         });

@@ -42,6 +42,8 @@ public:
     virtual QList<ProviderFacts> providerFacts() = 0;
     virtual QString systemPrompt(const QString &source, AgentRole role) = 0;
     virtual int maxSteps() = 0;
+    virtual bool autoContinue() { return true; }
+    virtual int maxContinuations() { return 3; }
 };
 
 // One request for the board.

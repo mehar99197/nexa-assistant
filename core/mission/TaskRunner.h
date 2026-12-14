@@ -43,6 +43,8 @@ public:
     // Hands the provider over (to the next task of a conversation); the runner is left without one.
     std::shared_ptr<IAiProvider> releaseProvider();
     void setMaxSteps(int steps) { agent_.setMaxSteps(steps); }
+    void setAutoContinue(bool enabled) { agent_.setAutoContinue(enabled); }
+    void setMaxContinuations(int count) { agent_.setMaxContinuations(count); }
     void setHiddenTools(const QSet<QString> &names, const QString &reason) { agent_.setHiddenTools(names, reason); }
     Conversation &conversation() { return conversation_; }
     const Conversation &conversation() const { return conversation_; }

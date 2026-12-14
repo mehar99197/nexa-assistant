@@ -37,6 +37,8 @@ public:
     void cancel(const QString &note = {});
     bool isRunning() const { return running_; }
     void setMaxSteps(int steps) { maxSteps_ = steps; }
+    void setAutoContinue(bool enabled) { autoContinue_ = enabled; }
+    void setMaxContinuations(int count) { maxContinuations_ = count; }
     // The task on the mission board this agent works for: its tools run for it (ToolContext::task), and cancelling
     // stops only its tools. 0: none — cancelling then stops every tool.
     void setTask(quint64 task) { task_ = task; }
@@ -77,6 +79,7 @@ private:
     void closeOpenCalls(const QString &text);
     void stop(std::optional<Error> error, FinishReason reason);
     QList<ToolSpec> offeredTools() const;       // the registry's, without the hidden ones
+    QSet<QString> knownToolNames() const;
     QString textScreenHint() const;             // "…read as text with screen_snapshot" when that tool is offered
 
     ToolExecutor *executor_;
@@ -95,6 +98,11 @@ private:
     QList<ImageAttachment> pendingImages_;
     int step_{0};
     int maxSteps_{8};
+    bool autoContinue_{true};
+    int maxContinuations_{3};
+    int consecutiveContinuations_{0};
+    QString lastFailedSignature_;
+    int sameFailureCount_{0};
     quint64 generation_{0};
     bool running_{false};
     // The provider cannot call tools natively: they are described in the prompt and read back out

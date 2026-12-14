@@ -20,6 +20,7 @@ constexpr int kScreenshotTimeoutMs = 20'000;
 constexpr int kTransferTimeoutMs = 300'000;
 constexpr int kConnectTimeoutMs = 20'000;
 constexpr qint64 kDevicesFreshMs = 3'000;
+constexpr qint64 kConnectedDevicesFreshMs = 30'000;
 constexpr qint64 kAppsFreshMs = 10 * 60'000;
 constexpr qint64 kContactsFreshMs = 5 * 60'000;
 // What the phone opens for the web remote. Reversed at connect to the remote's loopback port, so
@@ -66,7 +67,8 @@ void AndroidDevice::forgetDevices() {
 }
 
 void AndroidDevice::withDevice(std::function<void(Result<AdbDevice>)> done) {
-    if (devicesAge_.isValid() && devicesAge_.elapsed() < kDevicesFreshMs) {
+    const qint64 freshMs = currentSerial_.isEmpty() ? kDevicesFreshMs : kConnectedDevicesFreshMs;
+    if (devicesAge_.isValid() && devicesAge_.elapsed() < freshMs) {
         chooseFrom(devices_, std::move(done));
         return;
     }
@@ -251,6 +253,7 @@ void AndroidDevice::act(const QString &command, const QString &success, Done don
         }
         done(success);
     });
+    lastUiStale_ = true;
 }
 
 void AndroidDevice::launchableApps(std::function<void(Result<QStringList>)> done) {
@@ -369,7 +372,10 @@ void AndroidDevice::uiHierarchy(const QString &filter, std::function<void(Result
                                                              : Result<uihierarchy::PhoneOutline>(nodes.error());
             QMetaObject::invokeMethod(self, [self, result = std::move(result), done]() mutable {
                 if (!self) return;
-                if (result) self->lastUi_ = result.value();
+                if (result) {
+                    self->lastUi_ = result.value();
+                    self->lastUiStale_ = false;
+                }
                 done(std::move(result));
             }, Qt::QueuedConnection);
         });
@@ -384,6 +390,54 @@ std::optional<QRect> AndroidDevice::uiBounds(const QString &ref) const {
 
 QString AndroidDevice::uiName(const QString &ref) const {
     return lastUi_.names.value(ref.trimmed());
+}
+
+std::optional<QString> AndroidDevice::findUiRef(const QString &query) const {
+    const QString wanted = query.simplified();
+    if (wanted.isEmpty() || lastUi_.names.isEmpty()) return std::nullopt;
+
+    QStringList refs = lastUi_.names.keys();
+    std::sort(refs.begin(), refs.end(), [](const QString &a, const QString &b) {
+        return a.mid(1).toInt() < b.mid(1).toInt();
+    });
+
+    for (const QString &ref : refs) {
+        if (lastUi_.names.value(ref).simplified().compare(wanted, Qt::CaseInsensitive) == 0) return ref;
+    }
+    for (const QString &ref : refs) {
+        if (lastUi_.names.value(ref).simplified().startsWith(wanted, Qt::CaseInsensitive)) return ref;
+    }
+    for (const QString &ref : refs) {
+        if (lastUi_.names.value(ref).contains(wanted, Qt::CaseInsensitive)) return ref;
+    }
+    return std::nullopt;
+}
+
+void AndroidDevice::resolveUiElement(const QString &query, std::function<void(Result<QString>)> done) {
+    const QString wanted = query.simplified();
+    if (wanted.isEmpty()) {
+        done(Error{ErrorCode::InvalidArgument, u"Missing element label to look up on the phone."_s});
+        return;
+    }
+    if (!lastUiStale_) {
+        if (const std::optional<QString> hit = findUiRef(wanted)) {
+            done(*hit);
+            return;
+        }
+    }
+    uiHierarchy({}, [this, wanted, done = std::move(done)](Result<uihierarchy::PhoneOutline> outline) {
+        if (!outline) {
+            done(outline.error());
+            return;
+        }
+        if (const std::optional<QString> hit = findUiRef(wanted)) {
+            done(*hit);
+            return;
+        }
+        done(Error{ErrorCode::NotFound,
+                   u"No element matching \"%1\" is currently on the phone's screen. The phone shows:\n%2"_s
+                       .arg(wanted, outline.value().text.left(1500))});
+    });
 }
 
 void AndroidDevice::contacts(std::function<void(Result<QList<phonelookup::Contact>>)> done) {

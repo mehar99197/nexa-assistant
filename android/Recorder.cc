@@ -69,6 +69,7 @@ void Recorder::start() {
     converter_ = std::make_unique<AudioConverter>(format);
     source_ = std::make_unique<QAudioSource>(input, format);
     pcm_.clear();
+    pcm_.reserve(256 * 1024);
     stopOnSilence_ = false;
     heardSpeech_ = false;
     finishing_ = false;

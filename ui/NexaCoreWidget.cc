@@ -259,12 +259,17 @@ void NexaCoreWidget::restartTimer() {
     }
 #endif
     const bool fading = fadeStartMs_ >= 0;
+#ifdef Q_OS_ANDROID
+    // Qt Widgets software rasterizer runs on the UI thread on Android: pause continuous ticks completely at rest
+    // (Idle / WakeWord / Offline) once the mode cross-fade finishes so reading, scrolling, and typing use 0% CPU.
+    if (!fading && (mode_ == CoreMode::Idle || mode_ == CoreMode::Offline || mode_ == CoreMode::WakeWord)) {
+        timer_.stop();
+        return;
+    }
+#endif
     int hz = fading ? 60 : coreStyleFrameRate(style_, mode_);
 #ifdef Q_OS_ANDROID
-    // Qt Widgets software rasterizer runs on the UI thread on Android: cap FPS so mid-range phones stay snappy.
-    if (mode_ == CoreMode::Offline) hz = std::min(hz, 4);
-    else if (!fading && (mode_ == CoreMode::Idle || mode_ == CoreMode::WakeWord)) hz = std::min(hz, 10);
-    else hz = std::min(hz, 20);
+    hz = std::min(hz, 20);
 #endif
     timer_.start(std::max(16, 1000 / std::max(1, hz)));
 }

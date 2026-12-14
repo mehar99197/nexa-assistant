@@ -48,6 +48,7 @@ add_library(nexa_core STATIC
     ai/ProviderRegistry.h ai/ProviderRegistry.cc
     ai/SseChatStream.h ai/SseChatStream.cc
     agent/Agent.h agent/Agent.cc
+    agent/CompletionGuard.h agent/CompletionGuard.cc
     agent/AppContext.h agent/AppContext.cc
     agent/Attachments.h agent/Attachments.cc
     agent/Conversation.h agent/Conversation.cc

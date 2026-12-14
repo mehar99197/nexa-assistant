@@ -3,6 +3,7 @@
 
 #include "voice/VoiceBackends.h"
 
+#include "core/ai/ProviderRegistry.h"
 #include "core/config/Config.h"
 #include "voice/listen/ListeningFront.h"
 #include "voice/stt/ISpeechRecognizer.h"
@@ -161,8 +162,14 @@ TEST_CASE("Signed-in Nexa AI takes top priority for automatic cloud STT and TTS"
     CHECK(ids(VoiceBackends::speechProviders(config)) == QStringList{u"nexa-ai"_s, u"groq"_s});
 
     CHECK(CloudVoices::isRecognitionModel(u"nexa-stt"_s));
+    CHECK(CloudVoices::isRecognitionModel(u"nexa-transcribe"_s));
     CHECK(CloudVoices::isSpeechModel(u"nexa-voice"_s));
+    CHECK(CloudVoices::isSpeechModel(u"nexa-tts"_s));
     CHECK(CloudVoices::voicesFor(u"nexa-voice"_s).contains(u"nova"_s));
+    CHECK(CloudVoices::voicesFor(u"nexa-tts"_s).contains(u"nova"_s));
+    const ProviderPreset preset = ProviderRegistry::nexaAiPreset();
+    CHECK(preset.sttModel == u"nexa-transcribe"_s);
+    CHECK(preset.ttsModel == u"nexa-tts"_s);
 }
 
 TEST_CASE("SynthesizedSpeech falls back to the direct TTS backend when every synthesizer fails") {

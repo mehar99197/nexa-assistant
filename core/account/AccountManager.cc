@@ -112,6 +112,9 @@ QNetworkRequest jsonRequest(const QUrl &endpoint, int timeoutMs = 15'000, const 
         ? u"1.0.0"_s : QCoreApplication::applicationVersion();
     request.setHeader(QNetworkRequest::UserAgentHeader, u"NexaAssistant/%1"_s.arg(version));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    // Qt 6.8's single-channel HTTP/2 connector stalls on the first AAAA record on IPv4-only/broken-IPv6 networks
+    // until transfer timeout; HTTP/1.1 cycles across resolved addresses and falls back to IPv4 immediately.
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     request.setTransferTimeout(timeoutMs);
     if (!bearer.isEmpty()) request.setRawHeader("Authorization", "Bearer " + bearer.toUtf8());
     return request;
@@ -288,14 +291,33 @@ void AccountManager::start() {
         plan_ = u"free"_s;
         features_ = Entitlements{};
     } else {
+        const QString stored = settings->value(QLatin1String(kCachedToken)).toString();
+        licensetoken::Claims cached;
+        if (!stored.isEmpty() && licensetoken::verify(stored, &cached) && cached.device == fingerprint()
+            && cached.expiresAt > QDateTime::currentDateTimeUtc().addSecs(30)) {
+            licenseToken_ = stored;
+        }
         trial_ = settings->value(QLatin1String(kCachedTrial), false).toBool();
         emit featuresChanged(features_);
         if (isPaidPlan(plan_)) {
             setPlan(plan_, u"%1 active (verifying…)"_s.arg(planLabel(plan_)));
+            if (!heartbeat_->isActive()) heartbeat_->start();
         }
     }
 
     validate(accountToken_.isEmpty() ? licenseKey_ : QString(), false);
+}
+
+void AccountManager::refresh() {
+    if (!accountToken_.isEmpty()) {
+        validate(QString(), true);
+        return;
+    }
+    if (!licenseKey_.isEmpty()) {
+        validate(licenseKey_, true);
+        return;
+    }
+    fetchUsage();
 }
 
 void AccountManager::activate(const QString &licenseKey) {
@@ -389,9 +411,13 @@ void AccountManager::validate(const QString &licenseKey, bool userInitiated) {
         reply->deleteLater();
 
         if (!transportOk) {
+            if (status == 429) {
+                fallbackHeartbeatOnRateLimit(licenseKey, userInitiated, retryAfterSecs);
+                return;
+            }
             applyCachedEntitlement(tr("Cannot reach license server (%1)").arg(status > 0 ? QString::number(status) : tr("offline")),
                                    userInitiated);
-            if (status == 0 || status == 408 || status == 429 || status >= 500) {
+            if (status == 0 || status == 408 || status >= 500) {
                 scheduleValidateRetry(licenseKey, retryAfterSecs);
             }
             return;
@@ -592,6 +618,9 @@ void AccountManager::applyCachedEntitlement(const QString &offlineReason, bool u
     const QDateTime now = QDateTime::currentDateTimeUtc();
     if (!stored.isEmpty() && licensetoken::verify(stored, &claims)
         && licensetoken::offlineGraceAllows(claims, fingerprint(), now, kOfflineGraceDays)) {
+        if (licenseToken_.isEmpty() && claims.expiresAt > now.addSecs(30)) {
+            licenseToken_ = stored;
+        }
         trial_ = settings->value(QLatin1String(kCachedTrial), false).toBool();
         applyFeatures(claims.features, claims.plan);
         const QString msg = tr("%1 (offline grace — %2)").arg(planLabel(claims.plan), offlineReason);
@@ -698,6 +727,15 @@ Entitlements AccountManager::verifiedFeatures() const {
 }
 
 void AccountManager::recheckEntitlements() {
+    if (heartbeat_ && heartbeat_->isActive() && !heartbeatReply_ && !reply_
+        && (!licenseKey_.isEmpty() || !accountToken_.isEmpty())) {
+        licensetoken::Claims live;
+        const bool expiringSoon = licenseToken_.isEmpty() || !licensetoken::verify(licenseToken_, &live)
+            || live.expiresAt <= QDateTime::currentDateTimeUtc().addSecs(120);
+        if (expiringSoon && (!lastBeat_.isValid() || lastBeat_.elapsed() >= 30'000)) {
+            sendHeartbeat();
+        }
+    }
     QString plan = u"free"_s;
     Entitlements ignore;
     deriveFromToken(&plan, &ignore);
@@ -732,41 +770,91 @@ void AccountManager::sendHeartbeat() {
         const QByteArray body = reply->readAll();
         const QNetworkReply::NetworkError err = reply->error();
         reply->deleteLater();
-        if (err != QNetworkReply::NoError || status != 200) return;
+        if (err != QNetworkReply::NoError || status != 200 || body.size() > 64 * 1024) return;
 
-        const QJsonObject obj = QJsonDocument::fromJson(body).object();
-        if (!obj.value(u"valid"_s).toBool(true)) {
-            const QString reason = obj.value(u"reason"_s).toString();
+        QJsonParseError parseError{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return;
+        const QJsonObject obj = doc.object();
+        if (obj.value(u"valid"_s).toBool()) {
+            activeSeats_ = obj.value(u"activeSeats"_s).toInt(activeSeats_);
+            adoptRefreshedToken(obj.value(u"token"_s).toString());
+            return;
+        }
+
+        const QString reason = obj.value(u"reason"_s).toString();
+        if (reason.isEmpty()) return;
+
+        const int seats = obj.value(u"seats"_s).toInt(features_.seats);
+        const bool revoked = reason == u"seat_revoked"_s;
+        if (revoked || reason == u"seat_limit"_s) {
             heartbeat_->stop();
             licenseToken_.clear();
+            clearCache();
+            setFeaturesForPlan(u"free"_s);
+            setPlan(u"free"_s,
+                    revoked ? tr("Seat not available on this license — it was freed from your account.")
+                            : tr("All %n seat(s) on this license are in use on other devices.", nullptr, seats));
+            if (revoked) emit seatRevoked();
+            else emit seatLimitReached(seats);
+            return;
+        }
+
+        if (!accountToken_.isEmpty()) {
+            heartbeat_->stop();
+            licenseToken_.clear();
+            trial_ = false;
+            expires_ = {};
             clearCache();
             setFeaturesForPlan(u"free"_s);
             if (reason == u"signed_out"_s) {
                 forgetAccount();
                 setPlan(u"free"_s, tr("Signed out — sign in again in Settings."));
             } else {
-                setPlan(u"free"_s, tr("Free plan"));
-                emit seatRevoked();
+                setPlan(u"free"_s,
+                        accountEmail_.isEmpty()
+                            ? tr("Free plan — no active plan on your account (%1)").arg(reason)
+                            : tr("Signed in as %1 — Free plan (%2)").arg(accountEmail_, reason));
             }
             return;
         }
-        adoptRefreshedToken(obj.value(u"token"_s).toString());
+
+        credentialstore::removeLicenseKey();
+        clearCache();
+        licenseKey_.clear();
+        licenseToken_.clear();
+        trial_ = false;
+        expires_ = {};
+        heartbeat_->stop();
+        setFeaturesForPlan(u"free"_s);
+        setPlan(u"free"_s, tr("License rejected: %1").arg(reason));
     });
 }
 
-void AccountManager::adoptRefreshedToken(const QString &token) {
-    if (token.isEmpty()) return;
+bool AccountManager::adoptRefreshedToken(const QString &token, const QString &pendingKey) {
+    if (token.isEmpty()) return false;
     licensetoken::Claims claims;
-    if (!licensetoken::verify(token, &claims)) return;
-    if (claims.device != fingerprint()) return;
-    if (!licenseKey_.isEmpty() && !claims.licenseKey.isEmpty() && claims.licenseKey != licenseKey_) return;
+    if (!licensetoken::verify(token, &claims)) return false;
+    if (claims.device != fingerprint()) return false;
+    const QString expectedKey = !licenseKey_.isEmpty() ? licenseKey_ : pendingKey;
+    if (!expectedKey.isEmpty() && !claims.licenseKey.isEmpty() && claims.licenseKey != expectedKey) return false;
     if (!accountToken_.isEmpty()
         && (claims.account.isEmpty() || (!accountId_.isEmpty() && claims.account != accountId_))) {
-        return;
+        return false;
+    }
+    if (claims.expiresAt.addSecs(kClockSkewToleranceSecs) <= QDateTime::currentDateTimeUtc()) return false;
+
+    if (!accountToken_.isEmpty() && accountId_.isEmpty() && !claims.account.isEmpty()) {
+        accountId_ = claims.account;
+        openSettings()->setValue(QLatin1String(kAccountId), accountId_);
+    } else if (accountToken_.isEmpty() && licenseKey_.isEmpty() && !pendingKey.isEmpty()) {
+        credentialstore::writeLicenseKey(pendingKey);
+        licenseKey_ = pendingKey;
     }
 
     licenseToken_ = token;
     cacheEntitlement(token, trial_);
+    if (isPaidPlan(claims.plan) && heartbeat_ && !heartbeat_->isActive()) heartbeat_->start();
     if (claims.plan != plan_) {
         applyFeatures(claims.features, claims.plan);
         QString msg = claims.plan == u"free"_s ? tr("Free plan")
@@ -775,9 +863,66 @@ void AccountManager::adoptRefreshedToken(const QString &token) {
             msg = tr("Signed in as %1 · %2").arg(accountEmail_, msg);
         }
         setPlan(claims.plan, msg);
+        if (features_.nexaAi) {
+            fetchUsage();
+        } else {
+            usage_ = {};
+            emit usageChanged(usage_);
+        }
     } else {
         recheckEntitlements();
+        emit featuresChanged(features_);
+        if (features_.nexaAi && !usage_.known) fetchUsage();
     }
+    return true;
+}
+
+void AccountManager::fallbackHeartbeatOnRateLimit(const QString &licenseKey, bool userInitiated, int retryAfterSecs) {
+    scheduleValidateRetry(licenseKey, retryAfterSecs);
+    const QString effectiveKey = !licenseKey.isEmpty() ? licenseKey : licenseKey_;
+    const QUrl endpoint = licenseEndpoint(u"heartbeat"_s);
+    const QString busyReason = tr("License server busy (HTTP 429 — retrying shortly)");
+    if ((accountToken_.isEmpty() && effectiveKey.isEmpty()) || heartbeatReply_ || !endpointAllowed(endpoint)) {
+        applyCachedEntitlement(busyReason, userInitiated);
+        return;
+    }
+
+    QJsonObject payload{
+        {u"product"_s, QLatin1String(kProduct)},
+        {u"device_fingerprint"_s, fingerprint()},
+        {u"device_name"_s, deviceName()},
+    };
+    if (accountToken_.isEmpty()) payload.insert(u"license_key"_s, effectiveKey);
+    else payload.insert(u"device_token"_s, accountToken_);
+
+    lastBeat_.restart();
+    heartbeatReply_ = network_->post(jsonRequest(endpoint, 10'000), QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    connect(heartbeatReply_, &QNetworkReply::finished, this, [this, effectiveKey, userInitiated, busyReason] {
+        QNetworkReply *reply = heartbeatReply_;
+        heartbeatReply_ = nullptr;
+        if (!reply) return;
+        const int hbStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        const QNetworkReply::NetworkError err = reply->error();
+        reply->deleteLater();
+
+        if (err == QNetworkReply::NoError && hbStatus == 200 && body.size() <= 64 * 1024) {
+            QJsonParseError parseError{};
+            const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+            if (parseError.error == QJsonParseError::NoError && doc.isObject()) {
+                const QJsonObject obj = doc.object();
+                if (obj.value(u"valid"_s).toBool()) {
+                    activeSeats_ = obj.value(u"activeSeats"_s).toInt(activeSeats_);
+                    if (adoptRefreshedToken(obj.value(u"token"_s).toString(), effectiveKey)) {
+                        cancelValidateRetry();
+                        if (userInitiated) emit activationFinished(true, status_);
+                        return;
+                    }
+                }
+            }
+        }
+        applyCachedEntitlement(busyReason, userInitiated);
+    });
 }
 
 void AccountManager::releaseSeat() {

@@ -111,7 +111,10 @@ struct RemoteConfig {
 // longer task many dozens, so the cap is generous; it only stops a model that is going in circles.
 struct AgentConfig {
     static constexpr int kMaxToolRounds = 1000;
+    static constexpr int kMaxContinuations = 6;
     int maxToolRounds{200};
+    bool autoContinue{true};        // nudge small/weaker models to finish if they stop mid-task or emit broken tool markup
+    int maxContinuations{3};        // max consecutive auto-continue nudges without a real tool call
 
     QJsonObject toJson() const;
     static AgentConfig fromJson(const QJsonObject &json);
@@ -180,6 +183,7 @@ struct UiConfig {
     bool floating{false};                        // compact top-bar / mini-overlay mode
     bool startWithWindows{false};                // launch automatically on Windows sign-in
     bool autoShareScreen{false};                 // remember Vision (Share screen) ON across launches
+    bool autoShareCamera{false};                 // remember opt-in Camera sharing ON across launches
     QString pushToTalkKey{QStringLiteral("`")};  // push-to-talk badge label
 
     QJsonObject toJson() const;

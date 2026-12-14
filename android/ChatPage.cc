@@ -7,6 +7,7 @@
 #include "ui/NexaDesigns.h"
 #include "ui/NexaIcons.h"
 
+#include <QApplication>
 #include <QDir>
 #include <QEvent>
 #include <QFileDialog>
@@ -30,10 +31,10 @@ namespace nexa {
 
 namespace {
 
-constexpr int kPresenceLarge = 200;
-constexpr int kPresenceSmall = 56;
+constexpr int kPresenceLarge = 156;
+constexpr int kPresenceSmall = 48;
 // Below this height the large presence does not fit with the line to type in and the Talk button.
-constexpr int kRoomForLargePresence = 640;
+constexpr int kRoomForLargePresence = 620;
 
 void repolish(QWidget *widget) {
     widget->style()->unpolish(widget);
@@ -44,48 +45,53 @@ void repolish(QWidget *widget) {
 } // namespace
 
 ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens(ThemeScheme::Dark)) {
+    setObjectName(u"chatPage"_s);
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
     // The header: the brand, and a pill saying whether the PC is there.
-    auto *header = new QHBoxLayout;
-    header->setContentsMargins(16, 10, 10, 6);
-    header->setSpacing(8);
-    brandCore_ = new NexaCoreWidget(this);
+    auto *headerBar = new QWidget(this);
+    headerBar->setObjectName(u"phoneHeader"_s);
+    auto *header = new QHBoxLayout(headerBar);
+    header->setContentsMargins(12, 8, 10, 8);
+    header->setSpacing(6);
+    brandCore_ = new NexaCoreWidget(headerBar);
     brandCore_->setShowNodes(false);
-    brandCore_->setDiameter(28);
+    brandCore_->setDiameter(24);
     brandCore_->setAnimated(false);
     header->addWidget(brandCore_);
-    auto *brand = new QLabel(tr("Nexa"), this);
+    auto *brand = new QLabel(tr("Nexa"), headerBar);
     brand->setObjectName(u"brandTitle"_s);
     header->addWidget(brand);
-    header->addStretch();
-    status_ = new ElidedLabel(this);
+    header->addStretch(1);
+    status_ = new ElidedLabel(headerBar);
     status_->setObjectName(u"statusPill"_s);
     status_->setCursor(Qt::PointingHandCursor);
     status_->setToolTip(tr("Tap to choose route (Tailscale / Domain / ngrok / Wi-Fi / Call)"));
     status_->installEventFilter(this);
     header->addWidget(status_);
-    auto *callBtn = new QPushButton(tr("Call"), this);
-    callBtn->setObjectName(u"topChip"_s);
+    auto *callBtn = new QPushButton(tr("Call"), headerBar);
+    callBtn->setObjectName(u"phoneCallChip"_s);
     callBtn->setToolTip(tr("Start a live voice call with Nexa on your PC"));
     callBtn->setCursor(Qt::PointingHandCursor);
     connect(callBtn, &QPushButton::clicked, this, &ChatPage::callRequested);
     header->addWidget(callBtn);
-    more_ = new QToolButton(this);
+    more_ = new QToolButton(headerBar);
     more_->setObjectName(u"moreButton"_s);
     more_->setPopupMode(QToolButton::InstantPopup);
     more_->setToolTip(tr("More"));
     auto *menu = new QMenu(more_);
-    menu->addAction(tr("Connect && Routes (Tailscale / Domain / ngrok)…"), this, &ChatPage::connectRequested);
+    menu->addAction(tr("Connect, Routes && On-Device AI…"), this, &ChatPage::connectRequested);
+    menu->addAction(tr("Phone Screen Control (Accessibility)…"), this, &ChatPage::accessibilityRequested);
     menu->addAction(tr("Start Live Voice Call"), this, &ChatPage::callRequested);
     menu->addAction(tr("Last Call Summary"), this, &ChatPage::summaryRequested);
     menu->addSeparator();
+    menu->addAction(tr("Pair with a PC…"), this, &ChatPage::pairRequested);
     menu->addAction(tr("Forget this PC"), this, &ChatPage::forgetRequested);
     more_->setMenu(menu);
     header->addWidget(more_);
-    layout->addLayout(header);
+    layout->addWidget(headerBar);
 
     // The presence: the core and the state's name, never colour alone.
     presence_ = new QWidget(this);
@@ -166,27 +172,31 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     fileStrip_->hide();
     layout->addWidget(fileStrip_);
 
-    auto *bottom = new QHBoxLayout;
-    bottom->setContentsMargins(16, 8, 16, 8);
-    bottom->setSpacing(10);
-    attach_ = new QToolButton(this);
+    auto *composer = new QWidget(this);
+    composer->setObjectName(u"phoneComposer"_s);
+    auto *bottom = new QHBoxLayout(composer);
+    bottom->setContentsMargins(12, 8, 12, 8);
+    bottom->setSpacing(8);
+    attach_ = new QToolButton(composer);
     attach_->setObjectName(u"attach"_s);
     attach_->setToolTip(tr("Attach files"));
     attach_->setAccessibleName(tr("Attach files"));
-    attach_->setIconSize(QSize(22, 22));
+    attach_->setIconSize(QSize(20, 20));
+    attach_->setCursor(Qt::PointingHandCursor);
     bottom->addWidget(attach_);
-    input_ = new QLineEdit(this);
+    input_ = new QLineEdit(composer);
     input_->setObjectName(u"phoneInput"_s);
     input_->setPlaceholderText(tr("Type a request"));
     input_->setClearButtonEnabled(true);
     bottom->addWidget(input_, 1);
-    send_ = new QToolButton(this);
+    send_ = new QToolButton(composer);
     send_->setObjectName(u"send"_s);
     send_->setToolTip(tr("Send"));
     send_->setAccessibleName(tr("Send"));
-    send_->setIconSize(QSize(24, 24));
+    send_->setIconSize(QSize(22, 22));
+    send_->setCursor(Qt::PointingHandCursor);
     bottom->addWidget(send_);
-    layout->addLayout(bottom);
+    layout->addWidget(composer);
 
     // Talk: the core again. Tap to listen until the pause; hold for push-to-talk.
     talkRow_ = new QWidget(this);
@@ -212,7 +222,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     connect(talk_, &NexaCoreButton::released, this, &ChatPage::talkReleased);
 
     replyLayoutTimer_.setSingleShot(true);
-    replyLayoutTimer_.setInterval(50);
+    replyLayoutTimer_.setInterval(75);
     connect(&replyLayoutTimer_, &QTimer::timeout, this, [this] {
         messages_->doItemsLayout();
         messages_->scrollToBottom();
@@ -265,21 +275,18 @@ void ChatPage::applyRemoteTheme(const remote::ThemeStyle &style) {
     const FontFace face = style.fontFace == u"mono"_s  ? FontFace::Mono
                         : style.fontFace == u"serif"_s ? FontFace::Serif
                                                        : FontFace::Sans;
-    delegate_->setTokens(tokens_);
-    delegate_->setDesign(bubbles, style.radius, face);
-
     const int radius = std::clamp(style.radius, 0, 22);
-    setStyleSheet(
-        u"QWidget { background-color: %1; color: %2; font-family: \"%3\"; }"
-        "QListWidget#messages { background-color: %1; border: none; }"
-        "QLineEdit#phoneInput { background-color: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 6px 10px; }"
-        "QToolButton#send { background-color: %7; color: %8; border-radius: %6px; border: none; }"
-        "QToolButton#attach, QToolButton#attachmentChip { background-color: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 4px 8px; }"
-        "QLabel#stateHint, QLabel#talkHint { color: %9; }"_s
-            .arg(tokens_.ground.name(), tokens_.text.name(), NexaDesigns::fontFamily(face), tokens_.panel.name(),
-                 tokens_.line.name())
-            .arg(radius)
-            .arg(tokens_.idle.name(), tokens_.onAccent.name(), tokens_.muted.name()));
+    delegate_->setTokens(tokens_);
+    delegate_->setDesign(bubbles, radius, face);
+
+    DesignSpec design = NexaDesigns::resolve(style.designId.isEmpty() ? u"halo"_s : style.designId);
+    design.bubbles = bubbles;
+    design.font = face;
+    design.radius = radius;
+    if (auto *app = qobject_cast<QApplication *>(QCoreApplication::instance())) {
+        NexaTheme::apply(app, tokens_, CoreStyle::Classic, design);
+    }
+    setStyleSheet(u"QWidget#chatPage, QListWidget#messages { background-color: %1; }"_s.arg(tokens_.ground.name()));
 
     for (NexaCoreWidget *c : {brandCore_, core_, static_cast<NexaCoreWidget *>(talk_)}) {
         if (!c) continue;
@@ -393,8 +400,12 @@ void ChatPage::addMessage(Kind kind, const QString &text, const QString &attachm
 }
 
 void ChatPage::chooseFiles() {
-    const QStringList picked = QFileDialog::getOpenFileNames(this, tr("Attach files"), QDir::homePath());
-    if (!picked.isEmpty()) addPendingFiles(picked);
+    // Non-modal QFileDialog::open() avoids nested event-loop ANRs on Android and lets SAF launch cleanly.
+    auto *dialog = new QFileDialog(this, tr("Attach files"));
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setFileMode(QFileDialog::ExistingFiles);
+    connect(dialog, &QFileDialog::filesSelected, this, &ChatPage::addPendingFiles);
+    dialog->open();
 }
 
 void ChatPage::addPendingFiles(const QStringList &paths) {

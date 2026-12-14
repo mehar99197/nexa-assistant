@@ -14,7 +14,8 @@ const QRegularExpression &pattern(AgentRole role) {
         uR"(\b(?:on|from|to|in) (?:my|the) (?:phone|mobile|android)\b|\bmy phone\b|\bandroid\b|\bsms\b|\btext messages?\b)"_s,
         options);
     static const QRegularExpression screen(
-        uR"(\b(?:my|the|this) screen\b|\bscreenshot\b|\bsee this\b|\blook at (?:this|that)\b|\bclick (?:on |the |that )|)"
+        uR"(\b(?:my|the|this) (?:screen|camera|webcam)\b|\bscreenshot\b|\bcamera (?:photo|snapshot)\b|\bsee this\b|)"
+        uR"(\blook (?:at (?:this|that)|through (?:my|the) (?:camera|webcam))\b|\bclick (?:on |the |that )|)"
         uR"(\bbuttons?\b|\bdialog\b|\bwindows?\b(?! ?(?:10|11|pc|laptop))|\btype (?:into|in) )"_s,
         options);
     static const QRegularExpression web(
@@ -52,8 +53,8 @@ AgentRole RoleClassifier::classify(const QString &text) {
 AgentRole RoleClassifier::forTool(QStringView toolName) {
     if (toolName.startsWith(u"android_"_s)) return AgentRole::Phone;
     if (toolName.startsWith(u"browser_"_s)) return AgentRole::Web;
-    if (toolName == u"take_screenshot"_s || toolName.startsWith(u"screen_"_s) || toolName.startsWith(u"mouse_"_s)
-        || toolName == u"type_text"_s || toolName == u"press_keys"_s) {
+    if (toolName == u"take_screenshot"_s || toolName.startsWith(u"screen_"_s) || toolName.startsWith(u"camera_"_s)
+        || toolName.startsWith(u"mouse_"_s) || toolName == u"type_text"_s || toolName == u"press_keys"_s) {
         return AgentRole::Screen;
     }
     return AgentRole::General;

@@ -269,3 +269,18 @@ TEST_CASE("The reading screen tools are not mutating and the acting ones are pri
         CHECK_FALSE(rig.registry.find(tool)->spec().risk.isEmpty());
     }
 }
+
+TEST_CASE("screen_click and screen_type resolve visible labels automatically when ref is omitted") {
+    Rig rig;
+    const Result<ToolResult> clicked = rig.run(u"screen_click"_s, {{u"label"_s, u"Save"_s}});
+    REQUIRE(clicked);
+    CHECK(clicked.value().text.contains(u"\"Save\" (s6)"_s));
+
+    const Result<ToolResult> typed = rig.run(u"screen_type"_s, {{u"label"_s, u"Name"_s}, {u"text"_s, u"notes.odt"_s}});
+    REQUIRE(typed);
+    CHECK(typed.value().text.contains(u"(s3): 9 characters"_s));
+
+    const Result<ToolResult> missing = rig.run(u"screen_click"_s, {{u"label"_s, u"NonexistentButton"_s}});
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error().code == ErrorCode::NotFound);
+}

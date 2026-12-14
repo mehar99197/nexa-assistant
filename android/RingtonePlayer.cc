@@ -6,6 +6,7 @@
 #include <QBuffer>
 #include <QMediaDevices>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -28,6 +29,46 @@ QByteArray generateChimePcm() {
         const double s = 0.25 * env * (std::sin(kTwoPi * f1 * t) + 0.65 * std::sin(kTwoPi * f2 * t));
         const qint16 pcm = qint16(std::clamp(s, -1.0, 1.0) * 28000.0);
         std::memcpy(out.data() + i * 2, &pcm, 2);
+    }
+    return out;
+}
+
+QByteArray adaptMonoPcm16(const QByteArray &src, int srcRate, const QAudioFormat &target) {
+    if (srcRate <= 0 || target.sampleRate() <= 0 || target.channelCount() <= 0) return {};
+    const qsizetype srcFrames = src.size() / 2;
+    if (srcFrames <= 0) return {};
+    const int dstRate = target.sampleRate();
+    const int dstCh = target.channelCount();
+    const qsizetype dstFrames = std::max<qsizetype>(1, qsizetype(std::llround(double(srcFrames) * dstRate / srcRate)));
+    const double step = double(srcRate) / double(dstRate);
+
+    const auto sampleAt = [&](qsizetype frame) -> float {
+        const qsizetype f = std::clamp(frame, qsizetype(0), srcFrames - 1);
+        qint16 v = 0;
+        std::memcpy(&v, src.constData() + f * 2, sizeof(v));
+        return float(v) / 32768.0f;
+    };
+
+    const bool wantFloat = target.sampleFormat() == QAudioFormat::Float;
+    const int bytesPerSample = wantFloat ? 4 : 2;
+    QByteArray out(dstFrames * dstCh * bytesPerSample, Qt::Uninitialized);
+    char *dst = out.data();
+    for (qsizetype i = 0; i < dstFrames; ++i) {
+        const double pos = double(i) * step;
+        const qsizetype f0 = qsizetype(pos);
+        const qsizetype f1 = std::min(f0 + 1, srcFrames - 1);
+        const float frac = float(pos - double(f0));
+        const float s = sampleAt(f0) * (1.0f - frac) + sampleAt(f1) * frac;
+        for (int ch = 0; ch < dstCh; ++ch) {
+            if (wantFloat) {
+                std::memcpy(dst, &s, sizeof(float));
+                dst += 4;
+            } else {
+                const qint16 pcm = qint16(std::clamp(s, -1.0f, 1.0f) * 32767.0f);
+                std::memcpy(dst, &pcm, sizeof(qint16));
+                dst += 2;
+            }
+        }
     }
     return out;
 }
@@ -69,12 +110,14 @@ void RingtonePlayer::stop() {
         oldBuf->close();
         oldBuf.release()->deleteLater();
     }
+    sinkDeviceId_.clear();
 }
 
-void RingtonePlayer::playPulse() {
-    if (!ringing_) return;
+bool RingtonePlayer::ensureSink() {
     const QAudioDevice device = QMediaDevices::defaultAudioOutput();
-    if (device.isNull()) return;
+    if (device.isNull()) return false;
+    if (sink_ && buffer_ && sinkDeviceId_ == device.id()) return true;
+
     if (sink_) {
         std::unique_ptr<QAudioSink> oldSink = std::move(sink_);
         oldSink->stop();
@@ -85,15 +128,36 @@ void RingtonePlayer::playPulse() {
         oldBuf->close();
         oldBuf.release()->deleteLater();
     }
+
     QAudioFormat fmt;
     fmt.setSampleRate(kSampleRate);
     fmt.setChannelCount(1);
     fmt.setSampleFormat(QAudioFormat::Int16);
-    if (!device.isFormatSupported(fmt)) return;
+    if (device.isFormatSupported(fmt)) {
+        adaptedPcm_ = chimePcm_;
+    } else {
+        QAudioFormat preferred = device.preferredFormat();
+        if (preferred.sampleFormat() != QAudioFormat::Int16 && preferred.sampleFormat() != QAudioFormat::Float) {
+            preferred.setSampleFormat(QAudioFormat::Int16);
+        }
+        if (!device.isFormatSupported(preferred)) return false;
+        adaptedPcm_ = adaptMonoPcm16(chimePcm_, kSampleRate, preferred);
+        if (adaptedPcm_.isEmpty()) return false;
+        fmt = preferred;
+    }
+
+    sinkDeviceId_ = device.id();
     sink_ = std::make_unique<QAudioSink>(device, fmt);
     buffer_ = std::make_unique<QBuffer>();
-    buffer_->setData(chimePcm_);
+    buffer_->setData(adaptedPcm_);
     buffer_->open(QIODevice::ReadOnly);
+    return true;
+}
+
+void RingtonePlayer::playPulse() {
+    if (!ringing_ || !ensureSink()) return;
+    sink_->stop();
+    buffer_->seek(0);
     sink_->start(buffer_.get());
 }
 
