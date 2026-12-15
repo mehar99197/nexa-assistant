@@ -37,11 +37,17 @@ public:
     explicit HelperClient(QObject *parent = nullptr);
     ~HelperClient() override;
 
-    // Whether the helper's D-Bus activation file is on disk. A cheap check that does not start
-    // anything: Nexa uses it to decide what it can do, and only activates the root daemon when a
-    // privileged action is actually asked for.
+    // Whether the helper's D-Bus activation file, executable, and systemd unit are all properly on disk.
+    // A cheap check that does not start anything: Nexa uses it to decide what it can do, and only activates
+    // the root daemon when a privileged action is actually asked for.
     static bool isInstalled();
+    static bool isSystemdUnitInstalled();
+    static bool hasPartialOrBrokenInstall();
+    static QString findHelperBinary();
     static QString installCommand();
+
+    // Installs or repairs nexa-helper asynchronously via pkexec (native Polkit dialog) and probes it.
+    void installOrRepair(Done done);
 
     // Starts the helper if needed and reports its version, or why it could not be reached.
     void probe(TextDone done);

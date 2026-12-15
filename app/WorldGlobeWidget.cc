@@ -1,9 +1,13 @@
 #include "app/WorldGlobeWidget.h"
 
+#include <QEnterEvent>
+#include <QGuiApplication>
 #include <QPainter>
 #include <QPainterPath>
 #include <QRadialGradient>
+#include <QResizeEvent>
 
+#include <algorithm>
 #include <cmath>
 
 namespace nexa {
@@ -67,19 +71,27 @@ bool isRoughLand(double lat, double lon) {
 WorldGlobeWidget::WorldGlobeWidget(QWidget *parent) : QWidget(parent) {
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     buildDots();
-    timer_.setInterval(40); // 25 Hz smooth rotation
+    timer_.setInterval(90); // ~11 Hz smooth rotation with low CPU footprint
     connect(&timer_, &QTimer::timeout, this, [this] {
-        rotationRad_ += 0.012;
+        if (window() && window()->isMinimized()) return;
+        rotationRad_ += 0.022;
         if (rotationRad_ > 2.0 * kPi) rotationRad_ -= 2.0 * kPi;
-        pulsePhase_ += 0.09;
+        pulsePhase_ += 0.16;
         if (pulsePhase_ > 2.0 * kPi) pulsePhase_ -= 2.0 * kPi;
         update();
     });
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState) {
+            updateTimer();
+        });
+    }
 }
 
 void WorldGlobeWidget::setAccent(const QColor &primary, const QColor &secondary) {
     primary_ = primary;
     secondary_ = secondary;
+    sphereCache_ = QPixmap{};
+    cacheDpr_ = 0.0;
     update();
 }
 
@@ -93,6 +105,12 @@ void WorldGlobeWidget::setAnimated(bool animated) {
     animated_ = animated;
     updateTimer();
     update();
+}
+
+void WorldGlobeWidget::setBusy(bool busy) {
+    if (busy_ == busy) return;
+    busy_ = busy;
+    updateTimer();
 }
 
 QSize WorldGlobeWidget::sizeHint() const {
@@ -118,11 +136,20 @@ void WorldGlobeWidget::buildDots() {
 }
 
 void WorldGlobeWidget::updateTimer() {
-    if (animated_ && isVisible()) {
+    const bool isOffscreen = qGuiApp && QGuiApplication::platformName() == QLatin1StringView("offscreen");
+    const bool appActive = !qGuiApp || isOffscreen || qGuiApp->applicationState() == Qt::ApplicationActive;
+    const bool minimized = window() && window()->isMinimized();
+    if (animated_ && (busy_ || hovered_) && isVisible() && appActive && !minimized) {
         if (!timer_.isActive()) timer_.start();
     } else {
         timer_.stop();
     }
+}
+
+void WorldGlobeWidget::resizeEvent(QResizeEvent *event) {
+    QWidget::resizeEvent(event);
+    sphereCache_ = QPixmap{};
+    cacheDpr_ = 0.0;
 }
 
 void WorldGlobeWidget::showEvent(QShowEvent *event) {
@@ -135,18 +162,40 @@ void WorldGlobeWidget::hideEvent(QHideEvent *event) {
     updateTimer();
 }
 
-void WorldGlobeWidget::paintEvent(QPaintEvent *) {
-    QPainter p(this);
+void WorldGlobeWidget::enterEvent(QEnterEvent *event) {
+    QWidget::enterEvent(event);
+    if (!hovered_) {
+        hovered_ = true;
+        updateTimer();
+    }
+}
+
+void WorldGlobeWidget::leaveEvent(QEvent *event) {
+    QWidget::leaveEvent(event);
+    if (hovered_) {
+        hovered_ = false;
+        updateTimer();
+    }
+}
+
+void WorldGlobeWidget::ensureSphereCache() {
+    if (width() <= 0 || height() <= 0) return;
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+    const QSize targetPx(int(std::lround(width() * dpr)), int(std::lround(height() * dpr)));
+    if (!sphereCache_.isNull() && sphereCache_.size() == targetPx && cacheDpr_ == dpr) return;
+
+    sphereCache_ = QPixmap(targetPx);
+    sphereCache_.setDevicePixelRatio(dpr);
+    sphereCache_.fill(Qt::transparent);
+    cacheDpr_ = dpr;
+
+    QPainter p(&sphereCache_);
     p.setRenderHint(QPainter::Antialiasing, true);
 
     const double side = std::min(width(), height());
     const QPointF center(width() / 2.0, height() / 2.0);
     const double r = side * 0.42;
-    const double tilt = 16.0 * kDeg2Rad;
-    const double sinTilt = std::sin(tilt);
-    const double cosTilt = std::cos(tilt);
 
-    // Outer atmosphere aura
     QRadialGradient aura(center, r * 1.25);
     QColor glow = primary_;
     glow.setAlpha(46);
@@ -159,7 +208,6 @@ void WorldGlobeWidget::paintEvent(QPaintEvent *) {
     p.setBrush(aura);
     p.drawEllipse(center, r * 1.24, r * 1.24);
 
-    // Dark planetary sphere fill
     QRadialGradient sphereGrad(center - QPointF(r * 0.28, r * 0.28), r * 1.35);
     sphereGrad.setColorAt(0.0, QColor(0x16, 0x20, 0x32, 235));
     sphereGrad.setColorAt(0.7, QColor(0x0B, 0x10, 0x1A, 245));
@@ -170,7 +218,6 @@ void WorldGlobeWidget::paintEvent(QPaintEvent *) {
     p.setPen(QPen(rim, 1.1));
     p.drawEllipse(center, r, r);
 
-    // Subtle latitude/longitude graticule
     QColor gridCol = primary_;
     gridCol.setAlpha(30);
     p.setPen(QPen(gridCol, 0.7));
@@ -179,6 +226,25 @@ void WorldGlobeWidget::paintEvent(QPaintEvent *) {
         p.drawEllipse(center, r, r * factor * 0.45);
         p.drawEllipse(center, r * factor, r);
     }
+
+    QColor spec(255, 255, 255, 34);
+    p.setPen(QPen(spec, 1.2));
+    p.setBrush(Qt::NoBrush);
+    p.drawArc(QRectF(center.x() - r + 2, center.y() - r + 2, (r - 2) * 2, (r - 2) * 2), 115 * 16, 60 * 16);
+}
+
+void WorldGlobeWidget::paintEvent(QPaintEvent *) {
+    ensureSphereCache();
+    QPainter p(this);
+    if (!sphereCache_.isNull()) p.drawPixmap(0, 0, sphereCache_);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const double side = std::min(width(), height());
+    const QPointF center(width() / 2.0, height() / 2.0);
+    const double r = side * 0.42;
+    const double tilt = 16.0 * kDeg2Rad;
+    const double sinTilt = std::sin(tilt);
+    const double cosTilt = std::cos(tilt);
 
     auto project = [&](double latRad, double lonRad, double &x, double &y, double &z) {
         const double lon = lonRad + rotationRad_;
@@ -232,12 +298,6 @@ void WorldGlobeWidget::paintEvent(QPaintEvent *) {
         p.setBrush(QColor(0xFF, 0xFF, 0xFF, 235));
         p.drawEllipse(pin, 2.3, 2.3);
     }
-
-    // Gloss specular arc on top-left rim
-    QColor spec(255, 255, 255, 34);
-    p.setPen(QPen(spec, 1.2));
-    p.setBrush(Qt::NoBrush);
-    p.drawArc(QRectF(center.x() - r + 2, center.y() - r + 2, (r - 2) * 2, (r - 2) * 2), 115 * 16, 60 * 16);
 }
 
 } // namespace nexa

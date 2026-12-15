@@ -367,7 +367,20 @@ jobs:
           fi
           scripts/download-android-openssl.sh arm64-v8a
 
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ runner.os }}-qt-${{ env.QT_VERSION }}-v1
+          restore-keys: |
+            gradle-android-${{ runner.os }}-qt-${{ env.QT_VERSION }}-
+            gradle-android-${{ runner.os }}-
+
       - name: Build and sign Nexa Phone APK
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.internal.http.retry.max=6 -Dorg.gradle.internal.http.retry.initialBackoff=2000 -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000"
         run: |
           set -euo pipefail
           NEXA_VERSION="$(sed -n 's/^\s*VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
@@ -379,7 +392,16 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
           export JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME_21_X64:-$JAVA_HOME}}"
           export ANDROID_OPENSSL_DIR="$HOME/Android/android_openssl"
-          scripts/build-phone-apk.sh
+          ok=0
+          for attempt in 1 2 3; do
+            if scripts/build-phone-apk.sh; then
+              ok=1
+              break
+            fi
+            echo "APK build attempt $attempt failed (retrying after backoff)..." >&2
+            sleep $((attempt * 15))
+          done
+          [ "$ok" -eq 1 ]
           mkdir -p release-android
           cp build-android/nexa-phone.apk "release-android/nexa-phone-${NEXA_VERSION}-arm64.apk"
           ls -lh release-android/

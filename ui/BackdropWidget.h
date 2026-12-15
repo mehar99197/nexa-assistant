@@ -3,6 +3,7 @@
 #include "ui/NexaChrome.h"
 
 #include <QColor>
+#include <QPixmap>
 #include <QWidget>
 
 namespace nexa {
@@ -32,14 +33,19 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private:
     void setColour(QColor &member, const QColor &colour);
+    void invalidateCache();
+    void ensureCache();
 
     Backdrop backdrop_{Backdrop::Plain};
     QColor ground_{0x0D, 0x10, 0x14};
     QColor line_{0x2A, 0x32, 0x3D};
     QColor accent_{0x46, 0xB7, 0xB0};
+    QPixmap cache_;
+    qreal cacheDpr_{0.0};
 };
 
 } // namespace nexa

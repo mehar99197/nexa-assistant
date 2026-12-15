@@ -3,6 +3,7 @@
 #include "QtStringMakers.h"
 
 #include <QJsonArray>
+#include <QJsonDocument>
 
 #include <catch2/catch_test_macros.hpp>
 

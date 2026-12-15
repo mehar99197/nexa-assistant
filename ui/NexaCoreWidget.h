@@ -5,6 +5,7 @@
 
 #include <QColor>
 #include <QElapsedTimer>
+#include <QImage>
 #include <QPixmap>
 #include <QTimer>
 #include <QWidget>
@@ -115,6 +116,8 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void hideEvent(QHideEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -147,8 +150,10 @@ private:
     QString customLoadError_;
     std::vector<AvatarMesh::ReliefPoint> reliefCloud_;
     bool interactive3d_{false};
+    bool hovered_{false};
     bool orbitDragging_{false};
     QPoint lastDragPos_;
+    mutable QImage animBuffer_;
     double userYaw_{0.0};
     double userPitch_{0.0};
     std::optional<CoreMode> pending_;       // waits until the fast-path snap has shown

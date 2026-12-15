@@ -327,9 +327,27 @@ void MainWindow::buildCentral() {
 
     chatView_ = new ChatView(this);
 
-    hardcoreBanner_ = new QLabel(this);
+    hardcoreBanner_ = new QFrame(this);
     hardcoreBanner_->setObjectName(u"hardcoreBanner"_s);
-    hardcoreBanner_->setWordWrap(true);
+    auto *hbLayout = new QHBoxLayout(hardcoreBanner_);
+    hbLayout->setContentsMargins(14, 8, 14, 8);
+    hbLayout->setSpacing(10);
+    hardcoreBannerLabel_ = new QLabel(hardcoreBanner_);
+    hardcoreBannerLabel_->setWordWrap(true);
+    hardcoreBannerLabel_->setStyleSheet(u"background: transparent; border: none;"_s);
+    hbLayout->addWidget(hardcoreBannerLabel_, 1);
+    hardcoreRepairBtn_ = new QPushButton(tr("Install / Repair Helper…"), hardcoreBanner_);
+    hardcoreRepairBtn_->setObjectName(u"topChip"_s);
+    hardcoreRepairBtn_->setCursor(Qt::PointingHandCursor);
+    hardcoreRepairBtn_->hide();
+    connect(hardcoreRepairBtn_, &QPushButton::clicked, this, [this] { repairHelper(true); });
+    hbLayout->addWidget(hardcoreRepairBtn_);
+    hardcoreOffBtn_ = new QPushButton(tr("Turn Off"), hardcoreBanner_);
+    hardcoreOffBtn_->setObjectName(u"topChip"_s);
+    hardcoreOffBtn_->setCursor(Qt::PointingHandCursor);
+    hardcoreOffBtn_->hide();
+    connect(hardcoreOffBtn_, &QPushButton::clicked, this, [this] { setHardcore(false, false); });
+    hbLayout->addWidget(hardcoreOffBtn_);
     hardcoreBanner_->hide();
 
     QWidget *bar = inputBar_ = new QWidget(this);
@@ -522,10 +540,10 @@ void MainWindow::rebuildCentral() {
         auto *body = new QHBoxLayout;
         body->setContentsMargins(14, 12, 14, 12);
         body->setSpacing(12);
-        worldCard_->setMaximumWidth(300);
-        worldCard_->setMinimumWidth(235);
-        rightHudCard_->setMaximumWidth(420);
-        rightHudCard_->setMinimumWidth(300);
+        worldCard_->setMaximumWidth(290);
+        worldCard_->setMinimumWidth(195);
+        rightHudCard_->setMaximumWidth(430);
+        rightHudCard_->setMinimumWidth(240);
 
         switch (layout) {
         case WindowLayout::Halo:
@@ -780,6 +798,7 @@ void MainWindow::fitToWidth() {
             for (const Approval &approval : controller_->mission()->approvals()) askApproval(approval.task, approval.actionId);
         }
     }
+    if (inHud()) fitHud();
     fitToolbar();
     fitStatusBar();
     // The hint in the box: the long one only where it fits on one line.
@@ -788,6 +807,39 @@ void MainWindow::fitToWidth() {
         input_->setPlaceholderText(input_->fontMetrics().horizontalAdvance(longHint) + 40 < input_->width()
                                        ? longHint
                                        : tr("Type a request…"));
+    }
+}
+
+void MainWindow::fitHud() {
+    const int w = width();
+    const bool tightBar = w < 1140;
+    const bool veryTightBar = w < 940;
+    if (hudHotkeyFrame_) hudHotkeyFrame_->setVisible(!tightBar);
+    if (hudTitleLabel_) hudTitleLabel_->setText(tightBar ? tr("Nexa") : tr("Nexa · Mission Control"));
+    if (hudVoicePill_) hudVoicePill_->setVisible(!veryTightBar);
+    if (hudFloatBtn_) hudFloatBtn_->setText(veryTightBar ? tr("Mini") : tr("Mini Overlay"));
+    if (hudMissionsBtn_) hudMissionsBtn_->setText(veryTightBar ? tr("Agents") : tr("Agents Room"));
+    if (hudCallBtn_) hudCallBtn_->setText(veryTightBar ? tr("Call") : tr("Call Phone"));
+    if (hudHandsFreeBtn_) hudHandsFreeBtn_->setText(veryTightBar ? tr("Wake") : tr("Hands-Free"));
+
+    const bool showLeft = w >= 1040;
+    const bool drawerOpen = centerViewStack_ && centerViewStack_->currentIndex() != 0;
+    const bool showStage = (w >= 640) || drawerOpen;
+    if (design_.layout == WindowLayout::Halo || design_.layout == WindowLayout::Eclipse) {
+        if (worldCard_) worldCard_->setVisible(showLeft);
+    } else if (design_.layout == WindowLayout::Nebula) {
+        if (nebulaRail_) nebulaRail_->setVisible(showLeft);
+    } else if (design_.layout == WindowLayout::Pulse) {
+        if (pulseDock_) pulseDock_->setVisible(w >= 760);
+    }
+    if (stageContainer_) stageContainer_->setVisible(showStage);
+    if (rightHudCard_) {
+        rightHudCard_->setVisible(!(drawerOpen && w < 640));
+        rightHudCard_->setMaximumWidth(showStage ? 430 : QWIDGETSIZE_MAX);
+    }
+    if (circuitStage_) {
+        circuitStage_->setSideNodesVisible(w >= 760);
+        circuitStage_->setCompactNodes(w < 1200);
     }
 }
 
@@ -1069,9 +1121,12 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 void MainWindow::showCoreMode(CoreMode mode) {
+    const bool activeMode = (mode != CoreMode::Idle && mode != CoreMode::Offline && mode != CoreMode::WakeWord);
     presence_->setMode(mode);
     if (hudCore_) hudCore_->setMode(mode);
     if (waveform_) waveform_->setMode(mode);
+    if (circuitStage_) circuitStage_->setBusy(activeMode);
+    if (globe_) globe_->setBusy(activeMode);
     if (miniOverlay_) {
         miniOverlay_->setCoreMode(mode);
         miniOverlay_->setStatusLine(u"%1 · %2"_s.arg(controller_->config().character.customName, titleFor(mode)));
@@ -1488,11 +1543,17 @@ void MainWindow::showHelper() {
     helperLabel_->setToolTip(notes.join(u'\n'));
 #else
     const bool installed = HelperClient::isInstalled();
-    helperLabel_->setText(installed ? tr("Helper: installed") : tr("Helper: not installed"));
+    const bool broken = HelperClient::hasPartialOrBrokenInstall();
+    helperLabel_->setText(installed ? tr("Helper: installed")
+                          : broken  ? tr("Helper: repair needed")
+                                    : tr("Helper: not installed"));
     QStringList notes;
     if (status_.inputSummary) notes.append(status_.inputSummary());
     if (status_.inputNotes) notes.append(status_.inputNotes());
-    if (!installed) notes.append(tr("Root commands and typing need it: %1").arg(HelperClient::installCommand()));
+    if (!installed) {
+        notes.append(broken ? tr("nexa-helper.service is missing from systemd — open Settings → Helper and click Install / Repair.")
+                            : tr("Root commands, Hardcore Lock and Wayland typing need it: %1").arg(HelperClient::installCommand()));
+    }
     helperLabel_->setToolTip(notes.join(u'\n'));
 #endif
 }
@@ -1785,18 +1846,51 @@ void MainWindow::openAddTasks() {
     showStatus(tr("%n task(s) added to the board.", nullptr, int(added.size())), false);
 }
 
+void MainWindow::repairHelper(bool armHardcoreAfter) {
+#ifdef Q_OS_WIN
+    Q_UNUSED(armHardcoreAfter);
+    return;
+#else
+    if (!status_.helper) return;
+    if (hardcoreRepairBtn_) hardcoreRepairBtn_->setEnabled(false);
+    showStatus(tr("Installing / repairing nexa-helper — answer your desktop administrator prompt…"), false);
+    const QPointer<MainWindow> self(this);
+    status_.helper->installOrRepair([self, armHardcoreAfter](Result<void> done) {
+        if (!self) return;
+        if (self->hardcoreRepairBtn_) self->hardcoreRepairBtn_->setEnabled(true);
+        self->showHelper();
+        if (!done) {
+            self->showStatus(tr("Helper repair failed: %1").arg(done.error().message), true);
+            self->chatView_->addNotice(tr("Root helper repair did not finish: %1").arg(done.error().message));
+            return;
+        }
+        self->showStatus(tr("Root helper is installed and ready."), false);
+        self->chatView_->addNotice(tr("Root helper repaired and verified — Hardcore Lock mode is ready."));
+        if (armHardcoreAfter) self->setHardcore(true, false);
+    });
+#endif
+}
+
 void MainWindow::setHardcore(bool on, bool ask) {
     HardcoreMode *hardcore = controller_->hardcore();
     const auto untick = [this] {
         const QSignalBlocker blocker(hardcoreAction_);
         hardcoreAction_->setChecked(false);
+        if (hudHardcoreBtn_) {
+            const QSignalBlocker hb(hudHardcoreBtn_);
+            hudHardcoreBtn_->setChecked(false);
+            hudHardcoreBtn_->setText(tr("Hardcore"));
+        }
     };
     if (!hardcore) {
         untick();
         return;
     }
     if (!on) {
-        if (!hardcore->isSwitchOn()) return;
+        if (!hardcore->isSwitchOn()) {
+            untick();
+            return;
+        }
         hardcore->setSwitch(false);
         chatView_->addNotice(tr("Hardcore mode is off: tasks no longer lock the keyboard and mouse."));
         return;
@@ -1804,6 +1898,25 @@ void MainWindow::setHardcore(bool on, bool ask) {
     if (hardcore->isSwitchOn()) return;
     if (QString why; !controller_->canUseHardcore(&why)) {
         untick();
+#ifndef Q_OS_WIN
+        if (!HelperClient::isInstalled() && status_.helper != nullptr) {
+            QMessageBox box(QMessageBox::Warning, tr("Hardcore mode — Root Helper"),
+                            tr("Hardcore Lock needs nexa-helper to be installed and registered with systemd."),
+                            QMessageBox::NoButton, this);
+            box.setInformativeText(
+                HelperClient::hasPartialOrBrokenInstall()
+                    ? tr("Nexa detected a broken helper installation (nexa-helper.service is missing from systemd). "
+                         "Click 'Install / Repair Helper…' to fix it automatically using your desktop administrator prompt.")
+                    : tr("%1\n\nClick 'Install / Repair Helper…' to install it automatically using your desktop administrator prompt.")
+                          .arg(why));
+            QPushButton *repair = box.addButton(tr("Install / Repair Helper…"), QMessageBox::AcceptRole);
+            box.addButton(QMessageBox::Cancel);
+            box.setDefaultButton(repair);
+            box.exec();
+            if (box.clickedButton() == repair) repairHelper(true);
+            return;
+        }
+#endif
         QMessageBox::warning(this, tr("Hardcore mode"), why);
         return;
     }
@@ -1836,16 +1949,32 @@ void MainWindow::showHardcore() {
         hardcoreBanner_->hide();
         return;
     }
+    const bool switchOn = hardcore->isSwitchOn();
     {
         const QSignalBlocker blocker(hardcoreAction_);
-        hardcoreAction_->setChecked(hardcore->isSwitchOn());
+        hardcoreAction_->setChecked(switchOn);
+    }
+    if (hudHardcoreBtn_) {
+        const QSignalBlocker blocker(hudHardcoreBtn_);
+        hudHardcoreBtn_->setChecked(switchOn);
+        hudHardcoreBtn_->setText(switchOn ? tr("Hardcore ON") : tr("Hardcore"));
     }
     using State = HardcoreMode::State;
     const State state = hardcore->state();
     QString text = hardcore->banner();
     const bool holding = state == State::Counting || state == State::Locking || state == State::Locked;
     if (holding) text += u' ' + controller_->hardcoreWaysOut();
-    hardcoreBanner_->setText(text);
+    if (hardcoreBannerLabel_) hardcoreBannerLabel_->setText(text);
+    if (hardcoreRepairBtn_) {
+#ifdef Q_OS_WIN
+        hardcoreRepairBtn_->hide();
+#else
+        hardcoreRepairBtn_->setVisible(state == State::Failed && status_.helper != nullptr);
+#endif
+    }
+    if (hardcoreOffBtn_) {
+        hardcoreOffBtn_->setVisible(state == State::Armed || state == State::Failed);
+    }
     hardcoreBanner_->setProperty("level", holding ? u"locked"_s : state == State::Failed ? u"failed"_s : u"armed"_s);
     repolish(hardcoreBanner_);
     hardcoreBanner_->setVisible(!text.isEmpty());
@@ -1948,6 +2077,7 @@ void MainWindow::buildHud() {
 
     auto *title = new QLabel(tr("Nexa · Mission Control"), bar);
     title->setObjectName(u"appTitle"_s);
+    hudTitleLabel_ = title;
     bl->addWidget(title);
 
     hudVoicePill_ = new QLabel(tr("● READY"), bar);
@@ -1956,6 +2086,7 @@ void MainWindow::buildHud() {
 
     auto *hkFrame = new QFrame(bar);
     hkFrame->setObjectName(u"hotkeyBadge"_s);
+    hudHotkeyFrame_ = hkFrame;
     auto *hkl = new QHBoxLayout(hkFrame);
     hkl->setContentsMargins(8, 3, 8, 3);
     hkl->setSpacing(6);
@@ -2002,6 +2133,17 @@ void MainWindow::buildHud() {
     hudCameraBtn_->setToolTip(tr("Allow Nexa to take opt-in camera snapshots (Ctrl+Shift+C)"));
     connect(hudCameraBtn_, &QPushButton::toggled, controller_, &AppController::setAutoShareCamera);
     bl->addWidget(hudCameraBtn_);
+
+    const bool hcOn = controller_->hardcore() && controller_->hardcore()->isSwitchOn();
+    hudHardcoreBtn_ = new QPushButton(hcOn ? tr("Hardcore ON") : tr("Hardcore"), bar);
+    hudHardcoreBtn_->setObjectName(u"topChip"_s);
+    hudHardcoreBtn_->setCheckable(true);
+    hudHardcoreBtn_->setChecked(hcOn);
+    hudHardcoreBtn_->setEnabled(controller_->hardcore() != nullptr);
+    hudHardcoreBtn_->setCursor(Qt::PointingHandCursor);
+    hudHardcoreBtn_->setToolTip(tr("Hardcore Lock mode: lock keyboard & touchpad while tasks run (Ctrl+Shift+H)"));
+    connect(hudHardcoreBtn_, &QPushButton::toggled, this, [this](bool on) { setHardcore(on); });
+    bl->addWidget(hudHardcoreBtn_);
 
     hudCallBtn_ = new QPushButton(tr("Call Phone"), bar);
     hudCallBtn_->setObjectName(u"topChip"_s);
@@ -2116,7 +2258,7 @@ void MainWindow::buildHud() {
     hudCore_ = new NexaCoreWidget(chamber);
     hudCore_->setDiameter(0);
     hudCore_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    hudCore_->setMinimumSize(220, 300);
+    hudCore_->setMinimumSize(140, 180);
     hudCore_->setShowNodes(true);
     hudCore_->setShape(design_.shape);
     hudCore_->setInteractive3d(true);
@@ -2131,7 +2273,9 @@ void MainWindow::buildHud() {
     chl->setSpacing(5);
 
     waveform_ = new WaveformWidget(stageDock);
-    waveform_->setFixedSize(188, 18);
+    waveform_->setMinimumWidth(110);
+    waveform_->setMaximumWidth(188);
+    waveform_->setFixedHeight(18);
     chl->addWidget(waveform_, 0, Qt::AlignHCenter);
 
     stageStateLabel_ = new QLabel(tr("READY"), stageDock);
@@ -2909,6 +3053,7 @@ void MainWindow::openHudSection(int pageIndex) {
     centerViewStack_->setCurrentIndex(std::clamp(pageIndex, 0, centerViewStack_->count() - 1));
     if (pageIndex == 2) refreshMemoryDrawer();
     if (pageIndex == 4) refreshSettingsQuickHub();
+    if (inHud()) fitHud();
 }
 
 void MainWindow::showFloating(bool floating, bool persist) {

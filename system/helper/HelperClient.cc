@@ -6,12 +6,17 @@
 #ifdef Q_OS_UNIX
 #include "HelperProxy.h"
 
+#include <QCoreApplication>
 #include <QDBusConnection>
-#include <QFileInfo>
 #include <QDBusError>
 #include <QDBusMetaType>
 #include <QDBusPendingCallWatcher>
 #include <QDBusServiceWatcher>
+#include <QFile>
+#include <QFileInfo>
+#include <QPointer>
+#include <QProcess>
+#include <QStandardPaths>
 #endif
 
 using namespace Qt::StringLiterals;
@@ -27,25 +32,201 @@ constexpr int kPrivilegedTimeoutMs = 180'000;
 constexpr int kProbeTimeoutMs = 25'000;     // enough to start the helper, not enough to hang on
 
 const QString &installHint() {
-    static const QString hint = u"The root helper is not installed. Install it with: sudo "
-                                "./packaging/install-helper.sh"_s;
+    static const QString hint = u"The root helper is not installed or its systemd unit is missing. Click 'Install / Repair Helper' "
+                                "(or run: sudo ./packaging/install-helper.sh)"_s;
     return hint;
 }
 
-} // namespace
-
-bool HelperClient::isInstalled() {
-    // This file is what lets the bus start the helper on demand; without it the name cannot be
-    // reached at all.
+QString dbusServiceFilePath() {
     for (const QString &directory : {u"/usr/share/dbus-1/system-services"_s,
                                      u"/usr/local/share/dbus-1/system-services"_s}) {
-        if (QFileInfo::exists(directory + u"/org.nexa.Helper.service"_s)) return true;
+        const QString candidate = directory + u"/org.nexa.Helper.service"_s;
+        if (QFileInfo::exists(candidate)) return candidate;
+    }
+    return {};
+}
+
+constexpr const char *kRepairHelperScript = R"NEXA_SH(
+HELPER_SRC="$1"
+if [ ! -x "$HELPER_SRC" ]; then
+    echo "Helper binary not executable: $HELPER_SRC" >&2
+    exit 1
+fi
+if [ "$HELPER_SRC" = "/usr/libexec/nexa-assistant/nexa-helper" ]; then
+    TARGET="/usr/libexec/nexa-assistant/nexa-helper"
+else
+    install -D -m 0755 "$HELPER_SRC" /usr/local/libexec/nexa-helper
+    TARGET="/usr/local/libexec/nexa-helper"
+fi
+mkdir -p /usr/share/dbus-1/system-services /etc/dbus-1/system.d /usr/share/polkit-1/actions /etc/systemd/system
+cat > /usr/share/dbus-1/system-services/org.nexa.Helper.service <<EOF
+[D-BUS Service]
+Name=org.nexa.Helper
+Exec=$TARGET
+User=root
+SystemdService=nexa-helper.service
+EOF
+chmod 0644 /usr/share/dbus-1/system-services/org.nexa.Helper.service
+cat > /etc/dbus-1/system.d/org.nexa.Helper.conf <<'EOF'
+<!DOCTYPE busconfig PUBLIC
+ "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root">
+    <allow own="org.nexa.Helper"/>
+  </policy>
+  <policy context="default">
+    <allow send_destination="org.nexa.Helper"/>
+    <allow receive_sender="org.nexa.Helper"/>
+  </policy>
+</busconfig>
+EOF
+chmod 0644 /etc/dbus-1/system.d/org.nexa.Helper.conf
+cat > /usr/share/polkit-1/actions/org.nexa.helper.policy <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/polkit/policyconfig-1.dtd">
+<policyconfig>
+  <vendor>Nexa</vendor>
+  <vendor_url>https://github.com/mehar99197/nexa-assistant</vendor_url>
+  <action id="org.nexa.helper.control">
+    <description>Act as an administrator on this computer</description>
+    <message>Nexa needs your password to run commands as an administrator and to type and click for you.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
+EOF
+chmod 0644 /usr/share/polkit-1/actions/org.nexa.helper.policy
+cat > /etc/systemd/system/nexa-helper.service <<EOF
+[Unit]
+Description=Nexa root helper (runs commands as root and injects keyboard/mouse events for Nexa)
+Documentation=https://assistant.nexadownloadmanager.com/docs
+
+[Service]
+Type=dbus
+BusName=org.nexa.Helper
+ExecStart=$TARGET
+ExecStopPost=$TARGET --release-input
+Restart=no
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nexa-helper
+EOF
+chmod 0644 /etc/systemd/system/nexa-helper.service
+rm -f /usr/lib/x86_64-linux-gnu/systemd/system/nexa-helper.service
+systemctl daemon-reload
+systemctl reload dbus 2>/dev/null || kill -HUP "$(pgrep -o dbus-daemon 2>/dev/null)" 2>/dev/null || true
+systemctl stop nexa-helper.service 2>/dev/null || true
+pkill -x nexa-helper 2>/dev/null || true
+rm -rf /run/nexa-helper
+timeout 20 busctl --system call org.nexa.Helper /org/nexa/Helper org.nexa.Helper Version >/dev/null
+)NEXA_SH";
+
+} // namespace
+
+bool HelperClient::isSystemdUnitInstalled() {
+    for (const QString &path : {u"/etc/systemd/system/nexa-helper.service"_s,
+                                u"/usr/lib/systemd/system/nexa-helper.service"_s,
+                                u"/lib/systemd/system/nexa-helper.service"_s,
+                                u"/usr/local/lib/systemd/system/nexa-helper.service"_s}) {
+        if (QFileInfo::exists(path)) return true;
     }
     return false;
 }
 
+bool HelperClient::isInstalled() {
+    const QString servicePath = dbusServiceFilePath();
+    if (servicePath.isEmpty()) return false;
+
+    QFile file(servicePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+    bool needsSystemdUnit = false;
+    QString execPath;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.startsWith(u"SystemdService="_s)) {
+            if (line.mid(15).trimmed() == u"nexa-helper.service"_s) needsSystemdUnit = true;
+        } else if (line.startsWith(u"Exec="_s)) {
+            execPath = line.mid(5).trimmed().section(u' ', 0, 0);
+        }
+    }
+    if (needsSystemdUnit && !isSystemdUnitInstalled()) return false;
+    if (!execPath.isEmpty() && !QFileInfo(execPath).isExecutable()) return false;
+    return true;
+}
+
+bool HelperClient::hasPartialOrBrokenInstall() {
+    return !dbusServiceFilePath().isEmpty() && !isInstalled();
+}
+
+QString HelperClient::findHelperBinary() {
+    QStringList candidates;
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!appDir.isEmpty()) {
+        candidates.append(appDir + u"/../helper/nexa-helper"_s);
+        candidates.append(appDir + u"/nexa-helper"_s);
+        candidates.append(appDir + u"/../libexec/nexa-assistant/nexa-helper"_s);
+    }
+    candidates.append(u"/usr/libexec/nexa-assistant/nexa-helper"_s);
+    candidates.append(u"/usr/local/libexec/nexa-helper"_s);
+    for (const QString &path : candidates) {
+        const QFileInfo fi(path);
+        if (fi.exists() && fi.isFile() && fi.isExecutable()) return fi.canonicalFilePath();
+    }
+    return {};
+}
+
 QString HelperClient::installCommand() {
     return u"sudo ./packaging/install-helper.sh"_s;
+}
+
+void HelperClient::installOrRepair(Done done) {
+    const QString helperBin = findHelperBinary();
+    if (helperBin.isEmpty()) {
+        done(Error{ErrorCode::NotFound,
+                   u"Could not locate the nexa-helper binary. Build target nexa_helper or reinstall nexa-assistant."_s});
+        return;
+    }
+    const QString pkexec = QStandardPaths::findExecutable(u"pkexec"_s);
+    if (pkexec.isEmpty()) {
+        done(Error{ErrorCode::NotSupported,
+                   u"pkexec is not available. Run in a terminal: %1"_s.arg(installCommand())});
+        return;
+    }
+    auto *proc = new QProcess(this);
+    const QPointer<HelperClient> self(this);
+    connect(proc, &QProcess::finished, this,
+            [self, proc, done = std::move(done)](int exitCode, QProcess::ExitStatus exitStatus) mutable {
+        const QString errOut = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+        proc->deleteLater();
+        if (!self) return;
+        if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+            if (exitCode == 126 || exitCode == 127) {
+                done(Error{ErrorCode::PermissionDenied, u"Administrator authorisation was cancelled."_s});
+                return;
+            }
+            done(Error{ErrorCode::Unknown,
+                       errOut.isEmpty() ? u"Helper repair failed (exit code %1)."_s.arg(exitCode) : errOut});
+            return;
+        }
+        self->probe([done = std::move(done)](Result<QString> version) {
+            if (version) done(Result<void>{});
+            else done(version.error());
+        });
+    });
+    connect(proc, &QProcess::errorOccurred, this, [proc](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            qCWarning(lcApp) << "pkexec failed to start:" << proc->errorString();
+        }
+    });
+    proc->start(pkexec, {u"/bin/sh"_s, u"-e"_s, u"-c"_s, QString::fromUtf8(kRepairHelperScript), u"sh"_s, helperBin});
 }
 
 HelperClient::HelperClient(QObject *parent) : QObject(parent) {
@@ -86,6 +267,10 @@ Error HelperClient::errorFrom(const QDBusError &error) const {
         return Error{ErrorCode::Timeout, u"The root helper did not answer in time."_s};
     default:
         break;
+    }
+    if (error.name() == u"org.freedesktop.systemd1.NoSuchUnit"_s
+        || error.message().contains(u"nexa-helper.service"_s)) {
+        return Error{ErrorCode::NotSupported, installHint()};
     }
     if (error.name() == helper::kErrorDenied) {
         const QString reason = error.message().isEmpty() ? u"Permission was refused."_s : error.message();
@@ -276,7 +461,13 @@ void HelperClient::unlockInputAndWait() {
 }
 #else
 bool HelperClient::isInstalled() { return false; }
+bool HelperClient::isSystemdUnitInstalled() { return false; }
+bool HelperClient::hasPartialOrBrokenInstall() { return false; }
+QString HelperClient::findHelperBinary() { return {}; }
 QString HelperClient::installCommand() { return {}; }
+void HelperClient::installOrRepair(Done done) {
+    done(Error{ErrorCode::NotSupported, u"Linux root helper is not used on this platform."_s});
+}
 
 HelperClient::HelperClient(QObject *parent) : QObject(parent) {}
 HelperClient::~HelperClient() = default;

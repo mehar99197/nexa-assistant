@@ -167,11 +167,13 @@ private:
     void refreshHistoryTab();
     void refreshSettingsQuickHub();
     void openHudSection(int pageIndex); // 0=Core Stage, 1=Character, 2=Memory, 3=Skills, 4=Settings
+    void fitHud();
     bool inMission() const { return design_.layout == WindowLayout::MissionControl; }
     bool inHud() const { return design_.layout != WindowLayout::MissionControl; }
     void submitInput();                 // the input box's words as a task (in Mission Control, opened)
     void openTask(quint64 id);          // its transcript: in the board's place, or a window of its own
     void openAddTasks();
+    void repairHelper(bool armHardcoreAfter = false);
     void showMetrics();
     void showVoiceCard();
     void showMicLine(double level);
@@ -214,7 +216,10 @@ private:
     QAction *shareScreenAction_{nullptr};
     QAction *shareCameraAction_{nullptr};
     QAction *hardcoreAction_{nullptr};      // the Hardcore switch beside Share screen
-    QLabel *hardcoreBanner_{nullptr};       // the countdown, the lock and its ways out, at the top of every design
+    QFrame *hardcoreBanner_{nullptr};       // the countdown, the lock, repair action and ways out
+    QLabel *hardcoreBannerLabel_{nullptr};
+    QPushButton *hardcoreRepairBtn_{nullptr};
+    QPushButton *hardcoreOffBtn_{nullptr};
     QLabel *statusLabel_{nullptr};
     QToolButton *lowerMicButton_{nullptr};
     QToolButton *signInButton_{nullptr};    // in the status bar while a program provider needs its sign-in
@@ -268,11 +273,14 @@ private:
 
     // Stonic-inspired Mission Control HUD (Halo, Nebula, Pulse, Eclipse).
     QWidget *hudTopBar_{nullptr};
+    QLabel *hudTitleLabel_{nullptr};
+    QFrame *hudHotkeyFrame_{nullptr};
     QLabel *hudVoicePill_{nullptr};
     QLabel *hudHotkeyKey_{nullptr};
     QPushButton *hudHandsFreeBtn_{nullptr};
     QPushButton *hudVisionBtn_{nullptr};
     QPushButton *hudCameraBtn_{nullptr};
+    QPushButton *hudHardcoreBtn_{nullptr};
     QPushButton *hudCallBtn_{nullptr};
     QPushButton *hudFloatBtn_{nullptr};
     QPushButton *hudMissionsBtn_{nullptr};

@@ -1,5 +1,6 @@
 #include "app/WaveformWidget.h"
 
+#include <QGuiApplication>
 #include <QLinearGradient>
 #include <QPainter>
 
@@ -10,26 +11,35 @@ namespace nexa {
 
 WaveformWidget::WaveformWidget(QWidget *parent) : QWidget(parent) {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    timer_.setInterval(33);
+    timer_.setInterval(45);
     connect(&timer_, &QTimer::timeout, this, [this] {
         smoothLevel_ += (level_ - smoothLevel_) * 0.28;
-        const double speed = (mode_ == CoreMode::Listening || mode_ == CoreMode::Speaking) ? 0.26
-                             : (mode_ == CoreMode::Thinking || mode_ == CoreMode::Acting)  ? 0.18
-                                                                                           : 0.08;
+        if (smoothLevel_ < 0.005 && level_ <= 0.005) smoothLevel_ = 0.0;
+        const double speed = (mode_ == CoreMode::Listening || mode_ == CoreMode::Speaking) ? 0.34
+                             : (mode_ == CoreMode::Thinking || mode_ == CoreMode::Acting)  ? 0.24
+                                                                                           : 0.10;
         phase_ += speed;
         if (phase_ > 62.83185) phase_ -= 62.83185;
         update();
+        updateTimer();
     });
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState) {
+            updateTimer();
+        });
+    }
 }
 
 void WaveformWidget::setMode(CoreMode mode) {
     if (mode_ == mode) return;
     mode_ = mode;
+    updateTimer();
     update();
 }
 
 void WaveformWidget::setLevel(double level) {
     level_ = std::clamp(level, 0.0, 1.0);
+    if (level_ > 0.005) updateTimer();
 }
 
 void WaveformWidget::setColors(const QColor &primary, const QColor &secondary) {
@@ -58,7 +68,14 @@ QSize WaveformWidget::minimumSizeHint() const {
 }
 
 void WaveformWidget::updateTimer() {
-    if (animated_ && isVisible()) {
+    const bool isOffscreen = qGuiApp && QGuiApplication::platformName() == QLatin1StringView("offscreen");
+    const bool appActive = !qGuiApp || isOffscreen || qGuiApp->applicationState() == Qt::ApplicationActive;
+    const bool minimized = window() && window()->isMinimized();
+    const bool activeMode = (mode_ == CoreMode::Listening || mode_ == CoreMode::Speaking
+                             || mode_ == CoreMode::Thinking || mode_ == CoreMode::Acting
+                             || mode_ == CoreMode::Transcribing);
+    if (animated_ && isVisible() && appActive && !minimized
+        && (activeMode || level_ > 0.005 || smoothLevel_ > 0.005)) {
         if (!timer_.isActive()) timer_.start();
     } else {
         timer_.stop();

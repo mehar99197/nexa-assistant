@@ -68,6 +68,7 @@ private:
     void showHelperStatus();
     void showAuthorizationState();
     void testHelper();
+    void repairHelper();
     void forgetAuthorization();
     QWidget *buildAndroidTab();
     void showPhone();
@@ -207,6 +208,7 @@ private:
     QLabel *inputState_{nullptr};
     QLabel *authState_{nullptr};
     QPushButton *helperTestButton_{nullptr};
+    QPushButton *helperRepairButton_{nullptr};
     QPushButton *helperForgetButton_{nullptr};
     QLabel *phoneState_{nullptr};
     QLabel *phoneRemembered_{nullptr};

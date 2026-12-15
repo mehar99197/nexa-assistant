@@ -1191,6 +1191,11 @@ QWidget *SettingsDialog::buildHelperTab() {
     helperTestButton_->setToolTip(tr("Starts the helper and asks for its version. This needs no password."));
     connect(helperTestButton_, &QPushButton::clicked, this, &SettingsDialog::testHelper);
 
+    helperRepairButton_ = new QPushButton(tr("&Install / Repair helper…"), page);
+    helperRepairButton_->setToolTip(
+        tr("Installs or repairs nexa-helper and its systemd/D-Bus service files using your desktop administrator prompt."));
+    connect(helperRepairButton_, &QPushButton::clicked, this, &SettingsDialog::repairHelper);
+
     helperForgetButton_ = new QPushButton(tr("&Forget my password"), page);
     helperForgetButton_->setToolTip(tr("Nexa asks for your password again the next time it needs the helper."));
     connect(helperForgetButton_, &QPushButton::clicked, this, &SettingsDialog::forgetAuthorization);
@@ -1219,6 +1224,7 @@ QWidget *SettingsDialog::buildHelperTab() {
 
     auto *buttons = new QHBoxLayout;
     buttons->addWidget(helperTestButton_);
+    if (helperRepairButton_) buttons->addWidget(helperRepairButton_);
     buttons->addWidget(helperForgetButton_);
     buttons->addStretch();
 
@@ -1240,11 +1246,16 @@ void SettingsDialog::showHelperStatus() {
     if (HelperClient::isInstalled()) {
         helperState_->setText(tr("Installed."));
         helperState_->setStyleSheet(u"color: #2bb3a0;"_s);
+    } else if (HelperClient::hasPartialOrBrokenInstall()) {
+        helperState_->setText(
+            tr("Broken installation (nexa-helper.service missing from systemd) — click Install / Repair helper below."));
+        helperState_->setStyleSheet(u"color: #e5534b;"_s);
     } else {
-        helperState_->setText(tr("Not installed — Nexa cannot run commands as root, and on Wayland it cannot "
-                                 "type or click."));
+        helperState_->setText(tr("Not installed — click Install / Repair helper below so Hardcore mode, root commands, "
+                                 "and Wayland typing/clicking work."));
         helperState_->setStyleSheet(u"color: #e09b2d;"_s);
     }
+    if (helperRepairButton_) helperRepairButton_->setEnabled(status_.helper != nullptr);
 #endif
     QStringList lines;
     if (status_.inputSummary) lines.append(status_.inputSummary());
@@ -1313,6 +1324,31 @@ void SettingsDialog::testHelper() {
             self->helperState_->setStyleSheet(u"color: #e5534b;"_s);
         }
         if (self->status_.inputSummary) self->showHelperStatus();
+    });
+#endif
+}
+
+void SettingsDialog::repairHelper() {
+#ifdef Q_OS_WIN
+    return;
+#else
+    if (!status_.helper) return;
+    if (helperRepairButton_) helperRepairButton_->setEnabled(false);
+    helperTestButton_->setEnabled(false);
+    helperState_->setStyleSheet({});
+    helperState_->setText(tr("Installing / repairing nexa-helper (answer the administrator prompt)…"));
+    const QPointer<SettingsDialog> self(this);
+    status_.helper->installOrRepair([self](Result<void> done) {
+        if (!self) return;
+        if (self->helperRepairButton_) self->helperRepairButton_->setEnabled(true);
+        self->helperTestButton_->setEnabled(true);
+        if (!done) {
+            self->helperState_->setText(done.error().message);
+            self->helperState_->setStyleSheet(u"color: #e5534b;"_s);
+            return;
+        }
+        self->showHelperStatus();
+        self->testHelper();
     });
 #endif
 }

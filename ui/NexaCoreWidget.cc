@@ -1,5 +1,6 @@
 #include "ui/NexaCoreWidget.h"
 
+#include <QEnterEvent>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QKeyEvent>
@@ -7,6 +8,7 @@
 #include <QPainter>
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace nexa {
@@ -99,6 +101,7 @@ void NexaCoreWidget::setCoreShapeIndex(int index) {
 void NexaCoreWidget::setAvatarLook(AvatarLook look) {
     if (avatar_ == look) return;
     avatar_ = look;
+    restartTimer();
     update();
 }
 
@@ -251,25 +254,41 @@ void NexaCoreWidget::restartTimer() {
         timer_.stop();
         return;
     }
+    const bool isOffscreen = qGuiApp && QGuiApplication::platformName() == QLatin1StringView("offscreen");
+    const bool appInactive = qGuiApp && !isOffscreen && qGuiApp->applicationState() != Qt::ApplicationActive;
+    const bool minimized = window() && window()->isMinimized();
+    if (minimized) {
+        timer_.stop();
+        return;
+    }
 #ifdef Q_OS_ANDROID
     // Stop raster repainting whenever the Android activity leaves the foreground to save CPU & avoid ANRs.
-    if (qGuiApp && qGuiApp->applicationState() != Qt::ApplicationActive) {
+    if (appInactive) {
         timer_.stop();
         return;
     }
 #endif
     const bool fading = fadeStartMs_ >= 0;
+    const bool resting = !fading && (mode_ == CoreMode::Idle || mode_ == CoreMode::Offline || mode_ == CoreMode::WakeWord);
+    if (resting) {
 #ifdef Q_OS_ANDROID
-    // Qt Widgets software rasterizer runs on the UI thread on Android: pause continuous ticks completely at rest
-    // (Idle / WakeWord / Offline) once the mode cross-fade finishes so reading, scrolling, and typing use 0% CPU.
-    if (!fading && (mode_ == CoreMode::Idle || mode_ == CoreMode::Offline || mode_ == CoreMode::WakeWord)) {
         timer_.stop();
         return;
-    }
+#else
+        if (avatar_ == AvatarLook::Core || appInactive || (!hovered_ && !orbitDragging_)) {
+            timer_.stop();
+            return;
+        }
+        // 15 Hz hover/drag preview for 3D character avatars; 0% CPU at rest.
+        timer_.start(66);
+        return;
 #endif
-    int hz = fading ? 60 : coreStyleFrameRate(style_, mode_);
+    }
+    int hz = fading ? 40 : coreStyleFrameRate(style_, mode_);
 #ifdef Q_OS_ANDROID
     hz = std::min(hz, 20);
+#else
+    if (avatar_ != AvatarLook::Core) hz = std::min(hz, 24);
 #endif
     timer_.start(std::max(16, 1000 / std::max(1, hz)));
 }
@@ -298,6 +317,23 @@ void NexaCoreWidget::showEvent(QShowEvent *event) {
 void NexaCoreWidget::hideEvent(QHideEvent *event) {
     QWidget::hideEvent(event);
     timer_.stop();
+}
+
+void NexaCoreWidget::enterEvent(QEnterEvent *event) {
+    QWidget::enterEvent(event);
+    if (!hovered_) {
+        hovered_ = true;
+        restartTimer();
+    }
+}
+
+void NexaCoreWidget::leaveEvent(QEvent *event) {
+    QWidget::leaveEvent(event);
+    if (hovered_) {
+        hovered_ = false;
+        restartTimer();
+        update(); // render crisp full-DPR resting frame
+    }
 }
 
 void NexaCoreWidget::mousePressEvent(QMouseEvent *event) {
@@ -405,6 +441,22 @@ void NexaCoreWidget::paintFrame(QPainter &painter, const QRectF &rect) const {
     }
     if (avatar_ != AvatarLook::Core) {
         const bool active = mode_ != CoreMode::Idle && mode_ != CoreMode::Offline;
+        if (timer_.isActive() && devicePixelRatioF() > 1.25 && rect.width() >= 64.0 && rect.height() >= 64.0) {
+            const QSize logicalSz(std::max(1, int(std::ceil(rect.width()))),
+                                  std::max(1, int(std::ceil(rect.height()))));
+            if (animBuffer_.size() != logicalSz || animBuffer_.format() != QImage::Format_ARGB32_Premultiplied) {
+                animBuffer_ = QImage(logicalSz, QImage::Format_ARGB32_Premultiplied);
+            }
+            animBuffer_.fill(Qt::transparent);
+            QPainter bufPainter(&animBuffer_);
+            NexaCorePainter::paintAvatar(bufPainter, QRectF(0.0, 0.0, rect.width(), rect.height()), avatar_,
+                                         paint.accent, paint.act, shownLevel_, t, active, customAvatarPixmap_,
+                                         avatarShape_, customMesh_.isEmpty() ? nullptr : &customMesh_,
+                                         reliefCloud_.empty() ? nullptr : &reliefCloud_, userYaw_, userPitch_);
+            bufPainter.end();
+            painter.drawImage(rect, animBuffer_);
+            return;
+        }
         NexaCorePainter::paintAvatar(painter, rect, avatar_, paint.accent, paint.act, shownLevel_, t, active,
                                      customAvatarPixmap_, avatarShape_,
                                      customMesh_.isEmpty() ? nullptr : &customMesh_,
