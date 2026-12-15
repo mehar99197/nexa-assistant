@@ -109,6 +109,13 @@ std::optional<ClientMessage> decode(QByteArrayView frame) {
         parsed.type = ClientMessage::Type::Ping;
     } else if (type == u"unlock") {
         parsed.type = ClientMessage::Type::Unlock;
+    } else if (type == u"set_control") {
+        const QString ctrl = object.value(u"control"_s).toString();
+        const QJsonValue en = object.value(u"enabled"_s);
+        if ((ctrl != u"screen" && ctrl != u"camera" && ctrl != u"hardcore") || !en.isBool()) return std::nullopt;
+        parsed.type = ClientMessage::Type::SetControl;
+        parsed.control = ctrl;
+        parsed.enabled = en.toBool();
     } else if (type == u"answer") {
         // Exactly a positive whole number and a yes or no: an answer is never guessed into a "yes".
         const QJsonValue id = object.value(u"id"_s);
@@ -221,6 +228,27 @@ QByteArray lock(bool locked, const QString &text) {
     return message(u"lock"_s, {{u"locked"_s, locked}, {u"text"_s, text}});
 }
 
+QByteArray controls(const PcControls &c) {
+    return message(u"controls"_s, {{u"screenShared"_s, c.screenShared},
+                                   {u"cameraShared"_s, c.cameraShared},
+                                   {u"hardcoreSwitch"_s, c.hardcoreSwitch},
+                                   {u"hardcoreLocked"_s, c.hardcoreLocked},
+                                   {u"hardcoreAvailable"_s, c.hardcoreAvailable}});
+}
+
+QByteArray accountSync(const AccountSync &a) {
+    QJsonObject fields{{u"signedIn"_s, a.signedIn},
+                       {u"proEntitled"_s, a.proEntitled},
+                       {u"plan"_s, a.plan}};
+    if (!a.email.isEmpty()) fields.insert(u"email"_s, a.email);
+    if (a.proEntitled && !a.nexaAiToken.isEmpty()) {
+        fields.insert(u"nexaAiBaseUrl"_s, a.nexaAiBaseUrl);
+        fields.insert(u"nexaAiToken"_s, a.nexaAiToken);
+        fields.insert(u"nexaAiModel"_s, a.nexaAiModel);
+    }
+    return message(u"account"_s, fields);
+}
+
 QByteArray approval(quint64 id, const QString &agent, const QString &tool, const QString &question) {
     return message(u"approval"_s,
                    {{u"id"_s, qint64(id)}, {u"agent"_s, agent}, {u"tool"_s, tool}, {u"text"_s, question}});
@@ -284,6 +312,7 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
         {u"error"_s, Type::Error},       {u"pong"_s, Type::Pong},         {u"state"_s, Type::State},
         {u"lock"_s, Type::Lock},         {u"approval"_s, Type::Approval}, {u"settled"_s, Type::Settled},
         {u"routes"_s, Type::Routes},     {u"theme"_s, Type::Theme},
+        {u"controls"_s, Type::Controls}, {u"account"_s, Type::Account},
         {u"call_incoming"_s, Type::CallIncoming}, {u"call_accepted"_s, Type::CallAccepted},
         {u"call_ended"_s, Type::CallEnded},       {u"call_state"_s, Type::CallState},
         {u"call_transcript"_s, Type::CallTranscript}, {u"call_task"_s, Type::CallTask},
@@ -322,6 +351,21 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     parsed.routes = decodeRoutes(object.value(u"routes"_s).toArray());
     parsed.fingerprint = object.value(u"fingerprint"_s).toString();
     parsed.theme = decodeTheme(object.value(u"theme"_s));
+    if (parsed.type == Type::Controls) {
+        parsed.controls.screenShared = object.value(u"screenShared"_s).toBool();
+        parsed.controls.cameraShared = object.value(u"cameraShared"_s).toBool();
+        parsed.controls.hardcoreSwitch = object.value(u"hardcoreSwitch"_s).toBool();
+        parsed.controls.hardcoreLocked = object.value(u"hardcoreLocked"_s).toBool();
+        parsed.controls.hardcoreAvailable = object.value(u"hardcoreAvailable"_s).toBool();
+    } else if (parsed.type == Type::Account) {
+        parsed.account.signedIn = object.value(u"signedIn"_s).toBool();
+        parsed.account.proEntitled = object.value(u"proEntitled"_s).toBool();
+        parsed.account.plan = object.value(u"plan"_s).toString();
+        parsed.account.email = object.value(u"email"_s).toString();
+        parsed.account.nexaAiBaseUrl = object.value(u"nexaAiBaseUrl"_s).toString();
+        parsed.account.nexaAiToken = object.value(u"nexaAiToken"_s).toString();
+        parsed.account.nexaAiModel = object.value(u"nexaAiModel"_s).toString();
+    }
     for (const QJsonValue &node : object.value(u"nodes"_s).toArray()) {
         if (node.isString()) parsed.nodes.append(node.toString());
     }
@@ -346,6 +390,10 @@ QByteArray ping() {
 
 QByteArray unlock() {
     return message(u"unlock"_s);
+}
+
+QByteArray setControl(const QString &control, bool enabled) {
+    return message(u"set_control"_s, {{u"control"_s, control}, {u"enabled"_s, enabled}});
 }
 
 QByteArray answer(quint64 id, bool allow) {

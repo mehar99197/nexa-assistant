@@ -22,6 +22,7 @@ class QToolButton;
 namespace nexa {
 
 namespace remote {
+struct PcControls;
 struct ThemeStyle;
 }
 
@@ -62,6 +63,9 @@ public:
     void clear();
     // Hardcore mode: the PC's keyboard and mouse are locked (a red bar with Unlock PC), and until when.
     void setLocked(bool locked, const QString &text);
+    // Live desktop controls (Screen Share, Camera Share, Hardcore) & Pro badge.
+    void setPcControls(const remote::PcControls &controls, bool pcOnline);
+    void setProBadge(bool pro, const QString &plan);
     // The questions tasks wait on, one card each with Approve and Deny, gone once settled.
     void addApproval(quint64 id, const QString &agent, const QString &tool, const QString &question);
     void settleApproval(quint64 id);
@@ -82,6 +86,8 @@ signals:
     void pairRequested();
     void summaryRequested();
     void unlockRequested();
+    void pcControlToggled(const QString &control, bool enabled);
+    void phoneCameraSnapRequested();
     void approvalAnswered(quint64 id, bool allow);
 
 protected:
@@ -118,9 +124,15 @@ private:
     QStringList pendingFiles_;
     QLineEdit *input_{nullptr};
     QToolButton *attach_{nullptr};
+    QToolButton *cameraSnap_{nullptr};
     QToolButton *send_{nullptr};
     QToolButton *more_{nullptr};
     QFrame *quickMenu_{nullptr};
+    QWidget *controlsBar_{nullptr};
+    QPushButton *screenToggle_{nullptr};
+    QPushButton *cameraToggle_{nullptr};
+    QPushButton *hardcoreToggle_{nullptr};
+    QLabel *proBadge_{nullptr};
     QWidget *talkRow_{nullptr};
     NexaCoreButton *talk_{nullptr};
     QLabel *talkHint_{nullptr};

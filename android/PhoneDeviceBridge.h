@@ -53,6 +53,20 @@ public:
     virtual PhoneActionResult setAlarmOrTimer(const QString &kind, int hour, int minute, int seconds,
                                               const QString &message = {}) = 0;
     virtual PhoneActionResult deviceStatus() = 0;
+    virtual PhoneActionResult captureCameraPhoto(const QString &facing = {}) {
+        Q_UNUSED(facing);
+        return {false, QStringLiteral("Phone camera capture is only available on Android.")};
+    }
+    virtual void syncPcRelayState(bool pcOnline, bool proEntitled, const QString &proPlan) {
+        Q_UNUSED(pcOnline);
+        Q_UNUSED(proEntitled);
+        Q_UNUSED(proPlan);
+    }
+    virtual void pushOverlayPcReply(const QString &status, const QString &text, bool done) {
+        Q_UNUSED(status);
+        Q_UNUSED(text);
+        Q_UNUSED(done);
+    }
 
     virtual PhoneActionResult uiSnapshot() = 0;
     virtual PhoneActionResult uiTap(const QString &target, int x = -1, int y = -1) = 0;
@@ -89,6 +103,9 @@ public:
     PhoneActionResult setAlarmOrTimer(const QString &kind, int hour, int minute, int seconds,
                                       const QString &message = {}) override;
     PhoneActionResult deviceStatus() override;
+    PhoneActionResult captureCameraPhoto(const QString &facing = {}) override;
+    void syncPcRelayState(bool pcOnline, bool proEntitled, const QString &proPlan) override;
+    void pushOverlayPcReply(const QString &status, const QString &text, bool done) override;
 
     PhoneActionResult uiSnapshot() override;
     PhoneActionResult uiTap(const QString &target, int x = -1, int y = -1) override;

@@ -81,6 +81,11 @@ private:
     void onAsk(const QString &text);
     void submitPrompt(const QString &text, bool fromVoice);
     void onAskWithFiles(const QString &text, const QStringList &filePaths);
+    void onPcControlToggled(const QString &control, bool enabled);
+    void onPhoneCameraSnap(const QString &prompt = {}, const QString &facing = {});
+    bool tryPcControlPrompt(const QString &text, bool fromVoice);
+    void handleAccountSync(const remote::AccountSync &account);
+    void syncOverlayRelayState();
     void onTalkPressed();
     void onTalkReleased();
     void startNativeVoiceRecognition();
@@ -125,6 +130,10 @@ private:
     QElapsedTimer pressClock_;
     CoreMode pcMode_{CoreMode::Idle};
     CoreNodes pcNodes_{NoNode};
+    remote::PcControls pcControls_;
+    bool proNoticeShown_{false};
+    bool overlayPcPending_{false};
+    QString overlayPcAccum_;
     std::optional<CoreMode> localMode_;
     std::optional<PendingTrust> pendingTrust_;
 };

@@ -213,11 +213,16 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
     auto *presetLbl = new QLabel(tr("On-device AI provider (when away from PC):"), body);
     presetLbl->setObjectName(u"mutedCaption"_s);
     lay->addWidget(presetLbl);
+    proStatusLabel_ = new QLabel(body);
+    proStatusLabel_->setWordWrap(true);
+    proStatusLabel_->setObjectName(u"mutedCaption"_s);
+    lay->addWidget(proStatusLabel_);
     auto *presetGrid = new QGridLayout;
     presetGrid->setSpacing(6);
     auto *presetGroup = new QButtonGroup(this);
     presetGroup->setExclusive(true);
     const QList<QPair<QString, QString>> presets{
+        {u"nexa-ai"_s, tr("✦ Nexa AI")},
         {u"gemini"_s, tr("Gemini")},
         {u"openrouter"_s, tr("OpenRouter")},
         {u"groq"_s, tr("Groq")},
@@ -235,7 +240,13 @@ ConnectPage::ConnectPage(QWidget *parent) : QWidget(parent) {
         aiPresetBtns_.insert(id, btn);
         presetGrid->addWidget(btn, i / 3, i % 3);
         connect(btn, &QPushButton::clicked, this, [this, id] {
-            if (id == u"gemini"_s) {
+            if (id == u"nexa-ai"_s) {
+                aiBaseUrlEdit_->setText(proBaseUrl_.isEmpty()
+                                            ? u"https://nexadownloadmanager.com/api/assistant/v1"_s
+                                            : proBaseUrl_);
+                aiModelEdit_->setText(proModel_.isEmpty() ? u"nexa-fast"_s : proModel_);
+                if (!proLicenseToken_.isEmpty()) aiApiKeyEdit_->setText(proLicenseToken_);
+            } else if (id == u"gemini"_s) {
                 aiBaseUrlEdit_->setText(u"https://generativelanguage.googleapis.com/v1beta/openai"_s);
                 aiModelEdit_->setText(u"gemini-2.5-flash"_s);
             } else if (id == u"openrouter"_s) {
@@ -309,6 +320,20 @@ void ConnectPage::load(const State &s) {
             s.accessibilityEnabled
                 ? tr("● Phone Screen Control (Accessibility): ENABLED — Nexa can read screens, tap, type & scroll.")
                 : tr("○ Phone Screen Control (Accessibility): OFF — enable in Android Settings for full UI control."));
+    }
+    proBaseUrl_ = s.proBaseUrl;
+    proLicenseToken_ = s.proLicenseToken;
+    proModel_ = s.proModel;
+    if (proStatusLabel_) {
+        if (s.proEntitled) {
+            const QString who = s.proEmail.isEmpty() ? s.proPlan.toUpper()
+                                                     : u"%1 · %2"_s.arg(s.proPlan.toUpper(), s.proEmail);
+            proStatusLabel_->setText(
+                tr("✦ Nexa %1 detected from your PC — Nexa AI provider auto-configured.").arg(who));
+        } else {
+            proStatusLabel_->setText(
+                tr("Connect to a signed-in Pro / Team PC to auto-activate Nexa AI, or pick any provider below."));
+        }
     }
     for (auto it = aiPresetBtns_.cbegin(); it != aiPresetBtns_.cend(); ++it) {
         const QSignalBlocker b(it.value());

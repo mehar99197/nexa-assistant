@@ -496,6 +496,8 @@ void RemoteServer::acceptSockets() {
             if (session->viaTunnel()) qCInfo(lcApp).noquote() << "remote:" << session->deviceName() << "came through a tunnel";
             if (!litNodes_.isEmpty()) session->send(remote::state(mode_, litNodes_));
             if (host_->isLocked()) session->send(remote::lock(true, host_->lockText()));
+            session->send(remote::controls(host_->pcControls()));
+            session->send(remote::accountSync(host_->accountSync()));
             for (const RemoteApproval &waiting : host_->approvals()) {
                 session->send(remote::approval(waiting.id, waiting.agent, waiting.tool, waiting.question));
             }
@@ -507,6 +509,8 @@ void RemoteServer::acceptSockets() {
                 [this, session](const QByteArray &pcm) { handleAudio(session, pcm); });
         connect(session, &RemoteSession::cancelRequested, this, [this] { host_->cancel(); });
         connect(session, &RemoteSession::unlockRequested, this, [this] { host_->unlock(); });
+        connect(session, &RemoteSession::controlChangeRequested, this,
+                [this](const QString &control, bool enabled) { host_->setPcControl(control, enabled); });
         connect(session, &RemoteSession::answered, this, [this](quint64 id, bool allow) { host_->answer(id, allow); });
         connect(session, &RemoteSession::callStartRequested, this, [this, session] { handleCallStart(session); });
         connect(session, &RemoteSession::callAccepted, this,
@@ -743,6 +747,14 @@ void RemoteServer::onCoreChanged(const QString &mode, const QStringList &nodes) 
 
 void RemoteServer::onLockChanged(bool locked, const QString &text) {
     broadcast(remote::lock(locked, text));
+}
+
+void RemoteServer::onControlsChanged(const remote::PcControls &controls) {
+    broadcast(remote::controls(controls));
+}
+
+void RemoteServer::onAccountChanged(const remote::AccountSync &account) {
+    broadcast(remote::accountSync(account));
 }
 
 void RemoteServer::onApprovalAsked(quint64 id, const QString &agent, const QString &tool, const QString &question) {

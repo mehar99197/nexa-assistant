@@ -54,16 +54,43 @@ struct ThemeStyle {
     bool operator==(const ThemeStyle &) const = default;
 };
 
+// Live toggle states of PC controls mirrored between the desktop HUD and paired phones.
+struct PcControls {
+    bool screenShared{false};
+    bool cameraShared{false};
+    bool hardcoreSwitch{false};
+    bool hardcoreLocked{false};
+    bool hardcoreAvailable{false};
+
+    bool operator==(const PcControls &) const = default;
+};
+
+// Account & Pro/Team Nexa AI status synced from the laptop to paired phones so a Pro user's
+// phone automatically provisions Nexa AI without manually pasting API keys.
+struct AccountSync {
+    bool signedIn{false};
+    bool proEntitled{false};
+    QString plan;              // "free" | "pro" | "team"
+    QString email;
+    QString nexaAiBaseUrl;
+    QString nexaAiToken;
+    QString nexaAiModel;
+
+    bool operator==(const AccountSync &) const = default;
+};
+
 // What a client may send.
 struct ClientMessage {
     enum class Type {
-        Hello, Text, Cancel, Ping, Unlock, Answer,
+        Hello, Text, Cancel, Ping, Unlock, Answer, SetControl,
         CallStart, CallAccept, CallDecline, CallEnd, CallAudioDone, CallMute,
         CallSummaryRequest, CallPstn, CallMode,
     };
     Type type{Type::Ping};
     QString token;      // Hello: the token pairing handed out
     QString text;       // Text: the request, as typed; CallPstn: optional reason
+    QString control;    // SetControl: "screen" | "camera" | "hardcore"
+    bool enabled{false}; // SetControl: desired on/off state
     QString callId;     // CallAccept, CallDecline, CallEnd, CallAudioDone, CallMute, CallSummaryRequest
     bool muted{false};  // CallMute
     bool parallelWork{true}; // CallMode: run spoken work tasks side-by-side during calls
@@ -99,6 +126,9 @@ QByteArray error(const QString &code, const QString &message);
 QByteArray pong();
 // Hardcore mode: whether the PC's keyboard and mouse are locked, and the sentence that says until when.
 QByteArray lock(bool locked, const QString &text);
+// Live desktop controls (Screen Share, Camera Share, Hardcore switch/lock) & Pro account sync.
+QByteArray controls(const PcControls &controls);
+QByteArray accountSync(const AccountSync &account);
 // A question a task waits on (the confirm-risky policy's), answered with answer(id, allow); settled when it was.
 QByteArray approval(quint64 id, const QString &agent, const QString &tool, const QString &question);
 QByteArray settled(quint64 id, bool allowed);
@@ -116,7 +146,8 @@ QByteArray callSummary(const QString &callId, int durationSec, const QString &su
 struct ServerMessage {
     enum class Type {
         Welcome, Accepted, Delta, Step, Finished, Failed, Transcript, Speech, Busy, Error, Pong, State, Lock, Approval,
-        Settled, Routes, Theme, CallIncoming, CallAccepted, CallEnded, CallState, CallTranscript, CallTask, CallSummary,
+        Settled, Routes, Theme, Controls, Account, CallIncoming, CallAccepted, CallEnded, CallState, CallTranscript,
+        CallTask, CallSummary,
     };
     Type type{Type::Pong};
     QString text;       // Accepted, Delta, Step, Failed, Transcript, Error, CallTranscript, CallTask detail
@@ -148,6 +179,8 @@ struct ServerMessage {
     QList<RemoteRoute> routes;  // Welcome, Routes: the ways to this PC
     QString fingerprint;        // Welcome: Nexa's own certificate
     std::optional<ThemeStyle> theme; // Welcome, Theme: PC colour palette & design tokens
+    PcControls controls;        // Controls: live PC Screen/Camera/Hardcore toggle states
+    AccountSync account;        // Account: signed-in PC plan + Pro Nexa AI auto-provisioning
 };
 
 // Unknown types are refused; missing fields take their empty value.
@@ -159,6 +192,7 @@ QByteArray text(const QString &request);
 QByteArray cancel();
 QByteArray ping();
 QByteArray unlock();                            // Unlock PC
+QByteArray setControl(const QString &control, bool enabled); // Toggle PC screen / camera / hardcore
 QByteArray answer(quint64 id, bool allow);      // Approve / Deny
 QByteArray callStart();
 QByteArray callAccept(const QString &callId);

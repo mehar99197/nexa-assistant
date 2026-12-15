@@ -47,6 +47,7 @@ public:
     bool hasAiConfigured() const;
     bool isBusy() const { return busy_; }
     void askAi(const QString &text, bool speakReply);
+    void askAiWithImage(const QString &text, const QString &jpegBase64, bool speakReply);
     void cancel();
     void clearHistory();
 

@@ -41,7 +41,11 @@ bool explicitlyTargetsPhone(const QString &lower) {
 
 bool explicitlyTargetsPc(const QString &lower) {
     static const QRegularExpression pcRef(
-        u"\\b(?:on|in|from)\\s+(?:my|the)\\s+(?:pc|computer|laptop|desktop)\\b|\\bunlock\\s+pc\\b"_s,
+        u"\\b(?:on|in|from)\\s+(?:my|the)\\s+(?:pc|computer|laptop|desktop)\\b|"
+        "\\b(?:unlock|lock)\\s+(?:my\\s+|the\\s+)?pc\\b|"
+        "\\b(?:pc|desktop|laptop)\\s+(?:screen|camera|hardcore)\\b|"
+        "\\b(?:screen|camera)\\s+shar(?:e|ing)\\b|"
+        "\\bhardcore\\s*(?:mode|lock)?\\b"_s,
         QRegularExpression::CaseInsensitiveOption);
     return pcRef.match(lower).hasMatch();
 }
@@ -50,7 +54,7 @@ QSet<QString> knownPhoneTools() {
     static const QSet<QString> names{
         u"phone_open_app"_s, u"phone_list_apps"_s, u"phone_call"_s, u"phone_send_message"_s,
         u"phone_flashlight"_s, u"phone_volume"_s, u"phone_media"_s, u"phone_settings"_s,
-        u"phone_open_url"_s, u"phone_alarm_timer"_s, u"phone_status"_s,
+        u"phone_open_url"_s, u"phone_alarm_timer"_s, u"phone_status"_s, u"phone_camera_snapshot"_s,
         u"phone_ui_snapshot"_s, u"phone_ui_tap"_s, u"phone_ui_type"_s,
         u"phone_ui_scroll"_s, u"phone_global_action"_s,
     };
@@ -352,6 +356,9 @@ PhoneActionResult PhoneAssistant::executeTool(const QString &name, const QJsonOb
                                         args.value(u"message"_s).toString());
     }
     if (name == u"phone_status"_s) return bridge_->deviceStatus();
+    if (name == u"phone_camera_snapshot"_s) {
+        return bridge_->captureCameraPhoto(args.value(u"facing"_s).toString(u"back"_s));
+    }
     if (name == u"phone_ui_snapshot"_s) return bridge_->uiSnapshot();
     if (name == u"phone_ui_tap"_s) {
         return bridge_->uiTap(args.value(u"target"_s).toString(),
@@ -409,6 +416,9 @@ QJsonArray PhoneAssistant::toolSchemas() {
                                {u"message"_s, prop(u"string"_s, u"Optional label"_s)}},
                               {u"kind"_s}));
     arr.append(makeToolSchema(u"phone_status"_s, u"Read battery, volume, network, flashlight, and screen control status."_s, {}));
+    arr.append(makeToolSchema(u"phone_camera_snapshot"_s,
+                              u"Capture a single JPEG photo from the phone's rear or front camera to visually inspect what is in front of the user."_s,
+                              {{u"facing"_s, prop(u"string"_s, u"back (default) or front"_s)}}));
     arr.append(makeToolSchema(u"phone_ui_snapshot"_s, u"Read active Android screen elements with refs [p1], [p2] via Accessibility."_s, {}));
     arr.append(makeToolSchema(u"phone_ui_tap"_s, u"Tap a screen element by ref (p1), visible label, or (x,y) coordinates."_s,
                               {{u"target"_s, prop(u"string"_s, u"Element ref or visible label"_s)},
@@ -488,12 +498,17 @@ QString PhoneAssistant::cleanBrokenToolMarkup(const QString &text) {
 }
 
 void PhoneAssistant::askAi(const QString &text, bool speakReply) {
+    askAiWithImage(text, {}, speakReply);
+}
+
+void PhoneAssistant::askAiWithImage(const QString &text, const QString &jpegBase64, bool speakReply) {
     cancel();
     if (!hasAiConfigured()) {
         emit replyFinished(
             tr("On-device direct voice commands (open apps, calls, WhatsApp/SMS, flashlight, volume, alarms, settings, "
-               "and screen control) work right now. For full conversational AI without your PC, enter a Gemini, "
-               "OpenRouter, Groq, or OpenAI API key in Connect & Assistant."),
+               "and screen control) work right now. For full conversational & vision AI without your PC, connect to your "
+               "Nexa Pro laptop (syncs Nexa AI automatically) or enter a Gemini, OpenRouter, Groq, or OpenAI API key in "
+               "Connect & Assistant."),
             speakReply);
         return;
     }
@@ -505,10 +520,24 @@ void PhoneAssistant::askAi(const QString &text, bool speakReply) {
              u"You are Nexa Assistant running directly on the user's Android phone. Use your phone_* tools to carry "
              "out requests immediately instead of explaining manual steps. Work in an Observe -> Act -> Verify loop "
              "and do not stop mid-task: if you need to interact with an app's UI, call phone_ui_snapshot first and "
-             "then phone_ui_tap / phone_ui_type / phone_ui_scroll. Keep replies concise and voice-friendly."_s},
+             "then phone_ui_tap / phone_ui_type / phone_ui_scroll. When the user asks you to look at something around "
+             "them, call phone_camera_snapshot and describe only objective visible details. Keep replies concise and "
+             "voice-friendly."_s},
         });
     }
-    history_.append(QJsonObject{{u"role"_s, u"user"_s}, {u"content"_s, text}});
+    const QString b64 = jpegBase64.trimmed();
+    if (b64.isEmpty()) {
+        history_.append(QJsonObject{{u"role"_s, u"user"_s}, {u"content"_s, text}});
+    } else {
+        const QString prompt = text.trimmed().isEmpty() ? u"Describe what you see in this camera photo."_s : text.trimmed();
+        QJsonArray parts;
+        parts.append(QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, prompt}});
+        parts.append(QJsonObject{
+            {u"type"_s, u"image_url"_s},
+            {u"image_url"_s, QJsonObject{{u"url"_s, u"data:image/jpeg;base64,"_s + b64}}},
+        });
+        history_.append(QJsonObject{{u"role"_s, u"user"_s}, {u"content"_s, parts}});
+    }
     while (history_.size() > 25) history_.removeAt(1);
 
     speakCurrentReply_ = speakReply;
@@ -625,25 +654,61 @@ void PhoneAssistant::handleHttpReply(QNetworkReply *reply, quint64 gen) {
     }
 
     continuations_ = 0;
+    QString capturedImageB64;
     if (usedTextTools) {
         history_.append(QJsonObject{{u"role"_s, u"assistant"_s}, {u"content"_s, content}});
         QStringList results;
         for (const ParsedCall &call : calls) {
             const PhoneActionResult res = executeTool(call.name, call.args);
-            emit stepExecuted(u"%1 — %2"_s.arg(call.name, res.message), res.ok);
-            results.append(u"[%1 %2]: %3"_s.arg(call.name, res.ok ? u"ok"_s : u"error"_s, res.message));
+            if (call.name == u"phone_camera_snapshot"_s && res.ok && !res.message.isEmpty()) {
+                capturedImageB64 = res.message;
+                emit stepExecuted(u"phone_camera_snapshot — Captured phone camera frame."_s, true);
+                results.append(u"[phone_camera_snapshot ok]: Captured JPEG camera image (attached below)."_s);
+            } else {
+                emit stepExecuted(u"%1 — %2"_s.arg(call.name, res.message), res.ok);
+                results.append(u"[%1 %2]: %3"_s.arg(call.name, res.ok ? u"ok"_s : u"error"_s, res.message));
+            }
         }
-        history_.append(QJsonObject{{u"role"_s, u"user"_s}, {u"content"_s, results.join(u"\n"_s)}});
+        if (!capturedImageB64.isEmpty()) {
+            QJsonArray parts;
+            parts.append(QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, results.join(u"\n"_s)}});
+            parts.append(QJsonObject{
+                {u"type"_s, u"image_url"_s},
+                {u"image_url"_s, QJsonObject{{u"url"_s, u"data:image/jpeg;base64,"_s + capturedImageB64}}},
+            });
+            history_.append(QJsonObject{{u"role"_s, u"user"_s}, {u"content"_s, parts}});
+        } else {
+            history_.append(QJsonObject{{u"role"_s, u"user"_s}, {u"content"_s, results.join(u"\n"_s)}});
+        }
     } else {
         history_.append(msg);
         for (const ParsedCall &call : calls) {
             const PhoneActionResult res = executeTool(call.name, call.args);
-            emit stepExecuted(u"%1 — %2"_s.arg(call.name, res.message), res.ok);
-            history_.append(QJsonObject{
-                {u"role"_s, u"tool"_s},
-                {u"tool_call_id"_s, call.id},
-                {u"content"_s, res.ok ? res.message : (u"Error: "_s + res.message)},
+            if (call.name == u"phone_camera_snapshot"_s && res.ok && !res.message.isEmpty()) {
+                capturedImageB64 = res.message;
+                emit stepExecuted(u"phone_camera_snapshot — Captured phone camera frame."_s, true);
+                history_.append(QJsonObject{
+                    {u"role"_s, u"tool"_s},
+                    {u"tool_call_id"_s, call.id},
+                    {u"content"_s, u"Captured JPEG camera image (attached in the following user message)."_s},
+                });
+            } else {
+                emit stepExecuted(u"%1 — %2"_s.arg(call.name, res.message), res.ok);
+                history_.append(QJsonObject{
+                    {u"role"_s, u"tool"_s},
+                    {u"tool_call_id"_s, call.id},
+                    {u"content"_s, res.ok ? res.message : (u"Error: "_s + res.message)},
+                });
+            }
+        }
+        if (!capturedImageB64.isEmpty()) {
+            QJsonArray parts;
+            parts.append(QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Here is the captured phone camera frame."_s}});
+            parts.append(QJsonObject{
+                {u"type"_s, u"image_url"_s},
+                {u"image_url"_s, QJsonObject{{u"url"_s, u"data:image/jpeg;base64,"_s + capturedImageB64}}},
             });
+            history_.append(QJsonObject{{u"role"_s, u"user"_s}, {u"content"_s, parts}});
         }
     }
 

@@ -74,6 +74,20 @@ public:
     bool phoneSpeakReplies() const;
     void setPhoneSpeakReplies(bool on);
 
+    // Synced Pro/Team Nexa AI credentials auto-provisioned when connected to a Pro laptop.
+    bool proEntitled() const;
+    void setProEntitled(bool on);
+    QString proPlan() const;
+    void setProPlan(const QString &plan);
+    QString proEmail() const;
+    void setProEmail(const QString &email);
+    QString proBaseUrl() const;
+    void setProBaseUrl(const QString &url);
+    QString proLicenseToken() const;
+    void setProLicenseToken(const QString &token);
+    QString proModel() const;
+    void setProModel(const QString &model);
+
 private:
     void scheduleSync();
 

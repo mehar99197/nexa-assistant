@@ -639,12 +639,59 @@ int main(int argc, char *argv[]) {
                          const QString wireSource = source.startsWith(u"phone"_s) ? source : u"pc"_s;
                          remote.onUserMessageFrom(text, wireSource, attachments);
                      });
-    // Hardcore mode's lock and the questions tasks wait on: the phone shows them, unlocks and answers.
+    // Hardcore mode's lock, PC Screen/Camera/Hardcore controls, and Pro account sync for every phone.
+    const auto pushRemoteControls = [&remote, &remoteBridge] {
+        remote.onControlsChanged(remoteBridge.pcControls());
+    };
+    QObject::connect(&controller, &AppController::screenSharingChanged, &remote, [pushRemoteControls](bool) {
+        pushRemoteControls();
+    });
+    QObject::connect(&controller, &AppController::cameraSharingChanged, &remote, [pushRemoteControls](bool) {
+        pushRemoteControls();
+    });
     if (HardcoreMode *hardcore = controller.hardcore()) {
-        QObject::connect(hardcore, &HardcoreMode::stateChanged, &remote, [&remote, &remoteBridge] {
+        QObject::connect(hardcore, &HardcoreMode::stateChanged, &remote, [&remote, &remoteBridge, pushRemoteControls] {
             remote.onLockChanged(remoteBridge.isLocked(), remoteBridge.lockText());
+            pushRemoteControls();
         });
     }
+    remoteBridge.setAccountProvider([&account, &controller]() -> remote::AccountSync {
+        remote::AccountSync sync;
+        sync.signedIn = account.isSignedIn() || account.hasLicenseKey();
+        sync.plan = account.plan();
+        sync.email = account.accountEmail();
+        const Entitlements ent = account.verifiedFeatures();
+        const QString token = account.licenseToken().trimmed();
+        sync.proEntitled = ent.nexaAi && !token.isEmpty();
+        if (sync.proEntitled) {
+            sync.nexaAiBaseUrl = account.nexaAiBaseUrl();
+            sync.nexaAiToken = token;
+            QString model = u"nexa-fast"_s;
+            for (const ProviderConfig &p : controller.config().providers) {
+                if (ProviderRegistry::isNexaManaged(p) && !p.defaultModel.trimmed().isEmpty()) {
+                    model = p.defaultModel.trimmed();
+                    break;
+                }
+            }
+            sync.nexaAiModel = model;
+        }
+        return sync;
+    });
+    const auto pushRemoteAccount = [&remote, &remoteBridge] {
+        remote.onAccountChanged(remoteBridge.accountSync());
+    };
+    QObject::connect(&account, &AccountManager::entitlementChanged, &remote, [pushRemoteAccount](const QString &) {
+        pushRemoteAccount();
+    });
+    QObject::connect(&account, &AccountManager::featuresChanged, &remote, [pushRemoteAccount](const Entitlements &) {
+        pushRemoteAccount();
+    });
+    QObject::connect(&account, &AccountManager::accountChanged, &remote, [pushRemoteAccount](const QString &) {
+        pushRemoteAccount();
+    });
+    QObject::connect(&account, &AccountManager::activationFinished, &remote, [pushRemoteAccount](bool, const QString &) {
+        pushRemoteAccount();
+    });
     QObject::connect(controller.mission(), &MissionControl::approvalRequested, &remote,
                      [&remote, &controller](quint64, quint64 actionId) {
         for (const Approval &approval : controller.mission()->approvals()) {
@@ -848,6 +895,16 @@ int main(int argc, char *argv[]) {
                                    }},
                       AuditLog::defaultPath());
     QObject::connect(&remote, &RemoteServer::callStateChanged, &window, &MainWindow::setCallActive);
+    remoteBridge.setHardcoreSetter([&window, &controller](bool on) {
+        if (on) {
+            QString why;
+            if (!controller.canUseHardcore(&why)) {
+                controller.report(why, true);
+                return;
+            }
+        }
+        window.setHardcore(on, false);
+    });
     if (!runDesign.isEmpty() || !runPalette.isEmpty()) window.wear(runPalette, runDesign);
     QString cachedAvatarSource;
     qint64 cachedAvatarMtime = -1;

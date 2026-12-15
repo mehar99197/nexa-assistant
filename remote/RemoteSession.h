@@ -44,6 +44,7 @@ signals:
     void audioRequest(const QByteArray &pcm16k);
     void cancelRequested();
     void unlockRequested();
+    void controlChangeRequested(const QString &control, bool enabled);
     void answered(quint64 id, bool allow);
     void callStartRequested();
     void callAccepted(const QString &callId);

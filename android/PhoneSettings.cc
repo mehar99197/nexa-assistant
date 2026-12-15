@@ -35,6 +35,12 @@ const QString kAiBaseUrl = QStringLiteral("nexa/aiBaseUrl");
 const QString kAiApiKey = QStringLiteral("nexa/aiApiKey");
 const QString kAiModel = QStringLiteral("nexa/aiModel");
 const QString kPhoneSpeak = QStringLiteral("nexa/phoneSpeakReplies");
+const QString kProEntitled = QStringLiteral("nexa/proEntitled");
+const QString kProPlan = QStringLiteral("nexa/proPlan");
+const QString kProEmail = QStringLiteral("nexa/proEmail");
+const QString kProBaseUrl = QStringLiteral("nexa/proBaseUrl");
+const QString kProToken = QStringLiteral("nexa/proLicenseToken");
+const QString kProModel = QStringLiteral("nexa/proModel");
 
 QString modelName() {
 #ifdef Q_OS_ANDROID
@@ -225,6 +231,44 @@ void PhoneSettings::setAiModel(const QString &model) {
 bool PhoneSettings::phoneSpeakReplies() const { return settings_.value(kPhoneSpeak, true).toBool(); }
 void PhoneSettings::setPhoneSpeakReplies(bool on) {
     settings_.setValue(kPhoneSpeak, on);
+    scheduleSync();
+}
+
+bool PhoneSettings::proEntitled() const { return settings_.value(kProEntitled, false).toBool(); }
+void PhoneSettings::setProEntitled(bool on) {
+    settings_.setValue(kProEntitled, on);
+    scheduleSync();
+}
+
+QString PhoneSettings::proPlan() const { return settings_.value(kProPlan, u"free"_s).toString().trimmed(); }
+void PhoneSettings::setProPlan(const QString &plan) {
+    settings_.setValue(kProPlan, plan.trimmed().toLower());
+    scheduleSync();
+}
+
+QString PhoneSettings::proEmail() const { return settings_.value(kProEmail).toString().trimmed(); }
+void PhoneSettings::setProEmail(const QString &email) {
+    settings_.setValue(kProEmail, email.trimmed());
+    scheduleSync();
+}
+
+QString PhoneSettings::proBaseUrl() const {
+    return settings_.value(kProBaseUrl, u"https://nexadownloadmanager.com/api/assistant/v1"_s).toString().trimmed();
+}
+void PhoneSettings::setProBaseUrl(const QString &url) {
+    settings_.setValue(kProBaseUrl, url.trimmed());
+    scheduleSync();
+}
+
+QString PhoneSettings::proLicenseToken() const { return settings_.value(kProToken).toString().trimmed(); }
+void PhoneSettings::setProLicenseToken(const QString &token) {
+    settings_.setValue(kProToken, token.trimmed());
+    scheduleSync();
+}
+
+QString PhoneSettings::proModel() const { return settings_.value(kProModel, u"nexa-fast"_s).toString().trimmed(); }
+void PhoneSettings::setProModel(const QString &model) {
+    settings_.setValue(kProModel, model.trimmed());
     scheduleSync();
 }
 

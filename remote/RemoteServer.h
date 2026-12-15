@@ -113,8 +113,10 @@ public slots:
     void onStatus(const QString &message, bool isError);
     // The Nexa core's state and the satellites it lights, as NexaCoreSpec names them on the wire.
     void onCoreChanged(const QString &mode, const QStringList &nodes);
-    // Hardcore mode's lock, and the questions tasks wait on, for every phone.
+    // Hardcore mode's lock, PC Screen/Camera/Hardcore controls, Pro account sync, and approvals for every phone.
     void onLockChanged(bool locked, const QString &text);
+    void onControlsChanged(const remote::PcControls &controls);
+    void onAccountChanged(const remote::AccountSync &account);
     void onApprovalAsked(quint64 id, const QString &agent, const QString &tool, const QString &question);
     void onApprovalSettled(quint64 id, bool allowed);
     // Live side-by-side task progress from MissionControl (only acts on tasks started during the active call).

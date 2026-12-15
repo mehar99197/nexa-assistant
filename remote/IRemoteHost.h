@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Result.h"
+#include "remote/RemoteProtocol.h"
 
 #include <QByteArray>
 #include <QList>
@@ -45,6 +46,13 @@ public:
     virtual bool isLocked() const { return false; }
     virtual QString lockText() const { return {}; }
     virtual void unlock() {}
+    // Bidirectional desktop controls (Screen Share, Camera Share, Hardcore) & Pro account sync.
+    virtual remote::PcControls pcControls() const { return {}; }
+    virtual void setPcControl(const QString &control, bool enabled) {
+        (void)control;
+        (void)enabled;
+    }
+    virtual remote::AccountSync accountSync() const { return {}; }
     // The questions tasks wait on, and the phone's answer to one.
     virtual QList<RemoteApproval> approvals() const { return {}; }
     virtual void answer(quint64 id, bool allow) { (void)id, (void)allow; }

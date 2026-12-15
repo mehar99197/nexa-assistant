@@ -63,6 +63,10 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     auto *brand = new QLabel(tr("Nexa"), headerBar);
     brand->setObjectName(u"brandTitle"_s);
     header->addWidget(brand);
+    proBadge_ = new QLabel(tr("PRO"), headerBar);
+    proBadge_->setObjectName(u"phoneCallChip"_s);
+    proBadge_->hide();
+    header->addWidget(proBadge_);
     header->addStretch(1);
     status_ = new ElidedLabel(headerBar);
     status_->setObjectName(u"statusPill"_s);
@@ -112,6 +116,33 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     quickMenu_->hide();
     layout->addWidget(quickMenu_);
     connect(more_, &QToolButton::toggled, quickMenu_, &QWidget::setVisible);
+
+    // Quick Controls strip: Screen Sharing, Camera Sharing/Vision, and Hardcore Lock right from Android.
+    controlsBar_ = new QWidget(this);
+    controlsBar_->setObjectName(u"phoneControlsBar"_s);
+    auto *ctrlRow = new QHBoxLayout(controlsBar_);
+    ctrlRow->setContentsMargins(12, 4, 12, 6);
+    ctrlRow->setSpacing(6);
+    const auto makeCtrlBtn = [&](const QString &label, const QString &tip, const QString &ctrlKey) {
+        auto *btn = new QPushButton(label, controlsBar_);
+        btn->setObjectName(u"topChip"_s);
+        btn->setCheckable(true);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setMinimumHeight(32);
+        btn->setToolTip(tip);
+        connect(btn, &QPushButton::clicked, this, [this, btn, ctrlKey] {
+            emit pcControlToggled(ctrlKey, btn->isChecked());
+        });
+        ctrlRow->addWidget(btn, 1);
+        return btn;
+    };
+    screenToggle_ = makeCtrlBtn(tr("Screen"), tr("Share screen (toggles PC Screen Share when paired, or reads phone screen)"),
+                                u"screen"_s);
+    cameraToggle_ = makeCtrlBtn(tr("Camera"), tr("Share camera (toggles PC Camera Share when paired, or snaps phone camera)"),
+                                u"camera"_s);
+    hardcoreToggle_ = makeCtrlBtn(tr("Hardcore"), tr("Toggle PC Hardcore keyboard/mouse lock from this phone"),
+                                  u"hardcore"_s);
+    layout->addWidget(controlsBar_);
 
     // The presence: the core and the state's name, never colour alone.
     presence_ = new QWidget(this);
@@ -204,6 +235,13 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     attach_->setIconSize(QSize(20, 20));
     attach_->setCursor(Qt::PointingHandCursor);
     bottom->addWidget(attach_);
+    cameraSnap_ = new QToolButton(composer);
+    cameraSnap_->setObjectName(u"cameraSnap"_s);
+    cameraSnap_->setToolTip(tr("Snap phone camera photo and ask Nexa"));
+    cameraSnap_->setAccessibleName(tr("Camera snapshot"));
+    cameraSnap_->setIconSize(QSize(20, 20));
+    cameraSnap_->setCursor(Qt::PointingHandCursor);
+    bottom->addWidget(cameraSnap_);
     input_ = new QLineEdit(composer);
     input_->setObjectName(u"phoneInput"_s);
     input_->setPlaceholderText(tr("Type a request"));
@@ -236,6 +274,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     layout->addWidget(talkRow_);
 
     connect(attach_, &QToolButton::clicked, this, &ChatPage::chooseFiles);
+    connect(cameraSnap_, &QToolButton::clicked, this, &ChatPage::phoneCameraSnapRequested);
     connect(send_, &QToolButton::clicked, this, &ChatPage::submit);
     connect(input_, &QLineEdit::returnPressed, this, &ChatPage::submit);
     connect(talk_, &NexaCoreButton::pressed, this, &ChatPage::talkPressed);
@@ -342,9 +381,45 @@ void ChatPage::setCustomAvatarPixmap(const QPixmap &pixmap) {
 
 void ChatPage::refreshIcons() {
     if (attach_) attach_->setIcon(NexaIcons::icon(NexaIcons::Kind::Attach, tokens_.muted, 22));
+    if (cameraSnap_) cameraSnap_->setIcon(NexaIcons::icon(NexaIcons::Kind::Camera, tokens_.muted, 20));
     send_->setIcon(NexaIcons::icon(busy_ ? NexaIcons::Kind::Stop : NexaIcons::Kind::Send,
                                    busy_ ? tokens_.ground : tokens_.onAccent, 24));
     more_->setIcon(NexaIcons::icon(NexaIcons::Kind::More, tokens_.muted, 20));
+}
+
+void ChatPage::setPcControls(const remote::PcControls &controls, bool pcOnline) {
+    if (screenToggle_) {
+        const QSignalBlocker b(screenToggle_);
+        screenToggle_->setChecked(pcOnline && controls.screenShared);
+        screenToggle_->setText(pcOnline ? (controls.screenShared ? tr("● Screen") : tr("Screen"))
+                                        : tr("Phone Screen"));
+    }
+    if (cameraToggle_) {
+        const QSignalBlocker b(cameraToggle_);
+        cameraToggle_->setChecked(pcOnline && controls.cameraShared);
+        cameraToggle_->setText(pcOnline ? (controls.cameraShared ? tr("● Camera") : tr("Camera"))
+                                        : tr("Phone Cam"));
+    }
+    if (hardcoreToggle_) {
+        const QSignalBlocker b(hardcoreToggle_);
+        const bool active = pcOnline && (controls.hardcoreSwitch || controls.hardcoreLocked);
+        hardcoreToggle_->setChecked(active);
+        hardcoreToggle_->setEnabled(pcOnline);
+        hardcoreToggle_->setText(controls.hardcoreLocked && pcOnline ? tr("🔒 Locked")
+                                 : active                            ? tr("🔒 Hardcore")
+                                                                     : tr("Hardcore"));
+    }
+}
+
+void ChatPage::setProBadge(bool pro, const QString &plan) {
+    if (!proBadge_) return;
+    if (!pro) {
+        proBadge_->hide();
+        return;
+    }
+    const QString label = plan.compare(u"team"_s, Qt::CaseInsensitive) == 0 ? tr("✦ TEAM") : tr("✦ PRO");
+    proBadge_->setText(label);
+    proBadge_->show();
 }
 
 void ChatPage::setStatus(const QString &text, Status status) {

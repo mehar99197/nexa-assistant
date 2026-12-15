@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(Nexa
-    VERSION 1.6.2
+    VERSION 1.6.3
     DESCRIPTION "Nexa — Mission Control AI assistant (C++20, Qt 6 Widgets)"
     LANGUAGES CXX)
 

@@ -41,6 +41,9 @@ public:
     bool isLocked() const override;         // hardcore mode counts down to the lock, or holds it
     QString lockText() const override;
     void unlock() override;
+    remote::PcControls pcControls() const override;
+    void setPcControl(const QString &control, bool enabled) override;
+    remote::AccountSync accountSync() const override;
     QList<RemoteApproval> approvals() const override;
     void answer(quint64 id, bool allow) override;
     quint64 submitBackgroundTask(const QString &text, const QString &source) override;
@@ -49,8 +52,12 @@ public:
 
     using PstnCaller = std::function<void(const QString &reason, std::function<void(Result<QString>)>)>;
     using SummaryHandler = std::function<void(const QString &title, const QString &summary, const QString &transcript)>;
+    using HardcoreSetter = std::function<void(bool on)>;
+    using AccountProvider = std::function<remote::AccountSync()>;
     void setPstnCaller(PstnCaller fn) { pstnCaller_ = std::move(fn); }
     void setCallSummaryHandler(SummaryHandler fn) { summaryHandler_ = std::move(fn); }
+    void setHardcoreSetter(HardcoreSetter fn) { hardcoreSetter_ = std::move(fn); }
+    void setAccountProvider(AccountProvider fn) { accountProvider_ = std::move(fn); }
 
 private:
     void build() const;
@@ -66,6 +73,8 @@ private:
     AttachmentLoader loader_;
     PstnCaller pstnCaller_;
     SummaryHandler summaryHandler_;
+    HardcoreSetter hardcoreSetter_;
+    AccountProvider accountProvider_;
 };
 
 } // namespace nexa

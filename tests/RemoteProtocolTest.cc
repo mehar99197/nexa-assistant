@@ -231,3 +231,58 @@ TEST_CASE("RemoteProtocol carries ThemeStyle and accepted attachments while stay
     CHECK(acc->type == Type::Accepted);
     CHECK(acc->attachments == u"notes.txt (12 B)"_s);
 }
+
+TEST_CASE("RemoteProtocol round-trips PC controls (screen/camera/hardcore) and Pro account auto-sync") {
+    using CType = remote::ClientMessage::Type;
+    using SType = remote::ServerMessage::Type;
+
+    // Client -> Server: set_control validated strictly
+    const auto screenOn = remote::decode(remote::setControl(u"screen"_s, true));
+    REQUIRE(screenOn);
+    CHECK(screenOn->type == CType::SetControl);
+    CHECK(screenOn->control == u"screen"_s);
+    CHECK(screenOn->enabled);
+
+    const auto cameraOff = remote::decode(remote::setControl(u"camera"_s, false));
+    REQUIRE(cameraOff);
+    CHECK(cameraOff->type == CType::SetControl);
+    CHECK(cameraOff->control == u"camera"_s);
+    CHECK_FALSE(cameraOff->enabled);
+
+    const auto hcOn = remote::decode(remote::setControl(u"hardcore"_s, true));
+    REQUIRE(hcOn);
+    CHECK(hcOn->type == CType::SetControl);
+    CHECK(hcOn->control == u"hardcore"_s);
+    CHECK(hcOn->enabled);
+
+    // Invalid controls or missing enabled bool are refused
+    CHECK_FALSE(remote::decode(R"({"t":"set_control","control":"reboot","enabled":true})"));
+    CHECK_FALSE(remote::decode(R"({"t":"set_control","control":"screen","enabled":"yes"})"));
+    CHECK_FALSE(remote::decode(R"({"t":"set_control","control":"screen"})"));
+
+    // Server -> Client: controls state snapshot
+    remote::PcControls ctrls;
+    ctrls.screenShared = true;
+    ctrls.cameraShared = false;
+    ctrls.hardcoreSwitch = true;
+    ctrls.hardcoreLocked = true;
+    ctrls.hardcoreAvailable = true;
+    const auto decCtrl = remote::decodeServer(remote::controls(ctrls));
+    REQUIRE(decCtrl);
+    CHECK(decCtrl->type == SType::Controls);
+    CHECK(decCtrl->controls == ctrls);
+
+    // Server -> Client: Pro account sync payload
+    remote::AccountSync acct;
+    acct.signedIn = true;
+    acct.proEntitled = true;
+    acct.plan = u"pro"_s;
+    acct.email = u"pro@nexa.dev"_s;
+    acct.nexaAiBaseUrl = u"https://nexadownloadmanager.com/api/assistant/v1"_s;
+    acct.nexaAiToken = u"lic_signed_token_xyz"_s;
+    acct.nexaAiModel = u"nexa-fast"_s;
+    const auto decAcct = remote::decodeServer(remote::accountSync(acct));
+    REQUIRE(decAcct);
+    CHECK(decAcct->type == SType::Account);
+    CHECK(decAcct->account == acct);
+}

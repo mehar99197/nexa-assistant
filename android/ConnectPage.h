@@ -44,6 +44,12 @@ public:
         QString aiApiKey;
         QString aiModel{QStringLiteral("gemini-2.5-flash")};
         bool phoneSpeakReplies{true};
+        bool proEntitled{false};
+        QString proPlan;
+        QString proEmail;
+        QString proBaseUrl{QStringLiteral("https://nexadownloadmanager.com/api/assistant/v1")};
+        QString proLicenseToken;
+        QString proModel{QStringLiteral("nexa-fast")};
     };
 
     explicit ConnectPage(QWidget *parent = nullptr);
@@ -88,7 +94,11 @@ private:
     QPushButton *dialBtn_{nullptr};
     QPlainTextEdit *summaryView_{nullptr};
     QLabel *a11yStatusLabel_{nullptr};
+    QLabel *proStatusLabel_{nullptr};
     QHash<QString, QPushButton *> aiPresetBtns_;
+    QString proBaseUrl_{QStringLiteral("https://nexadownloadmanager.com/api/assistant/v1")};
+    QString proLicenseToken_;
+    QString proModel_{QStringLiteral("nexa-fast")};
     QLineEdit *aiBaseUrlEdit_{nullptr};
     QLineEdit *aiApiKeyEdit_{nullptr};
     QLineEdit *aiModelEdit_{nullptr};

@@ -545,6 +545,12 @@ bool RemoteClient::unlock() {
     return true;
 }
 
+bool RemoteClient::setPcControl(const QString &control, bool enabled) {
+    if (!welcomed_) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::setControl(control, enabled)));
+    return true;
+}
+
 bool RemoteClient::answer(quint64 id, bool allow) {
     if (!welcomed_ || id == 0) return false;
     socket_->sendTextMessage(QString::fromUtf8(remote::answer(id, allow)));

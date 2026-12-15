@@ -14,14 +14,19 @@
 
 #include <QApplication>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDesktopServices>
+#include <QDir>
+#include <QFile>
 #include <QPermissions>
 #include <QPixmap>
 #include <QPointer>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QUrl>
 #ifdef Q_OS_ANDROID
 #include <QJniEnvironment>
@@ -86,6 +91,8 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         if (assistant_) assistant_->cancel();
     });
     connect(chat_, &ChatPage::unlockRequested, client_, &RemoteClient::unlock);
+    connect(chat_, &ChatPage::pcControlToggled, this, &PhoneWindow::onPcControlToggled);
+    connect(chat_, &ChatPage::phoneCameraSnapRequested, this, [this] { onPhoneCameraSnap(); });
     connect(chat_, &ChatPage::approvalAnswered, client_, &RemoteClient::answer);
     connect(chat_, &ChatPage::talkPressed, this, &PhoneWindow::onTalkPressed);
     connect(chat_, &ChatPage::talkReleased, this, &PhoneWindow::onTalkReleased);
@@ -497,6 +504,9 @@ void PhoneWindow::start() {
         deviceBridge_->syncAssistantConfig(settings_->aiBaseUrl(), settings_->aiApiKey(),
                                            settings_->aiModel(), settings_->phoneSpeakReplies());
     }
+    chat_->setProBadge(settings_->proEntitled(), settings_->proPlan());
+    chat_->setPcControls(pcControls_, false);
+    syncOverlayRelayState();
     pair_->setDeviceName(settings_->deviceName());
     const RemoteEndpoint endpoint = settings_->endpoint();
     if (endpoint.isValid()) {
@@ -614,6 +624,12 @@ void PhoneWindow::syncConnectPage() {
     st.aiApiKey = settings_->aiApiKey();
     st.aiModel = settings_->aiModel();
     st.phoneSpeakReplies = settings_->phoneSpeakReplies();
+    st.proEntitled = settings_->proEntitled();
+    st.proPlan = settings_->proPlan();
+    st.proEmail = settings_->proEmail();
+    st.proBaseUrl = settings_->proBaseUrl();
+    st.proLicenseToken = settings_->proLicenseToken();
+    st.proModel = settings_->proModel();
     connect_->load(st);
 }
 
@@ -708,6 +724,7 @@ void PhoneWindow::pairNow(const RemoteEndpoint &endpoint, const QString &code, c
 }
 
 void PhoneWindow::onStateChanged(RemoteClient::State state, const QString &detail) {
+    const bool online = (state == RemoteClient::State::Online);
     switch (state) {
     case RemoteClient::State::Online:
         chat_->setStatus(tr("Your PC · connected"), ChatPage::Status::Ok);
@@ -724,6 +741,13 @@ void PhoneWindow::onStateChanged(RemoteClient::State state, const QString &detai
         if (connect_) connect_->setConnectionStatus(false, activeVia_);
         break;
     }
+    chat_->setPcControls(pcControls_, online);
+    syncOverlayRelayState();
+    if (!online && overlayPcPending_) {
+        overlayPcPending_ = false;
+        overlayPcAccum_.clear();
+        if (deviceBridge_) deviceBridge_->pushOverlayPcReply(tr("PC offline"), tr("Connection to your PC was lost."), true);
+    }
     showCore();
 }
 
@@ -734,12 +758,14 @@ void PhoneWindow::onWelcomed(const QString &device, bool voice, bool busy, const
     chat_->setVoiceAvailable(voice || (deviceBridge_ && deviceBridge_->isSpeechRecognitionAvailable()));
     // The PC sends its lock and what waits right after the welcome: whatever was shown before is out of date.
     chat_->setLocked(false, {});
+    chat_->setPcControls(pcControls_, true);
     chat_->clearApprovals();
     chat_->setBusy(busy);
     pcMode_ = coreModeFromKey(mode).value_or(busy ? CoreMode::Thinking : CoreMode::Idle);
     pcNodes_ = NoNode;
     client_->sendCallMode(settings_->callParallelWork(), settings_->callAutoSummary());
     if (connect_) connect_->setConnectionStatus(true, activeVia_);
+    syncOverlayRelayState();
     showCore();
 }
 
@@ -753,18 +779,36 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         break;
     case Type::Delta:
         chat_->appendReply(message.text);
+        if (overlayPcPending_) {
+            overlayPcAccum_ += message.text;
+            if (deviceBridge_) deviceBridge_->pushOverlayPcReply(tr("PC replying…"), overlayPcAccum_, false);
+        }
         break;
     case Type::Step:
         chat_->addMessage(message.ok ? ChatPage::Kind::Step : ChatPage::Kind::StepFailed, message.text);
+        if (overlayPcPending_ && deviceBridge_) {
+            deviceBridge_->pushOverlayPcReply(message.text, overlayPcAccum_, false);
+        }
         break;
     case Type::Finished:
         chat_->endReply();
         if (localMode_ == CoreMode::Transcribing) setLocalMode(std::nullopt);
+        if (overlayPcPending_) {
+            overlayPcPending_ = false;
+            const QString reply = overlayPcAccum_.trimmed().isEmpty() ? tr("Done on PC.") : overlayPcAccum_.trimmed();
+            overlayPcAccum_.clear();
+            if (deviceBridge_) deviceBridge_->pushOverlayPcReply(tr("Done"), reply, true);
+        }
         break;
     case Type::Failed:
         chat_->endReply();
         chat_->addMessage(ChatPage::Kind::Error, message.text);
         if (localMode_ == CoreMode::Transcribing) setLocalMode(std::nullopt);
+        if (overlayPcPending_) {
+            overlayPcPending_ = false;
+            overlayPcAccum_.clear();
+            if (deviceBridge_) deviceBridge_->pushOverlayPcReply(tr("PC error"), message.text, true);
+        }
         break;
     case Type::Transcript:
         chat_->addMessage(ChatPage::Kind::Heard, u"“%1”"_s.arg(message.text));
@@ -789,9 +833,23 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
     case Type::Error:
         chat_->addMessage(ChatPage::Kind::Error, message.text);
         if (localMode_ == CoreMode::Transcribing) setLocalMode(std::nullopt);
+        if (overlayPcPending_) {
+            overlayPcPending_ = false;
+            overlayPcAccum_.clear();
+            if (deviceBridge_) deviceBridge_->pushOverlayPcReply(tr("PC error"), message.text, true);
+        }
         break;
     case Type::Lock:
         chat_->setLocked(message.locked, message.text);
+        pcControls_.hardcoreLocked = message.locked;
+        chat_->setPcControls(pcControls_, client_->isOnline());
+        break;
+    case Type::Controls:
+        pcControls_ = message.controls;
+        chat_->setPcControls(pcControls_, client_->isOnline());
+        break;
+    case Type::Account:
+        handleAccountSync(message.account);
         break;
     case Type::Approval:
         chat_->addApproval(message.id, message.agent, message.tool, message.text);
@@ -902,6 +960,8 @@ void PhoneWindow::submitPrompt(const QString &text, bool fromVoice) {
     const QString trimmed = text.trimmed();
     if (trimmed.isEmpty()) return;
 
+    if (tryPcControlPrompt(trimmed, fromVoice)) return;
+
     if (assistant_) {
         const PhoneAssistant::LocalCommandOutcome local = assistant_->tryLocalCommand(trimmed, client_->isOnline());
         if (local.handled) {
@@ -938,6 +998,190 @@ void PhoneWindow::onAskWithFiles(const QString &text, const QStringList &filePat
     client_->uploadAsk(text, filePaths, [self](Result<void> res) {
         if (self && !res) self->chat_->addMessage(ChatPage::Kind::Error, res.error().message);
     });
+}
+
+void PhoneWindow::syncOverlayRelayState() {
+    if (deviceBridge_) {
+        deviceBridge_->syncPcRelayState(client_->isOnline(), settings_->proEntitled(), settings_->proPlan());
+    }
+}
+
+void PhoneWindow::handleAccountSync(const remote::AccountSync &account) {
+    settings_->setProEntitled(account.proEntitled);
+    settings_->setProPlan(account.plan);
+    settings_->setProEmail(account.email);
+
+    if (account.proEntitled && !account.nexaAiToken.trimmed().isEmpty()) {
+        const QString baseUrl = account.nexaAiBaseUrl.trimmed().isEmpty()
+                                    ? u"https://nexadownloadmanager.com/api/assistant/v1"_s
+                                    : account.nexaAiBaseUrl.trimmed();
+        const QString model = account.nexaAiModel.trimmed().isEmpty()
+                                  ? u"nexa-fast"_s
+                                  : account.nexaAiModel.trimmed();
+        const QString token = account.nexaAiToken.trimmed();
+        settings_->setProBaseUrl(baseUrl);
+        settings_->setProLicenseToken(token);
+        settings_->setProModel(model);
+        settings_->setAiProviderPreset(u"nexa-ai"_s);
+        settings_->setAiBaseUrl(baseUrl);
+        settings_->setAiApiKey(token);
+        settings_->setAiModel(model);
+        if (deviceBridge_) {
+            deviceBridge_->syncAssistantConfig(baseUrl, token, model, settings_->phoneSpeakReplies());
+        }
+        chat_->setProBadge(true, account.plan);
+        if (!proNoticeShown_) {
+            proNoticeShown_ = true;
+            const QString tier = account.plan.trimmed().isEmpty() ? u"Pro"_s : account.plan.trimmed();
+            chat_->addMessage(ChatPage::Kind::Step,
+                              tr("✦ Nexa %1 detected — Nexa AI provider automatically configured on this phone.").arg(tier));
+        }
+    } else if (!account.proEntitled) {
+        settings_->setProLicenseToken({});
+        if (settings_->aiProviderPreset() == u"nexa-ai"_s) {
+            settings_->setAiApiKey({});
+            if (deviceBridge_) {
+                deviceBridge_->syncAssistantConfig(settings_->aiBaseUrl(), {}, settings_->aiModel(),
+                                                   settings_->phoneSpeakReplies());
+            }
+        }
+        chat_->setProBadge(false, {});
+    } else {
+        chat_->setProBadge(true, account.plan);
+    }
+
+    syncOverlayRelayState();
+    syncConnectPage();
+    showCore();
+}
+
+void PhoneWindow::onPcControlToggled(const QString &control, bool enabled) {
+    if (client_->isOnline()) {
+        if (!client_->setPcControl(control, enabled)) {
+            chat_->addMessage(ChatPage::Kind::Error, tr("Could not update PC control — check connection."));
+            chat_->setPcControls(pcControls_, false);
+            return;
+        }
+        if (control == u"screen"_s) {
+            pcControls_.screenShared = enabled;
+            chat_->addMessage(ChatPage::Kind::Step, enabled ? tr("PC Screen sharing turned ON.") : tr("PC Screen sharing turned OFF."));
+        } else if (control == u"camera"_s) {
+            pcControls_.cameraShared = enabled;
+            chat_->addMessage(ChatPage::Kind::Step, enabled ? tr("PC Camera sharing turned ON.") : tr("PC Camera sharing turned OFF."));
+        } else if (control == u"hardcore"_s) {
+            pcControls_.hardcoreSwitch = enabled;
+            chat_->addMessage(ChatPage::Kind::Step, enabled ? tr("PC Hardcore Lock mode enabled.") : tr("PC Hardcore Lock mode disabled."));
+        }
+        chat_->setPcControls(pcControls_, true);
+        return;
+    }
+
+    chat_->setPcControls(pcControls_, false);
+    if (control == u"camera"_s) {
+        onPhoneCameraSnap();
+    } else if (control == u"screen"_s && deviceBridge_ && deviceBridge_->isAvailable()) {
+        const PhoneActionResult snap = deviceBridge_->uiSnapshot();
+        chat_->addMessage(snap.ok ? ChatPage::Kind::Step : ChatPage::Kind::Error, snap.message);
+    } else if (control == u"hardcore"_s) {
+        chat_->addMessage(ChatPage::Kind::Error, tr("Connect to your PC first to toggle Hardcore Lock."));
+    } else {
+        chat_->addMessage(ChatPage::Kind::Error, tr("Connect to your PC first to toggle PC Screen sharing."));
+    }
+}
+
+void PhoneWindow::onPhoneCameraSnap(const QString &prompt, const QString &facing) {
+    if (!deviceBridge_ || !deviceBridge_->isAvailable()) {
+        chat_->addMessage(ChatPage::Kind::Error, tr("Phone camera snapshot is only available on Android."));
+        return;
+    }
+#if QT_CONFIG(permissions)
+    QCameraPermission cameraPerm;
+    switch (qApp->checkPermission(cameraPerm)) {
+    case Qt::PermissionStatus::Undetermined:
+        qApp->requestPermission(cameraPerm, this, [this, prompt, facing](const QPermission &permission) {
+            if (permission.status() == Qt::PermissionStatus::Granted) onPhoneCameraSnap(prompt, facing);
+            else chat_->addMessage(ChatPage::Kind::Error, tr("Allow camera permission for Nexa in Android Settings."));
+        });
+        return;
+    case Qt::PermissionStatus::Denied:
+        chat_->addMessage(ChatPage::Kind::Error, tr("Allow camera permission for Nexa in Android Settings."));
+        return;
+    case Qt::PermissionStatus::Granted:
+        break;
+    }
+#endif
+    const PhoneActionResult cap = deviceBridge_->captureCameraPhoto(facing.isEmpty() ? u"back"_s : facing);
+    if (!cap.ok || cap.message.trimmed().isEmpty()) {
+        chat_->addMessage(ChatPage::Kind::Error, cap.message.isEmpty() ? tr("Could not capture camera frame.") : cap.message);
+        return;
+    }
+    const QString q = prompt.trimmed().isEmpty() ? tr("What do you see in this photo?") : prompt.trimmed();
+    chat_->endReply();
+    chat_->addMessage(ChatPage::Kind::Step, tr("📷 Captured phone camera snapshot."));
+    chat_->addMessage(ChatPage::Kind::User, q);
+
+    if (assistant_ && assistant_->hasAiConfigured()) {
+        assistant_->askAiWithImage(q, cap.message, settings_->phoneSpeakReplies());
+        return;
+    }
+    if (client_->isOnline()) {
+        const QByteArray jpegBytes = QByteArray::fromBase64(cap.message.toLatin1());
+        const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        QDir().mkpath(cacheDir);
+        const QString filePath = cacheDir + u"/nexa_cam_%1.jpg"_s.arg(QDateTime::currentMSecsSinceEpoch());
+        QFile f(filePath);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(jpegBytes);
+            f.close();
+            onAskWithFiles(q, {filePath});
+            return;
+        }
+    }
+    chat_->addMessage(ChatPage::Kind::Error,
+                      tr("Camera snapshot captured, but no AI provider is configured. Connect to your Nexa Pro PC "
+                         "(syncs Nexa AI automatically) or set an API key in Connect & Assistant."));
+}
+
+bool PhoneWindow::tryPcControlPrompt(const QString &text, bool fromVoice) {
+    const QString lower = text.trimmed().toLower();
+    static const QRegularExpression unlockRx(u"^(?:please\\s+)?unlock\\s+(?:my\\s+|the\\s+)?pc\\b"_s);
+    if (unlockRx.match(lower).hasMatch()) {
+        if (!client_->isOnline()) return false;
+        chat_->endReply();
+        chat_->addMessage(fromVoice ? ChatPage::Kind::Heard : ChatPage::Kind::User,
+                          fromVoice ? u"“%1”"_s.arg(text) : text);
+        client_->unlock();
+        chat_->addMessage(ChatPage::Kind::Step, tr("Unlocking your PC."));
+        if (fromVoice && settings_->phoneSpeakReplies() && deviceBridge_ && deviceBridge_->isAvailable()) {
+            setLocalMode(CoreMode::Speaking);
+            deviceBridge_->speak(tr("Unlocking your PC."));
+        }
+        return true;
+    }
+
+    static const QRegularExpression ctrlRx(
+        u"^(?:(?:hey|ok)\\s+nexa\\s*,?\\s+)?(?:please\\s+)?(turn\\s+on|enable|start|share|turn\\s+off|disable|stop|unshare)\\s+"
+        "(?:the\\s+|my\\s+)?(?:pc\\s+)?(screen\\s+shar(?:e|ing)|pc\\s+screen|camera\\s+shar(?:e|ing)|pc\\s+camera|hardcore(?:\\s+(?:mode|lock))?)\\b"_s);
+    if (const QRegularExpressionMatch m = ctrlRx.match(lower); m.hasMatch()) {
+        const QString verb = m.captured(1);
+        const QString target = m.captured(2);
+        const bool on = verb.startsWith(u"turn on"_s) || verb == u"enable"_s || verb == u"start"_s || verb == u"share"_s;
+        const QString ctrl = target.contains(u"screen"_s) ? u"screen"_s
+                           : target.contains(u"camera"_s) ? u"camera"_s
+                                                          : u"hardcore"_s;
+        if (!client_->isOnline()) return false;
+        chat_->endReply();
+        chat_->addMessage(fromVoice ? ChatPage::Kind::Heard : ChatPage::Kind::User,
+                          fromVoice ? u"“%1”"_s.arg(text) : text);
+        onPcControlToggled(ctrl, on);
+        const QString spoken = tr("PC %1 %2.").arg(ctrl, on ? tr("turned on") : tr("turned off"));
+        if (fromVoice && settings_->phoneSpeakReplies() && deviceBridge_ && deviceBridge_->isAvailable()) {
+            setLocalMode(CoreMode::Speaking);
+            deviceBridge_->speak(spoken);
+        }
+        return true;
+    }
+    return false;
 }
 
 void PhoneWindow::onTalkPressed() {
@@ -1104,6 +1348,57 @@ void PhoneWindow::pollBridgeEvents() {
             }
         } else if (ev.type == u"tts_done"_s) {
             if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
+        } else if (ev.type == u"pc_overlay_ask"_s) {
+            const QString q = ev.text.trimmed();
+            if (q.isEmpty()) continue;
+            if (!client_->isOnline()) {
+                if (deviceBridge_) {
+                    deviceBridge_->pushOverlayPcReply(tr("PC offline"), tr("Connect your phone to your PC first."), true);
+                }
+                continue;
+            }
+            overlayPcPending_ = true;
+            overlayPcAccum_.clear();
+            if (deviceBridge_) deviceBridge_->pushOverlayPcReply(tr("Sending to PC…"), {}, false);
+            if (!client_->ask(q)) {
+                overlayPcPending_ = false;
+                if (deviceBridge_) {
+                    deviceBridge_->pushOverlayPcReply(tr("PC offline"), tr("Could not reach your PC."), true);
+                }
+            }
+        } else if (ev.type == u"pc_overlay_image"_s) {
+            const QString q = ev.text.trimmed().isEmpty() ? tr("Describe what you see.") : ev.text.trimmed();
+            const QString filePath = ev.address.trimmed();
+            if (!client_->isOnline() || filePath.isEmpty()) {
+                if (deviceBridge_) {
+                    deviceBridge_->pushOverlayPcReply(tr("PC offline"), tr("Connect your phone to your PC first."), true);
+                }
+                continue;
+            }
+            overlayPcPending_ = true;
+            overlayPcAccum_.clear();
+            if (deviceBridge_) deviceBridge_->pushOverlayPcReply(tr("Uploading image to PC…"), {}, false);
+            QPointer<PhoneWindow> self(this);
+            client_->uploadAsk(q, {filePath}, [self](Result<void> res) {
+                if (!self) return;
+                if (!res && self->overlayPcPending_) {
+                    self->overlayPcPending_ = false;
+                    if (self->deviceBridge_) {
+                        self->deviceBridge_->pushOverlayPcReply(tr("PC error"), res.error().message, true);
+                    }
+                }
+            });
+        } else if (ev.type == u"pc_overlay_control"_s) {
+            const QStringList parts = ev.text.split(u':');
+            if (parts.size() == 2) {
+                const QString ctrl = parts.at(0).trimmed();
+                const bool on = (parts.at(1).trimmed() == u"1"_s || parts.at(1).trimmed() == u"true"_s);
+                if (ctrl == u"unlock"_s) {
+                    if (client_->isOnline()) client_->unlock();
+                } else {
+                    onPcControlToggled(ctrl, on);
+                }
+            }
         }
     }
 }
@@ -1156,11 +1451,17 @@ void PhoneWindow::forget() {
     client_->setToken({});
     settings_->forgetToken();
     settings_->setStandaloneMode(false);
+    pcControls_ = {};
+    proNoticeShown_ = false;
+    overlayPcPending_ = false;
+    overlayPcAccum_.clear();
     if (assistant_) {
         assistant_->cancel();
         assistant_->clearHistory();
     }
+    chat_->setPcControls({}, false);
     chat_->clear();
+    syncOverlayRelayState();
     showPairPage();
 }
 

@@ -10,9 +10,19 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.ImageFormat;
+import android.graphics.SurfaceTexture;
+import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.AudioManager;
+import android.media.Image;
+import android.media.ImageReader;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -21,6 +31,7 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.AlarmClock;
@@ -32,20 +43,30 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.util.Base64;
+import android.util.Size;
 import android.view.KeyEvent;
+import android.view.Surface;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -60,6 +81,15 @@ public final class NexaAndroidBridge {
     private static TextToSpeech sTts;
     private static volatile boolean sTtsReady = false;
     private static volatile String sPendingSpeech = null;
+    private static volatile Runnable sTtsDoneListener = null;
+    private static volatile boolean sPcOnline = false;
+    private static volatile boolean sProEntitled = false;
+    private static volatile String sProPlan = "";
+
+    public interface OverlayPcListener {
+        void onPcUpdate(String status, String text, boolean done);
+    }
+    private static volatile OverlayPcListener sOverlayPcListener = null;
 
     private static final Map<String, String[]> APP_SYNONYMS = new HashMap<>();
     static {
@@ -153,6 +183,404 @@ public final class NexaAndroidBridge {
 
     public static SharedPreferences assistantPrefs(Context ctx) {
         return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static void setPcRelayState(boolean pcOnline, boolean proEntitled, String proPlan) {
+        sPcOnline = pcOnline;
+        sProEntitled = proEntitled;
+        sProPlan = proPlan != null ? proPlan.trim() : "";
+    }
+
+    public static boolean isPcOnline() {
+        return sPcOnline;
+    }
+
+    public static boolean isProEntitled() {
+        return sProEntitled;
+    }
+
+    public static String proPlan() {
+        return sProPlan;
+    }
+
+    public static void setOverlayPcListener(OverlayPcListener listener) {
+        sOverlayPcListener = listener;
+    }
+
+    public static void pushOverlayPcUpdate(String status, String text, boolean done) {
+        final OverlayPcListener listener = sOverlayPcListener;
+        if (listener == null) return;
+        sMainHandler.post(() -> {
+            try {
+                listener.onPcUpdate(status != null ? status : "", text != null ? text : "", done);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    public static void requestPcFromOverlay(String prompt) {
+        if (prompt == null || prompt.trim().isEmpty()) return;
+        pushEvent("pc_overlay_ask", "text", prompt.trim());
+    }
+
+    public static void requestPcImageFromOverlay(String prompt, String filePath) {
+        if (filePath == null || filePath.trim().isEmpty()) return;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "pc_overlay_image");
+            o.put("text", prompt != null ? prompt.trim() : "");
+            o.put("address", filePath.trim());
+            sEvents.add(o);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void requestPcControlFromOverlay(String control, boolean enabled) {
+        if (control == null || control.trim().isEmpty()) return;
+        pushEvent("pc_overlay_control", "text", control.trim() + ":" + (enabled ? "1" : "0"));
+    }
+
+    public static void setTtsDoneListener(Runnable listener) {
+        sTtsDoneListener = listener;
+    }
+
+    @SuppressWarnings("deprecation")
+    public static String captureCameraJpegBase64(Context ctx, String facing) {
+        if (ctx == null) return "ERR: Android context unavailable.";
+        if (ctx.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return "ERR: Camera permission is not granted. Allow Camera for Nexa in Settings.";
+        }
+        HandlerThread bgThread = null;
+        ImageReader reader = null;
+        SurfaceTexture dummyTex = null;
+        Surface previewSurface = null;
+        final AtomicReference<CameraDevice> devRef = new AtomicReference<>();
+        final AtomicReference<CameraCaptureSession> sessionRef = new AtomicReference<>();
+        try {
+            CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+            if (cm == null) return "ERR: Camera service unavailable.";
+            String[] ids = cm.getCameraIdList();
+            if (ids == null || ids.length == 0) return "ERR: No camera found on this device.";
+
+            int desiredFacing = "front".equalsIgnoreCase(facing != null ? facing.trim() : "")
+                    ? CameraCharacteristics.LENS_FACING_FRONT
+                    : CameraCharacteristics.LENS_FACING_BACK;
+            String chosenId = ids[0];
+            int sensorOrientation = 90;
+            Size captureSize = new Size(960, 720);
+            for (String id : ids) {
+                CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                Integer lens = cc.get(CameraCharacteristics.LENS_FACING);
+                if (lens != null && lens == desiredFacing) {
+                    chosenId = id;
+                    Integer ori = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                    if (ori != null) sensorOrientation = ori;
+                    StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                    if (map != null) {
+                        Size[] jpegSizes = map.getOutputSizes(ImageFormat.JPEG);
+                        if (jpegSizes != null && jpegSizes.length > 0) {
+                            Size best = jpegSizes[0];
+                            int bestDiff = Integer.MAX_VALUE;
+                            for (Size sz : jpegSizes) {
+                                int maxDim = Math.max(sz.getWidth(), sz.getHeight());
+                                int diff = Math.abs(maxDim - 960);
+                                if (maxDim >= 480 && maxDim <= 1600 && diff < bestDiff) {
+                                    bestDiff = diff;
+                                    best = sz;
+                                }
+                            }
+                            captureSize = best;
+                        }
+                    }
+                    break;
+                }
+            }
+
+            bgThread = new HandlerThread("NexaCameraSnap");
+            bgThread.start();
+            final Handler bgHandler = new Handler(bgThread.getLooper());
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicReference<String> resultRef = new AtomicReference<>("ERR: Camera capture timed out.");
+            final AtomicBoolean gotFrame = new AtomicBoolean(false);
+
+            reader = ImageReader.newInstance(captureSize.getWidth(), captureSize.getHeight(), ImageFormat.JPEG, 2);
+            final ImageReader finalReader = reader;
+            reader.setOnImageAvailableListener(ir -> {
+                if (!gotFrame.compareAndSet(false, true)) return;
+                Image img = null;
+                try {
+                    img = ir.acquireLatestImage();
+                    if (img == null) {
+                        resultRef.set("ERR: Empty camera image.");
+                    } else {
+                        ByteBuffer buf = img.getPlanes()[0].getBuffer();
+                        byte[] rawBytes = new byte[buf.remaining()];
+                        buf.get(rawBytes);
+                        byte[] finalJpeg = compressJpegBytes(rawBytes, 960, 78);
+                        String b64 = Base64.encodeToString(finalJpeg, Base64.NO_WRAP);
+                        resultRef.set("OK_B64:" + b64);
+                    }
+                } catch (Throwable t) {
+                    resultRef.set("ERR: Camera decode failed: " + t.getMessage());
+                } finally {
+                    if (img != null) {
+                        try { img.close(); } catch (Throwable ignored) {}
+                    }
+                    latch.countDown();
+                }
+            }, bgHandler);
+
+            dummyTex = new SurfaceTexture(10);
+            dummyTex.setDefaultBufferSize(640, 480);
+            previewSurface = new Surface(dummyTex);
+            final Surface finalPreview = previewSurface;
+            final int finalOrientation = sensorOrientation;
+
+            cm.openCamera(chosenId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice camera) {
+                    devRef.set(camera);
+                    try {
+                        camera.createCaptureSession(
+                                Arrays.asList(finalPreview, finalReader.getSurface()),
+                                new CameraCaptureSession.StateCallback() {
+                                    @Override
+                                    public void onConfigured(CameraCaptureSession session) {
+                                        sessionRef.set(session);
+                                        try {
+                                            CaptureRequest.Builder preview = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                                            preview.addTarget(finalPreview);
+                                            preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                                            preview.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                                            session.setRepeatingRequest(preview.build(), null, bgHandler);
+
+                                            bgHandler.postDelayed(() -> {
+                                                if (gotFrame.get()) return;
+                                                try {
+                                                    CaptureRequest.Builder still = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                    still.addTarget(finalReader.getSurface());
+                                                    still.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                                                    still.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                                                    still.set(CaptureRequest.JPEG_ORIENTATION, finalOrientation);
+                                                    session.capture(still.build(), null, bgHandler);
+                                                } catch (Throwable t) {
+                                                    resultRef.set("ERR: Still capture failed: " + t.getMessage());
+                                                    latch.countDown();
+                                                }
+                                            }, 240);
+                                        } catch (Throwable t) {
+                                            resultRef.set("ERR: Camera preview failed: " + t.getMessage());
+                                            latch.countDown();
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onConfigureFailed(CameraCaptureSession session) {
+                                        resultRef.set("ERR: Camera session configuration failed.");
+                                        latch.countDown();
+                                    }
+                                }, bgHandler);
+                    } catch (Throwable t) {
+                        resultRef.set("ERR: Could not create camera session: " + t.getMessage());
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice camera) {
+                    resultRef.set("ERR: Camera disconnected.");
+                    latch.countDown();
+                }
+
+                @Override
+                public void onError(CameraDevice camera, int error) {
+                    resultRef.set("ERR: Camera device error (" + error + ").");
+                    latch.countDown();
+                }
+            }, bgHandler);
+
+            latch.await(5500, TimeUnit.MILLISECONDS);
+            return resultRef.get();
+        } catch (Throwable t) {
+            return "ERR: Camera capture error: " + t.getMessage();
+        } finally {
+            CameraCaptureSession sess = sessionRef.get();
+            if (sess != null) {
+                try { sess.stopRepeating(); } catch (Throwable ignored) {}
+                try { sess.close(); } catch (Throwable ignored) {}
+            }
+            CameraDevice dev = devRef.get();
+            if (dev != null) {
+                try { dev.close(); } catch (Throwable ignored) {}
+            }
+            if (reader != null) {
+                try { reader.close(); } catch (Throwable ignored) {}
+            }
+            if (previewSurface != null) {
+                try { previewSurface.release(); } catch (Throwable ignored) {}
+            }
+            if (dummyTex != null) {
+                try { dummyTex.release(); } catch (Throwable ignored) {}
+            }
+            if (bgThread != null) {
+                try { bgThread.quitSafely(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    public static byte[] compressBitmapToJpeg(Bitmap bmp, int maxDim, int quality) {
+        if (bmp == null) return null;
+        Bitmap scaled = bmp;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w > maxDim || h > maxDim) {
+            float ratio = Math.min((float) maxDim / Math.max(1, w), (float) maxDim / Math.max(1, h));
+            scaled = Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(w * ratio)),
+                    Math.max(1, Math.round(h * ratio)), true);
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+        if (scaled != bmp) scaled.recycle();
+        return baos.toByteArray();
+    }
+
+    private static byte[] compressJpegBytes(byte[] rawBytes, int maxDim, int quality) {
+        try {
+            Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+            if (bmp == null) return rawBytes;
+            byte[] out = compressBitmapToJpeg(bmp, maxDim, quality);
+            bmp.recycle();
+            return out != null ? out : rawBytes;
+        } catch (Throwable ignored) {
+            return rawBytes;
+        }
+    }
+
+    private static JSONObject makeTool(String name, String desc, JSONObject props, String... required) {
+        try {
+            JSONObject params = new JSONObject();
+            params.put("type", "object");
+            params.put("properties", props);
+            if (required != null && required.length > 0) {
+                JSONArray req = new JSONArray();
+                for (String r : required) req.put(r);
+                params.put("required", req);
+            }
+            JSONObject fn = new JSONObject();
+            fn.put("name", name);
+            fn.put("description", desc);
+            fn.put("parameters", params);
+            JSONObject wrap = new JSONObject();
+            wrap.put("type", "function");
+            wrap.put("function", fn);
+            return wrap;
+        } catch (Throwable t) {
+            return new JSONObject();
+        }
+    }
+
+    private static JSONObject prop(String type, String desc) {
+        try {
+            return new JSONObject().put("type", type).put("description", desc);
+        } catch (Throwable t) {
+            return new JSONObject();
+        }
+    }
+
+    public static JSONArray buildOverlayToolSchemas() {
+        JSONArray arr = new JSONArray();
+        try {
+            arr.put(makeTool("phone_open_app", "Launch an installed Android app by name or package.",
+                    new JSONObject().put("name", prop("string", "App name like WhatsApp, YouTube, Chrome, Settings")), "name"));
+            arr.put(makeTool("phone_list_apps", "List installed launchable Android apps.",
+                    new JSONObject().put("filter", prop("string", "Optional search filter"))));
+            arr.put(makeTool("phone_call", "Place a phone call by contact name or phone number.",
+                    new JSONObject().put("number", prop("string", "Contact name or phone number"))
+                            .put("direct", prop("boolean", "True to call directly")), "number"));
+            arr.put(makeTool("phone_send_message", "Open SMS or WhatsApp composer with recipient and message.",
+                    new JSONObject().put("app", prop("string", "sms or whatsapp"))
+                            .put("to", prop("string", "Recipient name or number"))
+                            .put("message", prop("string", "Message text")), "message"));
+            arr.put(makeTool("phone_flashlight", "Turn phone camera flashlight on or off.",
+                    new JSONObject().put("on", prop("boolean", "true for ON, false for OFF")), "on"));
+            arr.put(makeTool("phone_volume", "Control phone volume or mute state.",
+                    new JSONObject().put("stream", prop("string", "music, ring, alarm, or notification"))
+                            .put("percent", prop("integer", "0..100 absolute volume (-1 unchanged)"))
+                            .put("delta", prop("integer", "+1 louder, -1 quieter, 0 unchanged"))
+                            .put("mute", prop("integer", "1 mute, 2 unmute, 0 unchanged"))));
+            arr.put(makeTool("phone_media", "Control phone media playback.",
+                    new JSONObject().put("action", prop("string", "play, pause, toggle, next, previous, stop")), "action"));
+            arr.put(makeTool("phone_settings", "Open an Android Settings screen.",
+                    new JSONObject().put("section", prop("string", "wifi, bluetooth, sound, display, location, battery, accessibility, assistant, main")), "section"));
+            arr.put(makeTool("phone_open_url", "Open a URL or Google web search in the phone browser.",
+                    new JSONObject().put("url_or_query", prop("string", "URL or search query")), "url_or_query"));
+            arr.put(makeTool("phone_alarm_timer", "Set an alarm or countdown timer.",
+                    new JSONObject().put("kind", prop("string", "alarm or timer"))
+                            .put("hour", prop("integer", "Alarm hour 0..23"))
+                            .put("minute", prop("integer", "Alarm minute 0..59"))
+                            .put("seconds", prop("integer", "Timer seconds"))
+                            .put("message", prop("string", "Optional label")), "kind"));
+            arr.put(makeTool("phone_status", "Read phone battery, volume, network, flashlight, and accessibility status.",
+                    new JSONObject()));
+            arr.put(makeTool("phone_camera_snapshot", "Capture a live photo from the phone's rear or front camera to visually inspect what is in front of the user.",
+                    new JSONObject().put("facing", prop("string", "back (default) or front"))));
+            arr.put(makeTool("phone_ui_snapshot", "Read clickable/editable elements on the current Android screen with refs [p1], [p2].",
+                    new JSONObject()));
+            arr.put(makeTool("phone_ui_tap", "Tap a screen element by ref (p1), visible label, or (x,y) coordinates.",
+                    new JSONObject().put("target", prop("string", "Ref or label"))
+                            .put("x", prop("integer", "Optional X"))
+                            .put("y", prop("integer", "Optional Y"))));
+            arr.put(makeTool("phone_ui_type", "Type text into a screen text box and optionally submit.",
+                    new JSONObject().put("target", prop("string", "Optional ref or label"))
+                            .put("text", prop("string", "Text to type"))
+                            .put("submit", prop("boolean", "Press Enter/Send after typing")), "text"));
+            arr.put(makeTool("phone_ui_scroll", "Scroll the current Android screen.",
+                    new JSONObject().put("direction", prop("string", "up, down, left, or right")), "direction"));
+            arr.put(makeTool("phone_global_action", "Perform Android global action (back, home, recents, notifications, quick_settings, lock_screen, screenshot).",
+                    new JSONObject().put("action", prop("string", "Global action name")), "action"));
+            if (sPcOnline) {
+                arr.put(makeTool("pc_control", "Toggle connected PC Screen Sharing, Camera Sharing, Hardcore Lock, or Unlock PC.",
+                        new JSONObject().put("control", prop("string", "screen, camera, hardcore, or unlock"))
+                                .put("enabled", prop("boolean", "true to enable, false to disable")), "control"));
+            }
+        } catch (Throwable ignored) {}
+        return arr;
+    }
+
+    public static String executeToolJson(Context ctx, String name, JSONObject args) {
+        if (name == null) return "ERR: Empty tool name.";
+        JSONObject a = args != null ? args : new JSONObject();
+        switch (name) {
+            case "phone_open_app": return openApp(ctx, a.optString("name", ""));
+            case "phone_list_apps": return listApps(ctx, a.optString("filter", ""));
+            case "phone_call": return placeCall(ctx, a.optString("number", ""), a.optBoolean("direct", true));
+            case "phone_send_message": return sendMessage(ctx, a.optString("app", "sms"), a.optString("to", ""), a.optString("message", ""));
+            case "phone_flashlight": return setFlashlight(ctx, a.optBoolean("on", true));
+            case "phone_volume": return setVolume(ctx, a.optString("stream", "music"),
+                    a.has("percent") ? a.optInt("percent", -1) : -1, a.optInt("delta", 0), a.optInt("mute", 0));
+            case "phone_media": return mediaControl(ctx, a.optString("action", "toggle"));
+            case "phone_settings": return openSettings(ctx, a.optString("section", "main"));
+            case "phone_open_url": return openUrl(ctx, a.optString("url_or_query", ""));
+            case "phone_alarm_timer": return setAlarmOrTimer(ctx, a.optString("kind", "alarm"),
+                    a.optInt("hour", 0), a.optInt("minute", 0), a.optInt("seconds", 60), a.optString("message", ""));
+            case "phone_status": return deviceStatus(ctx);
+            case "phone_camera_snapshot": return captureCameraJpegBase64(ctx, a.optString("facing", "back"));
+            case "phone_ui_snapshot": return NexaAccessibilityService.snapshotScreen();
+            case "phone_ui_tap": return NexaAccessibilityService.tapTarget(a.optString("target", ""), a.optInt("x", -1), a.optInt("y", -1));
+            case "phone_ui_type": return NexaAccessibilityService.typeText(a.optString("target", ""), a.optString("text", ""), a.optBoolean("submit", false));
+            case "phone_ui_scroll": return NexaAccessibilityService.scrollScreen(a.optString("direction", "down"));
+            case "phone_global_action": return NexaAccessibilityService.performGlobal(a.optString("action", "home"));
+            case "pc_control": {
+                if (!sPcOnline) return "ERR: PC is not connected.";
+                String ctrl = a.optString("control", "").trim().toLowerCase(Locale.ROOT);
+                boolean en = a.optBoolean("enabled", true);
+                if (!"screen".equals(ctrl) && !"camera".equals(ctrl) && !"hardcore".equals(ctrl) && !"unlock".equals(ctrl)) {
+                    return "ERR: Unknown PC control: " + ctrl;
+                }
+                requestPcControlFromOverlay(ctrl, en);
+                return "unlock".equals(ctrl) ? "OK: Sent Unlock PC request."
+                        : ("OK: Sent PC " + ctrl + " " + (en ? "ON" : "OFF") + " request.");
+            }
+            default: return "ERR: Unknown tool " + name;
+        }
     }
 
     public static boolean isAccessibilityEnabled() {
@@ -749,7 +1177,27 @@ public final class NexaAndroidBridge {
                 .trim();
         if (cmd.isEmpty()) return null;
         String norm = cmd.toLowerCase(Locale.ROOT);
-        if (norm.matches(".*\\b(?:on|in|from)\\s+(?:my|the)\\s+(?:pc|computer|laptop|desktop)\\b.*")) {
+
+        // PC Screen Sharing / Camera Sharing / Hardcore Lock direct voice controls when PC is online
+        if (sPcOnline) {
+            if (norm.matches("(?:unlock\\s+(?:my\\s+|the\\s+)?pc)")) {
+                requestPcControlFromOverlay("unlock", false);
+                return "OK: Unlocking your PC.";
+            }
+            Matcher mPcCtrl = Pattern.compile("^(turn\\s+on|enable|start|share|turn\\s+off|disable|stop|unshare)\\s+(?:the\\s+|my\\s+)?(?:pc\\s+)?(screen\\s+shar(?:e|ing)|pc\\s+screen|camera\\s+shar(?:e|ing)|pc\\s+camera|hardcore(?:\\s+(?:mode|lock))?)$").matcher(norm);
+            if (mPcCtrl.matches()) {
+                String verb = mPcCtrl.group(1);
+                String tgt = mPcCtrl.group(2);
+                boolean on = verb.startsWith("turn on") || "enable".equals(verb) || "start".equals(verb) || "share".equals(verb);
+                String ctrl = tgt.contains("screen") ? "screen" : (tgt.contains("camera") ? "camera" : "hardcore");
+                requestPcControlFromOverlay(ctrl, on);
+                return "OK: PC " + ctrl + " turned " + (on ? "ON" : "OFF") + ".";
+            }
+        }
+        if (norm.matches(".*\\b(?:on|in|from)\\s+(?:my|the)\\s+(?:pc|computer|laptop|desktop)\\b.*")
+                || norm.matches(".*\\b(?:screen|camera)\\s+shar(?:e|ing)\\b.*")
+                || norm.matches(".*\\bhardcore\\s*(?:mode|lock)?\\b.*")
+                || norm.matches(".*\\b(?:unlock|lock)\\s+(?:my\\s+|the\\s+)?pc\\b.*")) {
             return null;
         }
 
@@ -915,16 +1363,22 @@ public final class NexaAndroidBridge {
                             @Override public void onDone(String utteranceId) {
                                 sSpeaking = false;
                                 pushEvent("tts_done", null, null);
+                                Runnable cb = sTtsDoneListener;
+                                if (cb != null) sMainHandler.post(cb);
                             }
                             @Override
                             @SuppressWarnings("deprecation")
                             public void onError(String utteranceId) {
                                 sSpeaking = false;
                                 pushEvent("tts_done", null, null);
+                                Runnable cb = sTtsDoneListener;
+                                if (cb != null) sMainHandler.post(cb);
                             }
                             @Override public void onError(String utteranceId, int errorCode) {
                                 sSpeaking = false;
                                 pushEvent("tts_done", null, null);
+                                Runnable cb = sTtsDoneListener;
+                                if (cb != null) sMainHandler.post(cb);
                             }
                         });
                         sTtsReady = true;

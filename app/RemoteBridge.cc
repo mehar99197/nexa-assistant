@@ -135,6 +135,53 @@ void RemoteBridge::unlock() {
     controller_->unlockHardcore(u"phone"_s);
 }
 
+remote::PcControls RemoteBridge::pcControls() const {
+    remote::PcControls c;
+    if (!controller_) return c;
+    c.screenShared = controller_->isScreenShared();
+    c.cameraShared = controller_->isCameraShared();
+    const HardcoreMode *hardcore = controller_->hardcore();
+    c.hardcoreAvailable = hardcore != nullptr;
+    c.hardcoreSwitch = hardcore && hardcore->isSwitchOn();
+    c.hardcoreLocked = isLocked();
+    return c;
+}
+
+void RemoteBridge::setPcControl(const QString &control, bool enabled) {
+    if (!controller_) return;
+    if (control == u"screen") {
+        controller_->setScreenShared(enabled);
+        return;
+    }
+    if (control == u"camera") {
+        controller_->setCameraShared(enabled);
+        return;
+    }
+    if (control == u"hardcore") {
+        if (!enabled && isLocked()) {
+            controller_->unlockHardcore(u"phone"_s);
+        }
+        if (hardcoreSetter_) {
+            hardcoreSetter_(enabled);
+        } else if (HardcoreMode *hardcore = controller_->hardcore()) {
+            if (enabled) {
+                QString why;
+                if (!controller_->canUseHardcore(&why)) {
+                    controller_->report(why, true);
+                    return;
+                }
+            }
+            hardcore->setSwitch(enabled);
+        } else if (enabled) {
+            controller_->report(tr("Hardcore mode needs the root helper on this PC."), true);
+        }
+    }
+}
+
+remote::AccountSync RemoteBridge::accountSync() const {
+    return accountProvider_ ? accountProvider_() : remote::AccountSync{};
+}
+
 QList<RemoteApproval> RemoteBridge::approvals() const {
     QList<RemoteApproval> waiting;
     for (const Approval &approval : controller_->mission()->approvals()) {

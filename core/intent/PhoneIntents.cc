@@ -179,7 +179,7 @@ std::optional<IntentMatch> keys(const IntentInput &input) {
 
 std::optional<IntentMatch> status(const IntentInput &input) {
     const QString &text = input.normalized;
-    if (whole(u"(?:check\\s+)?(?:what(?:'s| is)\\s+)?"_s + kPhone + u"\\s+(?:status|battery(?:\\s+level)?)"
+    if (whole(u"(?:check\\s+)?(?:what(?:'s| is)\\s+)?"_s + kPhone + u"\\s+(?:status|battery(?:\\s+level)?)"_s
                   + u"|(?:check\\s+)?(?:the\\s+)?(?:battery(?:\\s+level)?|status)"_s + kOnPhone
                   + u"|is\\s+"_s + kPhone + u"\\s+connected"_s,
               text)

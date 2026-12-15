@@ -20,6 +20,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QListWidget>
+#include <QPushButton>
 #include <QStackedWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -41,6 +42,13 @@ public:
     QStringList log;
     QStringList spoken;
     QList<PhoneBridgeEvent> pendingEvents;
+    QString syncedBaseUrl;
+    QString syncedApiKey;
+    QString syncedModel;
+    bool syncedSpeak{true};
+    bool relayPcOnline{false};
+    bool relayProEntitled{false};
+    QString relayProPlan;
 
     bool isAvailable() const override { return available; }
     bool isAccessibilityEnabled() const override { return a11yEnabled; }
@@ -48,6 +56,22 @@ public:
     bool hasApp(const QString &query) const override {
         const QString q = query.trimmed().toLower();
         return q == u"whatsapp"_s || q == u"youtube"_s || q == u"chrome"_s || q == u"camera"_s;
+    }
+    void syncAssistantConfig(const QString &baseUrl, const QString &apiKey, const QString &model,
+                             bool speakReplies) override {
+        syncedBaseUrl = baseUrl;
+        syncedApiKey = apiKey;
+        syncedModel = model;
+        syncedSpeak = speakReplies;
+    }
+    void syncPcRelayState(bool pcOnline, bool proEntitled, const QString &proPlan) override {
+        relayPcOnline = pcOnline;
+        relayProEntitled = proEntitled;
+        relayProPlan = proPlan;
+    }
+    PhoneActionResult captureCameraPhoto(const QString &facing) override {
+        log.append(u"cameraSnap:%1"_s.arg(facing.isEmpty() ? u"back"_s : facing));
+        return {true, u"/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA=="_s};
     }
 
     PhoneActionResult openApp(const QString &query) override {
@@ -290,4 +314,81 @@ TEST_CASE("PhoneWindow standalone On-Device Assistant mode works without PC and 
     CHECK(pages->currentWidget() == connectPage);
     QTest::qWait(50);
     CHECK(connectPage->minimumSizeHint().width() <= 360);
+}
+
+TEST_CASE("PhoneWindow auto-configures Nexa AI for Pro users on Account sync and exposes Screen/Camera/Hardcore controls") {
+    QTemporaryDir dir;
+    PhoneSettings settings(dir.filePath(u"phone.ini"_s));
+    RemoteClient client;
+    Recorder recorder;
+    SpeechPlayer player;
+    PhoneWindow window(&settings, &client, &recorder, &player);
+    NexaTheme::apply(qApp, ThemeScheme::Dark);
+    window.setScheme(ThemeScheme::Dark);
+
+    FakePhoneDeviceBridge bridge;
+    window.setDeviceBridge(&bridge);
+    window.resize(360, 800);
+    window.show();
+    window.start();
+    window.enterStandaloneMode();
+
+    // Verify Screen / Camera / Hardcore toggle bar exists and fits 360px
+    auto *chat = window.findChild<ChatPage *>();
+    REQUIRE(chat);
+    CHECK(chat->minimumSizeHint().width() <= 360);
+
+    // Simulate PC pushing Pro AccountSync over RemoteClient::received
+    remote::ServerMessage acctMsg;
+    acctMsg.type = remote::ServerMessage::Type::Account;
+    acctMsg.account.signedIn = true;
+    acctMsg.account.proEntitled = true;
+    acctMsg.account.plan = u"pro"_s;
+    acctMsg.account.email = u"user@nexa.dev"_s;
+    acctMsg.account.nexaAiBaseUrl = u"https://nexadownloadmanager.com/api/assistant/v1"_s;
+    acctMsg.account.nexaAiToken = u"nexa_pro_token_123"_s;
+    acctMsg.account.nexaAiModel = u"nexa-fast"_s;
+    emit client.received(acctMsg);
+
+    CHECK(settings.proEntitled());
+    CHECK(settings.proPlan() == u"pro"_s);
+    CHECK(settings.aiProviderPreset() == u"nexa-ai"_s);
+    CHECK(settings.aiBaseUrl() == u"https://nexadownloadmanager.com/api/assistant/v1"_s);
+    CHECK(settings.aiApiKey() == u"nexa_pro_token_123"_s);
+    CHECK(settings.aiModel() == u"nexa-fast"_s);
+    CHECK(bridge.syncedApiKey == u"nexa_pro_token_123"_s);
+    CHECK(bridge.syncedModel == u"nexa-fast"_s);
+    CHECK(bridge.relayProEntitled);
+
+    // Simulate PC pushing Controls sync (Screen ON, Camera ON, Hardcore ON)
+    remote::ServerMessage ctrlMsg;
+    ctrlMsg.type = remote::ServerMessage::Type::Controls;
+    ctrlMsg.controls.screenShared = true;
+    ctrlMsg.controls.cameraShared = true;
+    ctrlMsg.controls.hardcoreSwitch = true;
+    ctrlMsg.controls.hardcoreAvailable = true;
+    emit client.received(ctrlMsg);
+    CHECK(chat->minimumSizeHint().width() <= 360);
+
+    // Verify phone_camera_snapshot tool dispatches through PhoneAssistant & attaches image to AI request
+    test::FakeHttpServer server;
+    settings.setAiBaseUrl(server.baseUrl().toString());
+    const QJsonObject camCall{
+        {u"id"_s, u"call_cam"_s},
+        {u"type"_s, u"function"_s},
+        {u"function"_s, QJsonObject{{u"name"_s, u"phone_camera_snapshot"_s}, {u"arguments"_s, u"{\"facing\":\"back\"}"_s}}},
+    };
+    server.enqueue({200, "application/json", {}, false,
+                    jsonReply(QJsonObject{{u"role"_s, u"assistant"_s}, {u"content"_s, QString()},
+                                          {u"tool_calls"_s, QJsonArray{camCall}}},
+                              u"tool_calls"_s)});
+    server.enqueue({200, "application/json", {}, false,
+                    jsonReply(QJsonObject{{u"role"_s, u"assistant"_s}, {u"content"_s, u"I see a desk and laptop."_s}})});
+
+    QString camReply;
+    QObject::connect(window.assistant(), &PhoneAssistant::replyFinished, [&](const QString &r, bool) { camReply = r; });
+    window.assistant()->askAi(u"What is in front of me?"_s, false);
+    REQUIRE(QTest::qWaitFor([&] { return !camReply.isEmpty(); }, 5000));
+    CHECK(bridge.log.contains(u"cameraSnap:back"_s));
+    CHECK(camReply == u"I see a desk and laptop."_s);
 }

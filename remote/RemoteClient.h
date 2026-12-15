@@ -104,6 +104,7 @@ public:
     std::optional<remote::ThemeStyle> theme() const { return theme_; }
     void cancel();
     bool unlock();                                      // Unlock PC (hardcore mode); false when not online
+    bool setPcControl(const QString &control, bool enabled); // Toggle PC screen / camera / hardcore
     bool answer(quint64 id, bool allow);                // a question a task waits on
     bool startCall();
     bool acceptCall(const QString &callId);

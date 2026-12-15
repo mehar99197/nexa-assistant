@@ -91,6 +91,10 @@ void RemoteSession::onText(const QString &frame) {
         qCInfo(lcApp).noquote() << "remote:" << deviceName_ << "asked to unlock the keyboard and mouse";
         emit unlockRequested();
         return;
+    case remote::ClientMessage::Type::SetControl:
+        qCInfo(lcApp).noquote() << "remote:" << deviceName_ << "set PC control" << message->control << "=" << message->enabled;
+        emit controlChangeRequested(message->control, message->enabled);
+        return;
     case remote::ClientMessage::Type::Answer:
         emit answered(message->id, message->allow);
         return;

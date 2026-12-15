@@ -16,6 +16,7 @@ namespace nexa {
 
 namespace {
 
+#ifdef Q_OS_ANDROID
 PhoneActionResult parseBridgeReply(const QString &raw) {
     if (raw.startsWith(u"OK:"_s)) {
         return {true, raw.mid(3).trimmed()};
@@ -29,7 +30,6 @@ PhoneActionResult parseBridgeReply(const QString &raw) {
     return {true, raw.trimmed()};
 }
 
-#ifdef Q_OS_ANDROID
 constexpr const char *kBridgeClass = "org/nexa/phone/NexaAndroidBridge";
 constexpr const char *kA11yClass = "org/nexa/phone/NexaAccessibilityService";
 
@@ -269,6 +269,53 @@ PhoneActionResult AndroidPhoneDeviceBridge::deviceStatus() {
     return parseBridgeReply(takeJniString(res));
 #else
     return {false, u"On-device Android control is only available on Android."_s};
+#endif
+}
+
+PhoneActionResult AndroidPhoneDeviceBridge::captureCameraPhoto(const QString &facing) {
+#ifdef Q_OS_ANDROID
+    const QJniObject ctx = androidContext();
+    const QJniObject res = QJniObject::callStaticObjectMethod(
+        kBridgeClass, "captureCameraJpegBase64", "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+        ctx.object(), QJniObject::fromString(facing).object<jstring>());
+    const QString raw = takeJniString(res);
+    if (raw.startsWith(u"OK_B64:"_s)) {
+        return {true, raw.mid(7)};
+    }
+    return parseBridgeReply(raw);
+#else
+    Q_UNUSED(facing);
+    return {false, u"Phone camera capture is only available on Android."_s};
+#endif
+}
+
+void AndroidPhoneDeviceBridge::syncPcRelayState(bool pcOnline, bool proEntitled, const QString &proPlan) {
+#ifdef Q_OS_ANDROID
+    QJniEnvironment env;
+    QJniObject::callStaticMethod<void>(
+        kBridgeClass, "setPcRelayState", "(ZZLjava/lang/String;)V",
+        jboolean(pcOnline ? JNI_TRUE : JNI_FALSE), jboolean(proEntitled ? JNI_TRUE : JNI_FALSE),
+        QJniObject::fromString(proPlan).object<jstring>());
+    env.checkAndClearExceptions();
+#else
+    Q_UNUSED(pcOnline);
+    Q_UNUSED(proEntitled);
+    Q_UNUSED(proPlan);
+#endif
+}
+
+void AndroidPhoneDeviceBridge::pushOverlayPcReply(const QString &status, const QString &text, bool done) {
+#ifdef Q_OS_ANDROID
+    QJniEnvironment env;
+    QJniObject::callStaticMethod<void>(
+        kBridgeClass, "pushOverlayPcUpdate", "(Ljava/lang/String;Ljava/lang/String;Z)V",
+        QJniObject::fromString(status).object<jstring>(), QJniObject::fromString(text).object<jstring>(),
+        jboolean(done ? JNI_TRUE : JNI_FALSE));
+    env.checkAndClearExceptions();
+#else
+    Q_UNUSED(status);
+    Q_UNUSED(text);
+    Q_UNUSED(done);
 #endif
 }
 
