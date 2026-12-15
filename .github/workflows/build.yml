@@ -392,6 +392,7 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
           export JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME_21_X64:-$JAVA_HOME}}"
           export ANDROID_OPENSSL_DIR="$HOME/Android/android_openssl"
+          python3 -c 'import os; p=os.path.expanduser("~/.gradle/init.d/maven-mirror.gradle"); os.makedirs(os.path.dirname(p), exist_ok=True); open(p,"w").write("def rewrite = { repo ->\n  if (repo instanceof MavenArtifactRepository) {\n    String u = repo.url.toString()\n    if (u.startsWith(\"https://repo.maven.apache.org/maven2\") || u.startsWith(\"https://repo1.maven.org/maven2\"))\n      repo.setUrl(\"https://maven-central.storage-download.googleapis.com/maven2\")\n  }\n}\ngradle.beforeSettings { s -> try { s.pluginManagement.repositories.all(rewrite) } catch (Throwable ignored) {} }\ngradle.settingsEvaluated { s -> try { s.dependencyResolutionManagement.repositories.all(rewrite) } catch (Throwable ignored) {} }\ngradle.allprojects { p -> try { p.buildscript.repositories.all(rewrite) } catch (Throwable ignored) {}; try { p.repositories.all(rewrite) } catch (Throwable ignored) {} }\n")'
           ok=0
           for attempt in 1 2 3; do
             if scripts/build-phone-apk.sh; then
