@@ -5,6 +5,9 @@
 
 #include "core/tools/ToolRegistry.h"
 #include "proto/KeyMap.h"
+#ifndef Q_OS_WIN
+#include "system/helper/HelperClient.h"
+#endif
 #include "system/input/IInputBackend.h"
 
 #include "FakeScreenReader.h"
@@ -177,7 +180,7 @@ TEST_CASE("screen_click performs the element's action, or focuses it and presses
 #ifdef Q_OS_WIN
         CHECK(clicked.error().message.contains(u"SendInput"_s));
 #else
-        CHECK(clicked.error().message.contains(u"install-helper.sh"_s));
+        CHECK(clicked.error().message.contains(HelperClient::installCommand()));
 #endif
     }
 }

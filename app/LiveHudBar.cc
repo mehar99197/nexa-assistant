@@ -272,7 +272,7 @@ void LiveHudBar::buildUi() {
     textInput_->setObjectName(u"liveTextInput"_s);
     textInput_->setPlaceholderText(tr("Ask or steer… (Ctrl+D)"));
     textInput_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    textInput_->setMinimumWidth(160);
+    textInput_->setMinimumWidth(136);
     textInput_->setClearButtonEnabled(true);
     textInput_->installEventFilter(this);
     connect(textInput_, &QLineEdit::returnPressed, this, &LiveHudBar::submitTextField);
@@ -659,10 +659,14 @@ void LiveHudBar::applyTheme(const ThemePack &pack) {
     setStyleSheet(sheet);
 
     if (stopButton_) {
+        stopButton_->setIconSize(QSize(14, 14));
         stopButton_->setIcon(NexaIcons::icon(NexaIcons::Kind::Stop, t.error, 14));
+        stopButton_->updateGeometry();
     }
     if (expandButton_) {
+        expandButton_->setIconSize(QSize(15, 15));
         expandButton_->setIcon(NexaIcons::icon(NexaIcons::Kind::Screen, t.text, 15));
+        expandButton_->updateGeometry();
     }
     applyVisualState();
     update();
@@ -1015,11 +1019,16 @@ void LiveHudBar::refreshLayoutGeometry() {
     setMinimumWidth(minW);
     setMaximumWidth(maxW);
 
-    if (layout()) layout()->activate();
+    ensurePolished();
+    if (layout()) {
+        layout()->invalidate();
+        layout()->activate();
+    }
     const QSize wanted = sizeHint().expandedTo(minimumSizeHint());
     const int targetW = std::clamp(wanted.width(), minW, maxW);
     const int targetH = std::max(wanted.height(), minimumSizeHint().height());
     resize(targetW, targetH);
+    if (layout()) layout()->activate();
     refreshTickerElision();
 
     if (!userMoved_) {

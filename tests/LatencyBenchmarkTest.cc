@@ -348,8 +348,13 @@ TEST_CASE("O(1) constant-time scaling across core registries, index, router, par
         CHECK(rSkillFind.t1000 / std::max(rSkillFind.t10, 0.5) < 10.0);
         CHECK(rSkillPrompt.t1000 / std::max(rSkillPrompt.t10, 0.5) < 10.0);
         // refreshIfChanged stats the user dir and each skill's SKILL.md only on change (or quick mtime check);
-        // verify it stays fast (< 10ms even at 1000 skills, vs full disk read+parse).
-        CHECK(rSkillRefresh.t1000 < 10'000.0 * kBuildScale);
+        // verify it stays fast (< 10ms on Linux / < 30ms on Windows NTFS even at 1000 skills, vs full disk read+parse).
+#ifdef Q_OS_WIN
+        constexpr double kFsScale = 3.0;
+#else
+        constexpr double kFsScale = 1.0;
+#endif
+        CHECK(rSkillRefresh.t1000 < 10'000.0 * kBuildScale * kFsScale);
     }
 
     std::printf("\n=== Nexa O(1) Constant-Time Benchmark Table (median us) ===\n");

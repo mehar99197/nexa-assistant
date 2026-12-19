@@ -130,7 +130,8 @@ void GeminiLiveSession::disconnectSession() {
 
     if (socket_ && socket_->state() != QAbstractSocket::UnconnectedState) {
         socket_->close();
-        if (socket_ && socket_->state() == QAbstractSocket::UnconnectedState) {
+        if (status_ != LiveSessionStatus::Disconnected && socket_
+            && socket_->state() == QAbstractSocket::UnconnectedState) {
             closingIntentional_ = false;
             tearDownSocket();
             setStatus(LiveSessionStatus::Disconnected);
