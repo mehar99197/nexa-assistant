@@ -284,7 +284,7 @@ jobs:
           set -euo pipefail
           WIN_DIST="$(cygpath -w "$PWD/dist-win")"
           WIN_OUT="$(cygpath -w "$PWD/release-win/nexa-assistant-${NEXA_VERSION}-win64-setup.exe")"
-          makensis -DNEXA_VERSION="$NEXA_VERSION" -DDIST_DIR="$WIN_DIST" -DOUT_FILE="$WIN_OUT" packaging/installer.nsi
+          makensis -DNEXA_VERSION="$NEXA_VERSION" -DDIST_DIR="$WIN_DIST" -DOUT_FILE="$WIN_OUT" -DPATH_SEP='\' packaging/installer.nsi
 
           mkdir -p portable-stage
           cp -a dist-win/. portable-stage/
@@ -293,7 +293,7 @@ jobs:
           rm -rf portable-stage
 
           # Verify zero missing MSYS2/Qt DLLs outside dist-win.
-          PATH="/c/Windows/System32:/c/Windows" ./dist-win/nexa-assistant.exe --version
+          QT_QPA_PLATFORM=offscreen PATH="/c/Windows/System32:/c/Windows" ./dist-win/nexa-assistant.exe --version
 
       - name: Sign NSIS installer (optional Authenticode)
         shell: pwsh

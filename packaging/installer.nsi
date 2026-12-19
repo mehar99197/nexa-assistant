@@ -10,6 +10,13 @@
 !ifndef OUT_FILE
   !define OUT_FILE "NexaAssistantSetup.exe"
 !endif
+!ifndef PATH_SEP
+  !ifdef NSIS_WIN32_MAKENSIS
+    !define PATH_SEP "\"
+  !else
+    !define PATH_SEP "/"
+  !endif
+!endif
 
 Name "Nexa Assistant"
 OutFile "${OUT_FILE}"
@@ -51,7 +58,7 @@ Section "Install"
   Sleep 500
   SetOutPath "$INSTDIR"
   SetRegView 64
-  File /r "${DIST_DIR}/*"
+  File /r "${DIST_DIR}${PATH_SEP}*"
   WriteRegStr HKLM "Software\Nexa\NexaAssistant" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NexaAssistant" "DisplayName" "Nexa Assistant"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NexaAssistant" "Publisher" "Nexa"
