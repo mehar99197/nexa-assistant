@@ -174,7 +174,11 @@ TEST_CASE("screen_click performs the element's action, or focuses it and presses
         const Result<ToolResult> clicked = rig.run(u"screen_click"_s, {{u"ref"_s, u"s5"_s}});
         REQUIRE_FALSE(clicked);
         CHECK(clicked.error().code == ErrorCode::NotSupported);
+#ifdef Q_OS_WIN
+        CHECK(clicked.error().message.contains(u"SendInput"_s));
+#else
         CHECK(clicked.error().message.contains(u"install-helper.sh"_s));
+#endif
     }
 }
 

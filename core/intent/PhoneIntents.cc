@@ -183,7 +183,7 @@ std::optional<IntentMatch> keys(const IntentInput &input) {
 
 std::optional<IntentMatch> status(const IntentInput &input) {
     const QString &text = input.normalized;
-    if (whole(u"(?:check\\s+)?(?:what(?:'s| is)\\s+)?"_s + kPhone + u"\\s+(?:status|battery(?:\\s+level)?)"
+    if (whole(u"(?:check\\s+)?(?:what(?:'s| is)\\s+)?"_s + kPhone + u"\\s+(?:status|battery(?:\\s+level)?)"_s
                   + u"|(?:check\\s+)?(?:the\\s+)?(?:battery(?:\\s+level)?|status)"_s + kOnPhone
                   + u"|is\\s+"_s + kPhone + u"\\s+connected"_s,
               text)
@@ -240,7 +240,7 @@ std::optional<IntentMatch> typeOnPhone(const IntentInput &input) {
 
 std::optional<IntentMatch> phoneCamera(const IntentInput &input) {
     const QString &text = input.normalized;
-    if (whole(u"(?:see|look)\\s+through\\s+"_s + kPhone + u"\\s+camera"
+    if (whole(u"(?:see|look)\\s+through\\s+"_s + kPhone + u"\\s+camera"_s
                   + u"|what\\s+do\\s+you\\s+see\\s+(?:on|through)\\s+"_s + kPhone + u"\\s+camera"_s,
               text)
             .hasMatch()) {

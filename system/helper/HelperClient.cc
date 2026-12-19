@@ -279,12 +279,14 @@ void HelperClient::authorize(TextDone done, std::function<void(const QString &ve
                 if (stream == helper::kStdout) output->append(data);
             },
             [self, ver, output, sharedDone](int exitCode, const QString &status) {
+                // cppcheck-suppress identicalConditionAfterEarlyExit
                 if (!self) return;
                 Result<QString> checked = interpretRootCheck(ver, exitCode, status, *output);
                 if (checked) self->setAuthorized(true);
                 if (*sharedDone) std::exchange(*sharedDone, nullptr)(std::move(checked));
             },
             [self, sharedDone](Result<quint64> started) {
+                // cppcheck-suppress identicalConditionAfterEarlyExit
                 if (!self || started) return;
                 const Error &err = started.error();
                 const Error reported{err.code,

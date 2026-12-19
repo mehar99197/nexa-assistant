@@ -9,6 +9,7 @@
 #include "core/ai/ProviderRegistry.h"
 #include "core/audit/AuditLog.h"
 #include "core/config/ConfigStore.h"
+#include "core/config/Portable.h"
 #include "core/intent/IntentRouter.h"
 #include "core/intent/MissionIntents.h"
 #include "core/intent/PcIntents.h"
@@ -27,6 +28,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -660,18 +662,14 @@ TEST_CASE("With requests recognised in the cloud, the wake word still listens fo
     // all). Whisper, the second net, must hear it then: without it nothing on this machine listens for the name.
     QTemporaryDir data;
     REQUIRE(data.isValid());
-    const bool hadDataHome = qEnvironmentVariableIsSet("XDG_DATA_HOME");
-    const QByteArray dataHome = qgetenv("XDG_DATA_HOME");
-    qputenv("XDG_DATA_HOME", data.path().toUtf8());
-    const auto restore = qScopeGuard([hadDataHome, dataHome] {
-        if (hadDataHome) {
-            qputenv("XDG_DATA_HOME", dataHome);
-        } else {
-            qunsetenv("XDG_DATA_HOME");
-        }
-    });
-    REQUIRE(QDir().mkpath(data.filePath(u"nexa/models"_s)));
-    QFile model(data.filePath(u"nexa/models/ggml-base.en.bin"_s));
+    QFile marker(data.filePath(u"portable.txt"_s));
+    REQUIRE(marker.open(QIODevice::WriteOnly));
+    marker.close();
+    portable::setRootForTesting(data.path());
+    const auto restore = qScopeGuard([] { portable::clearRootForTesting(); });
+    const QString modelPath = VoiceBackends::whisperModelPath(u"base.en"_s);
+    REQUIRE(QDir().mkpath(QFileInfo(modelPath).absolutePath()));
+    QFile model(modelPath);
     REQUIRE(model.open(QIODevice::WriteOnly));
     model.write("stands in for the model: only that it is there is read here");
     model.close();
