@@ -1,6 +1,7 @@
 #include "system/browser/BrowserService.h"
 
 #include "core/Logging.h"
+#include "core/tools/FunctionTool.h"
 #include "core/tools/ToolRegistry.h"
 #include "system/browser/PlaywrightInstaller.h"
 #include "system/screen/ScreenCapture.h"
@@ -12,6 +13,8 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QPointer>
+#include <QRegularExpression>
+#include <QSet>
 #include "core/config/Portable.h"
 
 using namespace Qt::StringLiterals;
@@ -68,7 +71,7 @@ QJsonObject withoutFileNames(QJsonObject parameters) {
 } // namespace
 
 BrowserService::BrowserService(ToolRegistry *tools, HttpClient *http, PlaywrightInstaller *installer, QObject *parent)
-    : QObject(parent), installer_(installer), connectors_(tools, http) {
+    : QObject(parent), tools_(tools), installer_(installer), connectors_(tools, http) {
     const QPointer<BrowserService> self(this);
     connectors_.setShaping(McpConnectors::Shaping{
         .spec = [self](const McpClient::Tool &tool, ToolSpec defaults) {
@@ -87,6 +90,8 @@ BrowserService::BrowserService(ToolRegistry *tools, HttpClient *http, Playwright
     });
     connect(&connectors_, &McpConnectors::statusChanged, this, [this](const QString &, const QString &state, const QString &detail) {
         if (state == u"ready"_s) {
+            autoReconnectTried_ = false;
+            registerHelperTools();
             setState(State::Ready, plan_.mode == BrowserPlan::Mode::Extension
                                        ? tr("Working in your %1, profile \"%2\", through the Playwright extension.")
                                              .arg(plan_.install.displayName, plan_.profileName)
@@ -97,9 +102,19 @@ BrowserService::BrowserService(ToolRegistry *tools, HttpClient *http, Playwright
         } else if (state == u"connecting"_s) {
             setState(State::Starting, tr("Starting Playwright…"));
         } else if (state == u"failed"_s) {
+            unregisterHelperTools();
             setState(State::Failed, tr("Playwright stopped: %1").arg(detail));
+            if (config_.enabled && config_.mode != u"off"_s && !autoReconnectTried_) {
+                autoReconnectTried_ = true;
+                QTimer::singleShot(250, this, [this] {
+                    if (state_ == State::Failed && config_.enabled && config_.mode != u"off"_s) start();
+                });
+            }
         }
     });
+    readyTimeout_.setSingleShot(true);
+    readyTimeout_.setInterval(10'000);
+    connect(&readyTimeout_, &QTimer::timeout, this, [this] { drainWaiters(state_ == State::Ready); });
     connect(installer_, &PlaywrightInstaller::progress, this, [this](const QString &text) { setState(State::Installing, text); });
     connect(installer_, &PlaywrightInstaller::installed, this, [this] { apply(config_); });
     connect(installer_, &PlaywrightInstaller::failed, this, [this](const Error &error) {
@@ -108,7 +123,127 @@ BrowserService::BrowserService(ToolRegistry *tools, HttpClient *http, Playwright
     });
 }
 
-BrowserService::~BrowserService() = default;
+BrowserService::~BrowserService() {
+    unregisterHelperTools();
+}
+
+QString BrowserService::normalizeToken(const QString &token) {
+    QString clean = token.trimmed();
+    static constexpr QLatin1StringView kPrefix{"PLAYWRIGHT_MCP_EXTENSION_TOKEN="};
+    if (clean.startsWith(kPrefix, Qt::CaseInsensitive)) clean = clean.mid(kPrefix.size()).trimmed();
+    if (clean.size() >= 2 && ((clean.front() == u'"' && clean.back() == u'"')
+                              || (clean.front() == u'\'' && clean.back() == u'\''))) {
+        clean = clean.mid(1, clean.size() - 2).trimmed();
+    }
+    return clean;
+}
+
+void BrowserService::registerHelperTools() {
+    if (!tools_) return;
+    ToolSpec spec{
+        u"browser_open"_s,
+        u"Open or focus the browser, reusing a blank tab or opening a new tab, and return a page snapshot."_s,
+        QJsonObject{{u"type"_s, u"object"_s},
+                    {u"properties"_s, QJsonObject{{u"url"_s, QJsonObject{{u"type"_s, u"string"_s}}}}}},
+    };
+    spec.mutating = true;
+    spec.privileged = false;
+
+    const QPointer<BrowserService> self(this);
+    tools_->add(std::make_unique<FunctionTool>(
+        spec,
+        [self](const QJsonObject &arguments, ITool::Done done) {
+            if (!self || !self->tools_) {
+                done(Error{ErrorCode::NotSupported, u"Browser tools are not ready."_s});
+                return;
+            }
+            const QString url = arguments.value(u"url"_s).toString().trimmed();
+            ITool *tabsTool = self->tools_->find(u"browser_tabs"_s);
+            if (!tabsTool) {
+                if (!url.isEmpty()) {
+                    if (ITool *nav = self->tools_->find(u"browser_navigate"_s)) {
+                        nav->invoke(QJsonObject{{u"url"_s, url}}, std::move(done));
+                        return;
+                    }
+                }
+                if (ITool *snap = self->tools_->find(u"browser_snapshot"_s)) {
+                    snap->invoke(QJsonObject{}, std::move(done));
+                    return;
+                }
+                done(Error{ErrorCode::NotFound, u"Browser tools are not registered."_s});
+                return;
+            }
+            tabsTool->invoke(QJsonObject{{u"action"_s, u"list"_s}}, [self, url, done = std::move(done)](Result<ToolResult> listRes) mutable {
+                if (!listRes) {
+                    done(std::move(listRes));
+                    return;
+                }
+                if (!self || !self->tools_) {
+                    done(Error{ErrorCode::Cancelled, u"Browser service stopped."_s});
+                    return;
+                }
+                int currentIndex = 0;
+                bool foundCurrent = false;
+                bool isBlank = true;
+                static const QRegularExpression indexRe = [] {
+                    QRegularExpression re(u"^\\s*-\\s*(\\d+):"_s);
+                    re.optimize();
+                    return re;
+                }();
+                for (const QString &line : listRes.value().text.split(u'\n')) {
+                    if (!line.contains(u"(current)"_s)) continue;
+                    foundCurrent = true;
+                    if (const QRegularExpressionMatch m = indexRe.match(line); m.hasMatch()) {
+                        currentIndex = m.captured(1).toInt();
+                    }
+                    const QString lower = line.toLower();
+                    isBlank = lower.contains(u"(about:blank)"_s) || lower.contains(u"chrome://newtab"_s)
+                              || lower.contains(u"chrome://new-tab-page"_s) || lower.contains(u"edge://newtab"_s)
+                              || lower.contains(u"[]()"_s);
+                    break;
+                }
+                ITool *tabsNow = self->tools_->find(u"browser_tabs"_s);
+                if (foundCurrent && !isBlank && tabsNow) {
+                    QJsonObject newArgs{{u"action"_s, u"new"_s}};
+                    if (!url.isEmpty()) newArgs.insert(u"url"_s, url);
+                    tabsNow->invoke(newArgs, std::move(done));
+                    return;
+                }
+                const auto finishBlank = [self, url](Result<ToolResult> prev, ITool::Done cb) {
+                    if (!self || !self->tools_) {
+                        cb(std::move(prev));
+                        return;
+                    }
+                    if (!url.isEmpty()) {
+                        if (ITool *nav = self->tools_->find(u"browser_navigate"_s)) {
+                            nav->invoke(QJsonObject{{u"url"_s, url}}, std::move(cb));
+                            return;
+                        }
+                    }
+                    if (ITool *snap = self->tools_->find(u"browser_snapshot"_s)) {
+                        snap->invoke(QJsonObject{}, std::move(cb));
+                        return;
+                    }
+                    cb(std::move(prev));
+                };
+                if (tabsNow && foundCurrent) {
+                    tabsNow->invoke(QJsonObject{{u"action"_s, u"select"_s}, {u"index"_s, currentIndex}},
+                                    [finishBlank, done = std::move(done)](Result<ToolResult> selRes) mutable {
+                                        finishBlank(std::move(selRes), std::move(done));
+                                    });
+                    return;
+                }
+                finishBlank(std::move(listRes), std::move(done));
+            });
+        }));
+    // Keep the LLM's tool schema list lean; ToolExecutor::execute still resolves browser_open in O(1).
+    tools_->withhold(u"browser_open"_s, u"internal fast-path browser opener"_s);
+}
+
+void BrowserService::unregisterHelperTools() {
+    if (!tools_) return;
+    tools_->remove(u"browser_open"_s);
+}
 
 void BrowserService::setState(State state, const QString &detail) {
     if (state_ == state && detail_ == detail) return;
@@ -116,6 +251,79 @@ void BrowserService::setState(State state, const QString &detail) {
     detail_ = detail;
     qCInfo(lcBrowser).noquote() << "browser:" << summary() << "—" << detail;
     emit stateChanged();
+    if (state_ == State::Ready) {
+        drainWaiters(true);
+    } else if (state_ == State::Failed || state_ == State::NeedsSetup || state_ == State::Off) {
+        drainWaiters(false);
+    }
+}
+
+void BrowserService::drainWaiters(bool ready) {
+    readyTimeout_.stop();
+    if (readyWaiters_.isEmpty()) return;
+    QList<std::function<void(bool)>> waiters;
+    waiters.swap(readyWaiters_);
+    for (const auto &waiter : waiters) {
+        if (waiter) waiter(ready);
+    }
+}
+
+bool BrowserService::claimsBrowserApp(const QString &appQuery) const {
+    if (!config_.enabled || config_.mode == u"off"_s) return false;
+    if (plan_.mode == BrowserPlan::Mode::Off || plan_.mode == BrowserPlan::Mode::Unavailable) return false;
+    const QString q = appQuery.trimmed().toLower();
+    if (q.isEmpty() || q.contains(u"firefox"_s)) return false;
+    static const QSet<QString> known{
+        u"chrome"_s, u"google chrome"_s, u"google-chrome"_s, u"google-chrome-stable"_s, u"googlechrome"_s,
+        u"edge"_s, u"microsoft edge"_s, u"microsoft-edge"_s, u"microsoft-edge-stable"_s, u"msedge"_s,
+        u"chromium"_s, u"chromium-browser"_s, u"brave"_s, u"brave-browser"_s,
+        u"browser"_s, u"web browser"_s,
+    };
+    return known.contains(q);
+}
+
+void BrowserService::ensureReady(std::function<void(bool)> done) {
+    if (!config_.enabled || config_.mode == u"off"_s) {
+        if (done) done(false);
+        return;
+    }
+    // Fast O(1) stat check: only auto-upgrade to Extension mode when explicitly requested or a token is saved.
+    const bool wantsExtension = config_.mode == u"extension"_s
+                                || (config_.mode != u"nexa-profile"_s && !normalizeToken(config_.extensionToken).isEmpty());
+    if (wantsExtension && (plan_.mode == BrowserPlan::Mode::NexaProfile || state_ == State::NeedsSetup)) {
+        bool upgraded = false;
+        for (BrowserInstall &install : installs_) {
+            if (!install.supportsExtension) continue;
+            for (BrowserProfile &profile : install.profiles) {
+                if (profile.extension) continue;
+                if (ChromeProfiles::extensionInstalled(QDir(install.userDataDir).filePath(profile.directory))) {
+                    profile.extension = true;
+                    upgraded = true;
+                }
+            }
+        }
+        if (upgraded) apply(config_);
+    }
+    if (state_ == State::Ready) {
+        if (done) done(true);
+        return;
+    }
+    if (state_ == State::Failed) {
+        autoReconnectTried_ = false;
+        start();
+    }
+    if (state_ == State::Ready) {
+        if (done) done(true);
+        return;
+    }
+    if (state_ == State::Starting || state_ == State::Installing) {
+        if (done) {
+            readyWaiters_.append(std::move(done));
+            if (!readyTimeout_.isActive()) readyTimeout_.start();
+        }
+        return;
+    }
+    if (done) done(false);
 }
 
 void BrowserService::apply(const BrowserConfig &config) {
@@ -123,6 +331,7 @@ void BrowserService::apply(const BrowserConfig &config) {
     installs_ = ChromeProfiles::detect();
     if (!config_.enabled || config_.mode == u"off"_s) {
         plan_ = BrowserPlan{};
+        unregisterHelperTools();
         connectors_.apply({});
         setState(State::Off, tr("Browser automation is off."));
         return;
@@ -208,7 +417,11 @@ BrowserPlan BrowserService::planFor(const BrowserConfig &config, const QList<Bro
     }
     if (!install && !installs.isEmpty()) install = &installs.first();
 
-    if (install && install->supportsExtension && config.mode != u"nexa-profile"_s) {
+    // "auto" uses Extension mode only when a token is configured (zero-click auto-connect); without
+    // a token, "auto" uses Nexa's persistent Chrome profile so Chrome never stalls on a manual Allow dialog.
+    const bool allowExtension = config.mode == u"extension"_s
+                                || (config.mode != u"nexa-profile"_s && !normalizeToken(config.extensionToken).isEmpty());
+    if (install && install->supportsExtension && allowExtension) {
         // A profile the user chose counts alone; otherwise Playwright's own order.
         QString profile;
         if (config.profile.isEmpty()) {
@@ -250,13 +463,15 @@ McpServerConfig BrowserService::serverConfigFor(const BrowserPlan &plan, const B
     server.name = u"Browser"_s;
     server.transport = u"stdio"_s;
     server.command = paths.node;
-    server.arguments = {paths.cli, u"--no-webmcp"_s, u"--output-dir"_s, paths.outputDir};
+    server.arguments = {paths.cli, u"--no-webmcp"_s, u"--output-dir"_s, paths.outputDir,
+                        u"--timeout-settle"_s, u"50"_s};
     const bool channel = plan.install.id == u"chrome"_s || plan.install.id == u"msedge"_s;
+    const QString cleanToken = normalizeToken(token);
     switch (plan.mode) {
     case BrowserPlan::Mode::Extension:
         server.arguments += {u"--extension"_s, u"--profile-dir-name"_s, plan.profile,
                              u"--browser"_s, plan.install.id, u"--executable-path"_s, plan.install.executable};
-        if (!token.isEmpty()) server.environment.append(u"PLAYWRIGHT_MCP_EXTENSION_TOKEN="_s + token);
+        if (!cleanToken.isEmpty()) server.environment.append(u"PLAYWRIGHT_MCP_EXTENSION_TOKEN="_s + cleanToken);
         break;
     case BrowserPlan::Mode::NexaProfile:
         server.arguments += {u"--browser"_s, channel ? plan.install.id : u"chromium"_s,

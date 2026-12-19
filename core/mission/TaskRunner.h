@@ -12,6 +12,7 @@
 #include <QObject>
 #include <QSet>
 
+#include <functional>
 #include <memory>
 
 namespace nexa {
@@ -43,22 +44,35 @@ public:
     // Hands the provider over (to the next task of a conversation); the runner is left without one.
     std::shared_ptr<IAiProvider> releaseProvider();
     void setMaxSteps(int steps) { agent_.setMaxSteps(steps); }
+    void setAutoContinue(bool enabled) { agent_.setAutoContinue(enabled); }
+    void setMaxContinuations(int count) { agent_.setMaxContinuations(count); }
     void setHiddenTools(const QSet<QString> &names, const QString &reason) { agent_.setHiddenTools(names, reason); }
     Conversation &conversation() { return conversation_; }
     const Conversation &conversation() const { return conversation_; }
     bool isRunning() const { return running_; }
     Metrics metrics() const { return metrics_; }
 
+    using PromptProvider = std::function<QString()>;
+
     // The user's request to the model; `text` as said (the [voice] mark is added for a spoken one).
     void start(const QString &systemPrompt, const QString &text, const QList<ImageAttachment> &images = {});
     // The fast path's tool for `text`; the model takes over when the tool cannot resolve it (NotFound) or the
     // match forwards its result (a screenshot to describe).
     void startFastPath(const QString &systemPrompt, const QString &text, const IntentMatch &match);
+    void startFastPath(PromptProvider systemPrompt, const QString &text, const IntentMatch &match);
+    // Multi-step fast-path or prefix-to-agent pipeline executed immediately at t=0ms via ToolExecutor,
+    // warming the AI provider in parallel when `agentTail` is non-empty and evaluating `systemPrompt`
+    // after pre-steps finish so AppContext and browserTarget are current.
+    void startPipeline(PromptProvider systemPrompt, const QString &text, QList<PipelineStep> steps,
+                       const QString &agentTail);
     // A reply with no tool and no model (a switch flipped): shown, spoken and remembered like any other.
     void answer(const QString &text, const QString &reply);
     void pause();                               // stops what runs; the conversation keeps everything so far
     void resume(const QString &systemPrompt);   // goes on from where it paused
     void stop();
+    // Live mid-run steering without cancelling the task. Returns false if the agent is not currently running.
+    bool steer(const QString &text, const QString &source = QStringLiteral("live-text"),
+               const QList<ImageAttachment> &images = {});
 
 signals:
     void stepStarted(int step);

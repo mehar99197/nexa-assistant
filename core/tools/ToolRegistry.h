@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QList>
+#include <QSet>
 #include <QString>
 
 #include <memory>
@@ -19,12 +20,14 @@ namespace nexa {
 // it, so the fast path can act on the user's own explicit request ("what's on my screen?").
 class ToolRegistry {
 public:
-    // Replaces an existing tool of the same name.
+    // Replaces an existing tool of the same name in O(1).
     void add(std::unique_ptr<ITool> tool);
     void remove(const QString &name);       // a connector's tools go when it does
     ITool *find(const QString &name) const;
     bool contains(const QString &name) const { return byName_.contains(name); }
-    QList<ToolSpec> specs() const;          // the tools offered to the model
+    QList<ToolSpec> specs() const;          // O(1) cached; the tools offered to the model
+    const QSet<QString> &offeredNames() const;
+    quint64 revision() const { return revision_; }
     void cancelAll();
 
     void withhold(const QString &name, const QString &reason);
@@ -33,9 +36,16 @@ public:
     QString withheldReason(const QString &name) const { return withheld_.value(name); }   // empty when offered
 
 private:
+    void ensureCache() const;
+
     std::vector<std::unique_ptr<ITool>> tools_;
     QHash<QString, ITool *> byName_;
+    QHash<QString, size_t> indexByName_;
     QHash<QString, QString> withheld_;     // name → why the model is not offered it now
+    quint64 revision_{1};
+    mutable QList<ToolSpec> cachedSpecs_;
+    mutable QSet<QString> cachedOfferedNames_;
+    mutable bool cacheDirty_{true};
 };
 
 } // namespace nexa

@@ -35,6 +35,12 @@ public:
 
     // Every application on the bus with its tree (one GetItems each, or a capped walk for a bridge without a cache).
     virtual void apps(std::function<void(Result<QList<AtspiApp>>)> done) = 0;
+    // Scope-aware application tree fetch: avoids fetching full trees of background apps when scope is "active"
+    // or names a specific app/window. Defaults to apps() for fakes and tests.
+    virtual void appsForScope(const QString &scope, std::function<void(Result<QList<AtspiApp>>)> done) {
+        Q_UNUSED(scope);
+        apps(std::move(done));
+    }
     // The words of the elements the outline shows; an element that answers nothing is simply absent.
     virtual void texts(const QList<TextRequest> &requests, std::function<void(QHash<atspi::NodeRef, QString>)> done) = 0;
     // A slice of one element's text, for screen_read.

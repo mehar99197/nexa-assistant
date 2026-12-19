@@ -5,9 +5,12 @@
 #include "system/browser/ChromeProfiles.h"
 
 #include <QJsonObject>
+#include <QList>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 
+#include <functional>
 #include <optional>
 
 namespace nexa {
@@ -64,6 +67,12 @@ public:
     QList<BrowserInstall> installs() const { return installs_; }
     PlaywrightInstaller *installer() const { return installer_; }
     bool toolsReady() const { return state_ == State::Ready; }
+    // True when browser automation is active and `appQuery` names a browser Playwright drives
+    // (Chrome, Edge, Chromium, Brave, or generic "browser" — never Firefox).
+    bool claimsBrowserApp(const QString &appQuery) const;
+    // Invokes `done(true)` immediately if Ready, reconnects/upgrades if Failed or extension was
+    // just installed, or queues until Ready/Failed without polling.
+    void ensureReady(std::function<void(bool)> done);
     // The status bar's words: "Chrome · Ahmad", "Nexa's Chrome profile", "installing…", "off".
     QString summary() const;
     // A sentence for Settings: what it is doing, or what went wrong and what to do.
@@ -73,6 +82,7 @@ public:
     QString targetPhrase() const;
 
     // Pure, public for the tests.
+    static QString normalizeToken(const QString &token);
     static BrowserPlan planFor(const BrowserConfig &config, const QList<BrowserInstall> &installs, bool chromiumInstalled);
     static McpServerConfig serverConfigFor(const BrowserPlan &plan, const BrowserPaths &paths, const QString &token);
     static std::optional<ToolSpec> shapeTool(const McpClient::Tool &tool, ToolSpec defaults, BrowserPlan::Mode mode);
@@ -86,8 +96,12 @@ signals:
 
 private:
     void setState(State state, const QString &detail);
+    void drainWaiters(bool ready);
+    void registerHelperTools();
+    void unregisterHelperTools();
     void start();
 
+    ToolRegistry *tools_{nullptr};
     PlaywrightInstaller *installer_;
     McpConnectors connectors_;
     BrowserConfig config_;
@@ -97,6 +111,9 @@ private:
     QString detail_;
     bool installTried_{false};
     bool fallbackNoticeGiven_{false};
+    bool autoReconnectTried_{false};
+    QList<std::function<void(bool)>> readyWaiters_;
+    QTimer readyTimeout_;
 };
 
 } // namespace nexa

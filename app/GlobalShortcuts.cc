@@ -414,8 +414,15 @@ void GlobalShortcuts::bind(QList<Shortcut> shortcuts) {
         }
         const int idNum = nextId++;
         if (!::RegisterHotKey(nullptr, idNum, mods | MOD_NOREPEAT, vk)) {
-            failedIds.append(shortcut.id);
-            continue;
+            // On Windows, Ctrl+Space is occasionally held by CJK IMEs or utilities; try Ctrl+Alt+L as fallback.
+            bool recovered = false;
+            if (shortcut.id == u"live_mode"_s && parseWinTrigger(u"CTRL+ALT+L"_s, &mods, &vk, &label)) {
+                recovered = ::RegisterHotKey(nullptr, idNum, mods | MOD_NOREPEAT, vk) != 0;
+            }
+            if (!recovered) {
+                failedIds.append(shortcut.id);
+                continue;
+            }
         }
         winHotkeys_.append(WinHotkey{idNum, shortcut.id, mods, vk, label, false});
         triggers_.insert(shortcut.id, label);

@@ -143,3 +143,94 @@ TEST_CASE("A model that takes no images gets the text twin of a picture tool on 
         CHECK(ran == QStringList{u"picture"_s});
     }
 }
+
+TEST_CASE("TaskRunner::startPipeline runs pure multi-step fast paths without calling the model or building systemPrompt") {
+    Rig rig;
+    QStringList order;
+    rig.registry.add(FunctionTool::sync(ToolSpec{u"step_a"_s, u"A"_s, {}}, [&order](const QJsonObject &) -> Result<ToolResult> {
+        order.append(u"step_a"_s);
+        return ToolResult{u"A ok"_s, std::nullopt};
+    }));
+    rig.registry.add(FunctionTool::sync(ToolSpec{u"step_b"_s, u"B"_s, {}}, [&order](const QJsonObject &) -> Result<ToolResult> {
+        order.append(u"step_b"_s);
+        return ToolResult{u"B ok"_s, std::nullopt};
+    }));
+
+    int promptBuilds = 0;
+    rig.runner.startPipeline(
+        [&promptBuilds] {
+            ++promptBuilds;
+            return u"system"_s;
+        },
+        u"do a and b"_s,
+        {PipelineStep{.primary = IntentMatch{.toolName = u"step_a"_s}},
+         PipelineStep{.primary = IntentMatch{.toolName = u"step_b"_s}}},
+        {});
+    REQUIRE(rig.waitDone());
+    CHECK(rig.finished == FinishReason::Stop);
+    CHECK(order == QStringList{u"step_a"_s, u"step_b"_s});
+    CHECK(rig.provider->requests.isEmpty());
+    CHECK(rig.provider->warmUpCalls == 0);
+    CHECK(promptBuilds == 0);
+}
+
+TEST_CASE("TaskRunner::startPipeline warms provider in parallel, supports fallback, and builds systemPrompt after pre-steps") {
+    Rig rig;
+    QStringList events;
+    bool browserConnected = false;
+
+    rig.registry.add(std::make_unique<FunctionTool>(
+        ToolSpec{u"browser_snapshot"_s, u"Snap"_s, {}, false},
+        [&](const QJsonObject &, ITool::Done done) {
+            // Provider warmUp() must have already been invoked before pre-step completes.
+            CHECK(rig.provider->warmUpCalls == 1);
+            events.append(u"browser_snapshot"_s);
+            browserConnected = true;
+            done(ToolResult{u"Page: Google Classroom — Assignment 1 due tomorrow"_s, std::nullopt});
+        }));
+    rig.registry.add(FunctionTool::sync(ToolSpec{u"fail_primary"_s, u"Fail"_s, {}},
+                                        [&](const QJsonObject &) -> Result<ToolResult> {
+                                            events.append(u"fail_primary"_s);
+                                            return Error{ErrorCode::Io, u"Extension denied"_s};
+                                        }));
+    rig.registry.add(FunctionTool::sync(ToolSpec{u"fallback_open"_s, u"Fallback"_s, {}},
+                                        [&](const QJsonObject &) -> Result<ToolResult> {
+                                            events.append(u"fallback_open"_s);
+                                            return ToolResult{u"Opened Chrome"_s, std::nullopt};
+                                        }));
+
+    SECTION("prefix-to-agent hands snapshot to model and evaluates systemPrompt post-step") {
+        rig.provider->script = {Reply{u"You have Assignment 1 due tomorrow."_s, {}, {}}};
+        bool promptSawConnected = false;
+        rig.runner.startPipeline(
+            [&] {
+                promptSawConnected = browserConnected;
+                return u"system-connected"_s;
+            },
+            u"openchrome and check assaignments"_s,
+            {PipelineStep{.primary = IntentMatch{.toolName = u"browser_snapshot"_s}}},
+            u"check assaignments"_s);
+        REQUIRE(rig.waitDone());
+        CHECK(rig.finished == FinishReason::Stop);
+        CHECK(promptSawConnected);
+        REQUIRE(rig.provider->requests.size() == 1);
+        CHECK(rig.provider->requests.first().messages.first().role == Role::System);
+        CHECK(rig.provider->requests.first().messages.first().text == u"system-connected"_s);
+        CHECK(rig.provider->requests.first().messages.last().text.contains(u"Assignment 1 due tomorrow"_s));
+    }
+
+    SECTION("primary failure runs step fallback before handing off to agent") {
+        rig.provider->script = {Reply{u"Opened Chrome directly."_s, {}, {}}};
+        rig.runner.startPipeline(
+            [] { return u"system"_s; },
+            u"openchrome and check assaignments"_s,
+            {PipelineStep{.primary = IntentMatch{.toolName = u"fail_primary"_s},
+                          .fallback = IntentMatch{.toolName = u"fallback_open"_s}}},
+            u"check assaignments"_s);
+        REQUIRE(rig.waitDone());
+        CHECK(rig.finished == FinishReason::Stop);
+        CHECK(events == QStringList{u"fail_primary"_s, u"fallback_open"_s});
+        REQUIRE(rig.provider->requests.size() == 1);
+        CHECK(rig.provider->requests.first().messages.last().text.contains(u"Opened Chrome"_s));
+    }
+}

@@ -7,7 +7,7 @@ namespace nexa {
 QStringList CloudVoices::voicesFor(const QString &model) {
     const QString name = model.toLower();
     // Groq's Orpheus voices (checked live once the account's terms are accepted).
-    if (name.contains(u"orpheus"_s) && name.contains(u"english"_s)) {
+    if ((name.contains(u"orpheus"_s) && name.contains(u"english"_s)) || name == u"nexa-tts"_s) {
         return {u"autumn"_s, u"diana"_s, u"hannah"_s, u"austin"_s, u"daniel"_s, u"troy"_s};
     }
     // OpenAI's voices.

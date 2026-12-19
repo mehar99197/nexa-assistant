@@ -41,10 +41,19 @@ TEST_CASE("LicenseToken: verifies valid assistant token and rejects forgeries", 
 
     const Entitlements ent = Entitlements::fromClaims(claims.plan, claims.features);
     CHECK(ent.nexaAi);
+    CHECK_FALSE(ent.nexaAiUnlimited);
     CHECK(ent.nexaAiMonthlyRequests == 1000);
     CHECK(ent.ownVoice);
     CHECK(ent.awayFromHome);
     CHECK(ent.seats == 5);
+
+    SECTION("parses server-signed nexaAiUnlimited entitlement") {
+        const Entitlements unlimited = Entitlements::fromClaims(
+            u"team"_s, QJsonObject{{u"nexaAi"_s, true}, {u"nexaAiUnlimited"_s, true}, {u"nexaAiMonthlyRequests"_s, 0}});
+        CHECK(unlimited.nexaAi);
+        CHECK(unlimited.nexaAiUnlimited);
+        CHECK(unlimited.nexaAiMonthlyRequests == 0);
+    }
 
     SECTION("rejects wrong product claim (NDM token cannot activate Assistant)") {
         const QString ndmToken = test::signAssistantJwt(u"pro"_s, device, now, now + 86400, features, u"ndm"_s);

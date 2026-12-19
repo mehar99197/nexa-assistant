@@ -2,6 +2,7 @@
 
 #include "core/mission/AgentRole.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -48,6 +49,38 @@ MissionSettingsPage::MissionSettingsPage(const Config &config, QWidget *parent) 
     note->setWordWrap(true);
     column->addWidget(note);
 
+    auto *completionBox = new QGroupBox(tr("Task completion & small-model recovery"), this);
+    auto *completionCol = new QVBoxLayout(completionBox);
+    auto *roundsRow = new QHBoxLayout;
+    maxToolRounds_ = new QSpinBox(completionBox);
+    maxToolRounds_->setObjectName(u"maxToolRounds"_s);
+    maxToolRounds_->setRange(1, AgentConfig::kMaxToolRounds);
+    maxToolRounds_->setValue(config.agent.maxToolRounds);
+    roundsRow->addWidget(new QLabel(tr("Allow up to"), completionBox));
+    roundsRow->addWidget(maxToolRounds_);
+    roundsRow->addWidget(new QLabel(tr("tool rounds per task before stopping."), completionBox));
+    roundsRow->addStretch();
+    completionCol->addLayout(roundsRow);
+
+    auto *recoverRow = new QHBoxLayout;
+    autoContinue_ = new QCheckBox(
+        tr("Auto-continue when a smaller model stops mid-task or outputs malformed tool calls (up to"),
+        completionBox);
+    autoContinue_->setObjectName(u"autoContinue"_s);
+    autoContinue_->setChecked(config.agent.autoContinue);
+    maxContinuations_ = new QSpinBox(completionBox);
+    maxContinuations_->setObjectName(u"maxContinuations"_s);
+    maxContinuations_->setRange(0, AgentConfig::kMaxContinuations);
+    maxContinuations_->setValue(config.agent.maxContinuations);
+    maxContinuations_->setEnabled(config.agent.autoContinue);
+    connect(autoContinue_, &QCheckBox::toggled, maxContinuations_, &QWidget::setEnabled);
+    recoverRow->addWidget(autoContinue_);
+    recoverRow->addWidget(maxContinuations_);
+    recoverRow->addWidget(new QLabel(tr("nudges per step)"), completionBox));
+    recoverRow->addStretch();
+    completionCol->addLayout(recoverRow);
+    column->addWidget(completionBox);
+
     auto *box = new QGroupBox(tr("The model each kind of agent works with"), this);
     auto *form = new QFormLayout(box);
     for (const AgentRole role : kAgentRoles) {
@@ -86,6 +119,13 @@ void MissionSettingsPage::store(MissionConfig &mission) const {
         if (!provider || !model || provider->currentData().toString().isEmpty()) continue;
         mission.roleModels.insert(roleKey(role), ModelChoice{provider->currentData().toString(), model->text().trimmed()});
     }
+}
+
+void MissionSettingsPage::store(MissionConfig &mission, AgentConfig &agent) const {
+    store(mission);
+    if (maxToolRounds_) agent.maxToolRounds = maxToolRounds_->value();
+    if (autoContinue_) agent.autoContinue = autoContinue_->isChecked();
+    if (maxContinuations_) agent.maxContinuations = maxContinuations_->value();
 }
 
 } // namespace nexa

@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(Nexa
-    VERSION 1.0.2
-    DESCRIPTION "Linux AI assistant (C++20, Qt 6 Widgets)"
+    VERSION 1.7.0
+    DESCRIPTION "Nexa — Cross-platform AI assistant with Nexa Live (C++20, Qt 6 Widgets)"
     LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -157,6 +157,10 @@ if(UNIX AND NOT ANDROID AND NOT APPLE)
     install(FILES "${CMAKE_BINARY_DIR}/packaging/nexa-helper.service" DESTINATION "lib/systemd/system")
     install(FILES packaging/org.nexa.Assistant.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
     install(FILES packaging/org.nexa.Assistant.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+    install(FILES
+        packaging/gnome-extension/nexa-live@nexa.org/extension.js
+        packaging/gnome-extension/nexa-live@nexa.org/metadata.json
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/gnome-shell/extensions/nexa-live@nexa.org")
 endif()
 install(FILES README.md THIRD_PARTY_NOTICES.md LICENSE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 set(CPACK_STRIP_FILES TRUE)

@@ -11,6 +11,7 @@
 #include <QDBusMessage>
 #include <QDBusMetaType>
 #include <QDBusVariant>
+#include <QSet>
 #elif defined(Q_OS_WIN)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -38,6 +39,7 @@ using atspi::NodeRef;
 using atspi::WireRef;
 
 constexpr int kCallTimeoutMs = 2000;
+constexpr int kProbeTimeoutMs = 250;
 constexpr int kWalkCap = 600;
 constexpr int kWalkDepth = 48;
 constexpr QLatin1StringView kRegistry{"org.a11y.atspi.Registry"};
@@ -52,16 +54,34 @@ constexpr QLatin1StringView kAction{"org.a11y.atspi.Action"};
 constexpr QLatin1StringView kComponent{"org.a11y.atspi.Component"};
 constexpr QLatin1StringView kProperties{"org.freedesktop.DBus.Properties"};
 
+const QSet<QString> &shellApps() {
+    static const QSet<QString> apps{u"gnome-shell"_s,
+                                    u"gjs"_s,
+                                    u"ibus-extension-gtk3"_s,
+                                    u"ibus-x11"_s,
+                                    u"xdg-desktop-portal-gtk"_s,
+                                    u"xdg-desktop-portal-gnome"_s,
+                                    u"at-spi2-registryd"_s,
+                                    u"mutter-x11-frames"_s,
+                                    u"easyeffects"_s};
+    return apps;
+}
+
+bool isWindowRole(uint role) {
+    using atspi::Role;
+    return role == uint(Role::Frame) || role == uint(Role::Window) || role == uint(Role::Dialog);
+}
+
 QDBusMessage call(const QDBusConnection &bus, const QString &service, const QString &path, QLatin1StringView interface,
-                  const QString &method, const QVariantList &arguments = {}) {
+                  const QString &method, const QVariantList &arguments = {}, int timeoutMs = kCallTimeoutMs) {
     QDBusMessage message = QDBusMessage::createMethodCall(service, path, QString(interface), method);
     message.setArguments(arguments);
-    return bus.call(message, QDBus::Block, kCallTimeoutMs);
+    return bus.call(message, QDBus::Block, timeoutMs);
 }
 
 QDBusMessage call(const QDBusConnection &bus, const NodeRef &ref, QLatin1StringView interface, const QString &method,
-                  const QVariantList &arguments = {}) {
-    return call(bus, ref.bus, ref.path, interface, method, arguments);
+                  const QVariantList &arguments = {}, int timeoutMs = kCallTimeoutMs) {
+    return call(bus, ref.bus, ref.path, interface, method, arguments, timeoutMs);
 }
 
 // The error a reply means for the model: an element that is gone, an application that hangs, or the rest.
@@ -78,8 +98,9 @@ Error errorOf(const QDBusMessage &reply, const QString &what) {
     return Error{ErrorCode::Io, u"%1: %2"_s.arg(what, reply.errorMessage().isEmpty() ? name : reply.errorMessage())};
 }
 
-Result<QVariant> readProperty(const QDBusConnection &bus, const NodeRef &ref, QLatin1StringView interface, const QString &name) {
-    const QDBusMessage reply = call(bus, ref, kProperties, u"Get"_s, {QString(interface), name});
+Result<QVariant> readProperty(const QDBusConnection &bus, const NodeRef &ref, QLatin1StringView interface, const QString &name,
+                              int timeoutMs = kCallTimeoutMs) {
+    const QDBusMessage reply = call(bus, ref, kProperties, u"Get"_s, {QString(interface), name}, timeoutMs);
     if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) return errorOf(reply, u"Reading "_s + name);
     return reply.arguments().first().value<QDBusVariant>().variant();
 }
@@ -127,38 +148,123 @@ void walk(const QDBusConnection &bus, const WireRef &ref, QList<atspi::Node> &ou
     }
 }
 
-Result<QList<AtspiApp>> fetchApps(const QString &connectionName) {
+void fetchAppTree(const QDBusConnection &bus, const WireRef &child, AtspiApp &app) {
+    const NodeRef root{child.bus, child.path.path()};
+    if (const Result<QVariant> toolkit = readProperty(bus, root, kApplication, u"ToolkitName"_s, kProbeTimeoutMs)) {
+        app.toolkit = toolkit.value().toString();
+    }
+    const QDBusMessage cache = call(bus, child.bus, QString(kCachePath), kCache, u"GetItems"_s);
+    bool cached = false;
+    if (cache.type() == QDBusMessage::ReplyMessage && !cache.arguments().isEmpty()) {
+        const QVariant items = cache.arguments().first();
+        if (items.canConvert<QDBusArgument>()) {
+            const Result<QList<atspi::Node>> nodes = atspi::decodeCacheItems(items.value<QDBusArgument>(), cache.signature());
+            if (nodes) {
+                app.nodes = nodes.value();
+                cached = true;
+            } else {
+                qCDebug(lcApp) << "a11y:" << app.name << nodes.error().message;
+            }
+        }
+    }
+    if (!cached) walk(bus, child, app.nodes, 0);
+}
+
+QList<atspi::Node> probeTopWindows(const QDBusConnection &bus, const WireRef &child, bool *hasActiveOut,
+                                   bool *hasVisibleOut) {
+    QList<atspi::Node> windows;
+    const NodeRef appRoot{child.bus, child.path.path()};
+    const QDBusMessage reply = call(bus, appRoot, kAccessible, u"GetChildren"_s, {}, kProbeTimeoutMs);
+    if (reply.type() != QDBusMessage::ReplyMessage) return windows;
+    const QList<WireRef> topChildren = demarshal<QList<WireRef>>(reply.arguments().value(0));
+    int index = 0;
+    for (const WireRef &winRef : topChildren) {
+        atspi::Node node;
+        node.ref = NodeRef{winRef.bus, winRef.path.path()};
+        node.parent = NodeRef{child.bus, QString(kRootPath)};
+        node.indexInParent = index++;
+        if (const Result<QVariant> name = readProperty(bus, node.ref, kAccessible, u"Name"_s, kProbeTimeoutMs)) {
+            node.name = name.value().toString();
+        }
+        if (const QDBusMessage role = call(bus, node.ref, kAccessible, u"GetRole"_s, {}, kProbeTimeoutMs);
+            role.type() == QDBusMessage::ReplyMessage) {
+            node.role = role.arguments().value(0).toUInt();
+        }
+        if (const QDBusMessage state = call(bus, node.ref, kAccessible, u"GetState"_s, {}, kProbeTimeoutMs);
+            state.type() == QDBusMessage::ReplyMessage) {
+            const QList<uint> words = demarshal<QList<uint>>(state.arguments().value(0));
+            for (qsizetype i = 0; i < std::min<qsizetype>(words.size(), 2); ++i) {
+                node.states |= quint64(words.at(i)) << (32 * i);
+            }
+        }
+        if (isWindowRole(node.role) && node.has(atspi::State::Showing) && node.has(atspi::State::Visible)
+            && !node.has(atspi::State::Iconified)) {
+            if (hasVisibleOut) *hasVisibleOut = true;
+            if (node.has(atspi::State::Active) && hasActiveOut) *hasActiveOut = true;
+        }
+        windows.append(std::move(node));
+    }
+    return windows;
+}
+
+Result<QList<AtspiApp>> fetchApps(const QString &connectionName, const QString &scope) {
     const QDBusConnection bus(connectionName);
     const QDBusMessage reply = call(bus, QString(kRegistry), QString(kRootPath), kAccessible, u"GetChildren"_s);
     if (reply.type() != QDBusMessage::ReplyMessage) return errorOf(reply, u"Listing the applications on the accessibility bus"_s);
     const QList<WireRef> children = demarshal<QList<WireRef>>(reply.arguments().value(0));
-    QList<AtspiApp> apps;
-    for (const WireRef &child : children) {
+
+    const QString normScope = scope.trimmed().toLower();
+    const bool allScope = normScope == u"all"_s;
+    const bool activeOnly = normScope.isEmpty() || normScope == u"active"_s;
+
+    struct Candidate {
+        WireRef wire;
         AtspiApp app;
-        app.bus = child.bus;
+        bool hasActive{false};
+        bool hasVisible{false};
+        bool matchesWord{false};
+    };
+
+    QList<Candidate> candidates;
+    candidates.reserve(children.size());
+    bool anyActive = false;
+
+    for (const WireRef &child : children) {
         const NodeRef root{child.bus, child.path.path()};
-        if (const Result<QVariant> name = readProperty(bus, root, kAccessible, u"Name"_s)) {
-            app.name = name.value().toString();
-        } else {
-            continue;       // an application that is gone or hangs: not on the screen for us
+        const Result<QVariant> name = readProperty(bus, root, kAccessible, u"Name"_s, kProbeTimeoutMs);
+        if (!name) continue;        // an application that is gone or hangs: not on the screen for us
+        const QString appName = name.value().toString();
+        if (appName.isEmpty() || appName == u"nexa-assistant"_s || appName == u"nexa"_s || shellApps().contains(appName)) {
+            continue;
         }
-        if (const Result<QVariant> toolkit = readProperty(bus, root, kApplication, u"ToolkitName"_s)) app.toolkit = toolkit.value().toString();
-        const QDBusMessage cache = call(bus, child.bus, QString(kCachePath), kCache, u"GetItems"_s);
-        bool cached = false;
-        if (cache.type() == QDBusMessage::ReplyMessage && !cache.arguments().isEmpty()) {
-            const QVariant items = cache.arguments().first();
-            if (items.canConvert<QDBusArgument>()) {
-                const Result<QList<atspi::Node>> nodes = atspi::decodeCacheItems(items.value<QDBusArgument>(), cache.signature());
-                if (nodes) {
-                    app.nodes = nodes.value();
-                    cached = true;
-                } else {
-                    qCDebug(lcApp) << "a11y:" << app.name << nodes.error().message;
-                }
+        Candidate cand;
+        cand.wire = child;
+        cand.app.bus = child.bus;
+        cand.app.name = appName;
+        if (!allScope) {
+            cand.app.nodes = probeTopWindows(bus, child, &cand.hasActive, &cand.hasVisible);
+            if (cand.hasActive) anyActive = true;
+            if (!activeOnly) {
+                cand.matchesWord = appName.toLower().contains(normScope)
+                                   || std::any_of(cand.app.nodes.cbegin(), cand.app.nodes.cend(),
+                                                  [&normScope](const atspi::Node &w) {
+                                                      return w.name.toLower().contains(normScope);
+                                                  });
             }
         }
-        if (!cached) walk(bus, child, app.nodes, 0);
-        apps.append(app);
+        candidates.append(std::move(cand));
+    }
+
+    QList<AtspiApp> apps;
+    apps.reserve(candidates.size());
+    for (Candidate &cand : candidates) {
+        const bool needFull = allScope
+                              || (activeOnly ? (anyActive ? cand.hasActive : cand.hasVisible) : cand.matchesWord);
+        if (needFull) {
+            cand.app.nodes.clear();
+            fetchAppTree(bus, cand.wire, cand.app);
+        }
+        apps.append(std::move(cand.app));
     }
     return apps;
 }
@@ -219,8 +325,12 @@ void AtspiScreenReader::run(std::function<T()> job, std::function<void(T)> done)
 }
 
 void AtspiScreenReader::apps(std::function<void(Result<QList<AtspiApp>>)> done) {
+    appsForScope(u"all"_s, std::move(done));
+}
+
+void AtspiScreenReader::appsForScope(const QString &scope, std::function<void(Result<QList<AtspiApp>>)> done) {
     const QString name = bus_ ? bus_->connectionName() : QString();
-    run<Result<QList<AtspiApp>>>([name] { return fetchApps(name); }, std::move(done));
+    run<Result<QList<AtspiApp>>>([name, scope] { return fetchApps(name, scope); }, std::move(done));
 }
 
 void AtspiScreenReader::texts(const QList<TextRequest> &requests, std::function<void(QHash<atspi::NodeRef, QString>)> done) {
@@ -714,6 +824,147 @@ atspi::Node buildNode(IUIAutomationElement *elem, HWND topHwnd, const QString &b
     return node;
 }
 
+ComPtr<IUIAutomationCacheRequest> buildCacheRequest(IUIAutomation *automation) {
+    ComPtr<IUIAutomationCacheRequest> req;
+    if (FAILED(automation->CreateCacheRequest(req.put())) || !req) return {};
+    static constexpr PROPERTYID kProps[] = {
+        UIA_RuntimeIdPropertyId,
+        UIA_NamePropertyId,
+        UIA_HelpTextPropertyId,
+        UIA_IsPasswordPropertyId,
+        UIA_ControlTypePropertyId,
+        UIA_IsOffscreenPropertyId,
+        UIA_IsEnabledPropertyId,
+        UIA_IsKeyboardFocusablePropertyId,
+        UIA_HasKeyboardFocusPropertyId,
+        UIA_IsInvokePatternAvailablePropertyId,
+        UIA_IsTogglePatternAvailablePropertyId,
+        UIA_IsSelectionItemPatternAvailablePropertyId,
+        UIA_IsExpandCollapsePatternAvailablePropertyId,
+        UIA_IsTextPatternAvailablePropertyId,
+        UIA_IsValuePatternAvailablePropertyId,
+        UIA_ValueIsReadOnlyPropertyId,
+        UIA_ToggleToggleStatePropertyId,
+        UIA_ExpandCollapseExpandCollapseStatePropertyId,
+        UIA_SelectionItemIsSelectedPropertyId,
+    };
+    for (const PROPERTYID prop : kProps) req->AddProperty(prop);
+    req->put_TreeScope(static_cast<TreeScope>(TreeScope_Element | TreeScope_Children));
+    ComPtr<IUIAutomationCondition> controlView;
+    if (SUCCEEDED(automation->get_ControlViewCondition(controlView.put())) && controlView) {
+        req->put_TreeFilter(controlView.ptr);
+    }
+    return req;
+}
+
+bool cachedBoolProp(IUIAutomationElement *elem, PROPERTYID prop, bool fallback = false) {
+    VariantGuard v;
+    if (SUCCEEDED(elem->GetCachedPropertyValue(prop, &v.var)) && v.var.vt == VT_BOOL) {
+        return v.var.boolVal != VARIANT_FALSE;
+    }
+    return fallback;
+}
+
+atspi::Node buildNodeCached(IUIAutomationElement *elem, HWND topHwnd, const QString &busId, const QString &parentPath,
+                            int indexInParent, bool isWindow, bool isForeground) {
+    atspi::Node node;
+    QString rtKey;
+    VariantGuard rtVar;
+    if (SUCCEEDED(elem->GetCachedPropertyValue(UIA_RuntimeIdPropertyId, &rtVar.var))
+        && (rtVar.var.vt == (VT_ARRAY | VT_I4)) && rtVar.var.parray) {
+        rtKey = runtimeIdKey(rtVar.var.parray);
+    }
+    if (rtKey.isEmpty()) rtKey = u"idx%1"_s.arg(indexInParent);
+    node.ref = atspi::NodeRef{busId, encodeWinPath(topHwnd, rtKey)};
+    node.parent = atspi::NodeRef{busId, parentPath};
+    node.indexInParent = indexInParent;
+
+    BstrGuard nameBstr;
+    if (SUCCEEDED(elem->get_CachedName(&nameBstr.value))) node.name = nameBstr.toQString();
+    BstrGuard helpBstr;
+    if (SUCCEEDED(elem->get_CachedHelpText(&helpBstr.value))) node.description = helpBstr.toQString();
+
+    const bool isPwd = cachedBoolProp(elem, UIA_IsPasswordPropertyId, false);
+    CONTROLTYPEID ct = UIA_CustomControlTypeId;
+    elem->get_CachedControlType(&ct);
+    node.role = isWindow ? static_cast<uint>(atspi::Role::Frame) : mapControlType(ct, isPwd);
+
+    const bool offscreen = cachedBoolProp(elem, UIA_IsOffscreenPropertyId, false);
+    if (!offscreen || isWindow) {
+        setBit(node.states, atspi::State::Showing);
+        setBit(node.states, atspi::State::Visible);
+    }
+    if (isWindow && isForeground) setBit(node.states, atspi::State::Active);
+    if (cachedBoolProp(elem, UIA_IsEnabledPropertyId, true)) {
+        setBit(node.states, atspi::State::Enabled);
+        setBit(node.states, atspi::State::Sensitive);
+    }
+    if (cachedBoolProp(elem, UIA_IsKeyboardFocusablePropertyId, false)) setBit(node.states, atspi::State::Focusable);
+    if (cachedBoolProp(elem, UIA_HasKeyboardFocusPropertyId, false)) setBit(node.states, atspi::State::Focused);
+
+    const bool hasInvoke = cachedBoolProp(elem, UIA_IsInvokePatternAvailablePropertyId, false);
+    const bool hasToggle = cachedBoolProp(elem, UIA_IsTogglePatternAvailablePropertyId, false);
+    const bool hasSelect = cachedBoolProp(elem, UIA_IsSelectionItemPatternAvailablePropertyId, false);
+    const bool hasExpand = cachedBoolProp(elem, UIA_IsExpandCollapsePatternAvailablePropertyId, false);
+    if (hasInvoke || hasToggle || hasSelect || hasExpand) node.interfaces.append(u"org.a11y.atspi.Action"_s);
+
+    const bool hasText = cachedBoolProp(elem, UIA_IsTextPatternAvailablePropertyId, false);
+    const bool hasValue = cachedBoolProp(elem, UIA_IsValuePatternAvailablePropertyId, false);
+    if (hasText || hasValue) node.interfaces.append(u"org.a11y.atspi.Text"_s);
+    if (hasValue && !cachedBoolProp(elem, UIA_ValueIsReadOnlyPropertyId, true)
+        && (ct == UIA_EditControlTypeId || ct == UIA_DocumentControlTypeId || ct == UIA_ComboBoxControlTypeId)) {
+        setBit(node.states, atspi::State::Editable);
+        node.interfaces.append(u"org.a11y.atspi.EditableText"_s);
+    }
+    if (hasToggle) {
+        setBit(node.states, atspi::State::Checkable);
+        VariantGuard ts;
+        if (SUCCEEDED(elem->GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId, &ts.var))
+            && ts.var.vt == VT_I4 && ts.var.lVal == ToggleState_On) {
+            setBit(node.states, atspi::State::Checked);
+        }
+    }
+    if (hasExpand) {
+        VariantGuard ecs;
+        if (SUCCEEDED(elem->GetCachedPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId, &ecs.var))
+            && ecs.var.vt == VT_I4 && ecs.var.lVal != ExpandCollapseState_LeafNode) {
+            setBit(node.states, atspi::State::Expandable);
+            if (ecs.var.lVal == ExpandCollapseState_Expanded) setBit(node.states, atspi::State::Expanded);
+            else setBit(node.states, atspi::State::Collapsed);
+        }
+    }
+    if (hasSelect) {
+        setBit(node.states, atspi::State::Selectable);
+        if (cachedBoolProp(elem, UIA_SelectionItemIsSelectedPropertyId, false)) {
+            setBit(node.states, atspi::State::Selected);
+        }
+    }
+    return node;
+}
+
+void walkUiaSubtreeCached(IUIAutomationCacheRequest *cacheReq, IUIAutomationElement *cachedParent, HWND topHwnd,
+                          const QString &busId, const QString &parentPath, QList<atspi::Node> &out, int depth,
+                          int maxNodes) {
+    if (depth > kWalkDepth || out.size() >= maxNodes) return;
+    ComPtr<IUIAutomationElementArray> children;
+    if (FAILED(cachedParent->GetCachedChildren(children.put())) || !children) return;
+    int count = 0;
+    if (FAILED(children->get_Length(&count))) return;
+    for (int i = 0; i < count && out.size() < maxNodes; ++i) {
+        ComPtr<IUIAutomationElement> child;
+        if (FAILED(children->GetElement(i, child.put())) || !child) continue;
+        atspi::Node node = buildNodeCached(child.ptr, topHwnd, busId, parentPath, i, false, false);
+        const QString myPath = node.ref.path;
+        out.append(std::move(node));
+        if (depth < kWalkDepth && out.size() < maxNodes) {
+            ComPtr<IUIAutomationElement> refreshed;
+            if (SUCCEEDED(child->BuildUpdatedCache(cacheReq, refreshed.put())) && refreshed) {
+                walkUiaSubtreeCached(cacheReq, refreshed.ptr, topHwnd, busId, myPath, out, depth + 1, maxNodes);
+            }
+        }
+    }
+}
+
 void walkUiaSubtree(IUIAutomationTreeWalker *walker, IUIAutomationElement *parentElem, HWND topHwnd,
                     const QString &busId, const QString &parentPath, QList<atspi::Node> &out, int depth, int maxNodes) {
     if (depth > kWalkDepth || out.size() >= maxNodes) return;
@@ -762,7 +1013,11 @@ void AtspiScreenReader::run(std::function<T()> job, std::function<void(T)> done)
 }
 
 void AtspiScreenReader::apps(std::function<void(Result<QList<AtspiApp>>)> done) {
-    run<Result<QList<AtspiApp>>>([]() -> Result<QList<AtspiApp>> {
+    appsForScope(u"all"_s, std::move(done));
+}
+
+void AtspiScreenReader::appsForScope(const QString &scope, std::function<void(Result<QList<AtspiApp>>)> done) {
+    run<Result<QList<AtspiApp>>>([scope]() -> Result<QList<AtspiApp>> {
         ComScope com;
         if (!com.usable()) return Error{ErrorCode::NotSupported, u"Windows COM unavailable."_s};
         const Result<ComPtr<IUIAutomation>> automation = createAutomation();
@@ -776,6 +1031,11 @@ void AtspiScreenReader::apps(std::function<void(Result<QList<AtspiApp>>)> done) 
         if (FAILED(automation.value()->get_ControlViewWalker(walker.put())) || !walker) {
             return Error{ErrorCode::Io, u"Cannot create UI Automation walker."_s};
         }
+        ComPtr<IUIAutomationCacheRequest> cacheReq = buildCacheRequest(automation.value().ptr);
+
+        const QString normScope = scope.trimmed().toLower();
+        const bool allScope = normScope == u"all"_s;
+        const bool activeOnly = normScope.isEmpty() || normScope == u"active"_s;
 
         const DWORD selfPid = ::GetCurrentProcessId();
         const HWND fgHwnd = ::GetForegroundWindow();
@@ -812,13 +1072,19 @@ void AtspiScreenReader::apps(std::function<void(Result<QList<AtspiApp>>)> done) 
                 atspi::Node winNode =
                     buildNode(win.ptr, hwnd, busId, QString(kRootPath), winIndex++, true, isActive);
                 const QString winPath = winNode.ref.path;
+                const bool needFull = allScope
+                                      || (activeOnly ? (fgHwnd == nullptr || isActive)
+                                                     : (app.name.toLower().contains(normScope)
+                                                        || winNode.name.toLower().contains(normScope)));
                 QList<atspi::Node> nodes;
                 nodes.append(std::move(winNode));
-                if (isActive) {
-                    walkUiaSubtree(walker.ptr, win.ptr, hwnd, busId, winPath, nodes, 1, kWalkCap);
-                } else {
-                    // Add shallow immediate children so background frames with content are kept cleanly.
-                    walkUiaSubtree(walker.ptr, win.ptr, hwnd, busId, winPath, nodes, kWalkDepth - 1, 16);
+                if (needFull) {
+                    ComPtr<IUIAutomationElement> cachedWin;
+                    if (cacheReq && SUCCEEDED(win->BuildUpdatedCache(cacheReq.ptr, cachedWin.put())) && cachedWin) {
+                        walkUiaSubtreeCached(cacheReq.ptr, cachedWin.ptr, hwnd, busId, winPath, nodes, 1, kWalkCap);
+                    } else {
+                        walkUiaSubtree(walker.ptr, win.ptr, hwnd, busId, winPath, nodes, 1, kWalkCap);
+                    }
                 }
                 app.nodes.append(std::move(nodes));
             }
@@ -984,6 +1250,10 @@ QString AtspiScreenReader::unavailableReason() const {
 }
 
 void AtspiScreenReader::apps(std::function<void(Result<QList<AtspiApp>>)> done) {
+    done(Error{ErrorCode::NotSupported, unavailableReason()});
+}
+
+void AtspiScreenReader::appsForScope(const QString &, std::function<void(Result<QList<AtspiApp>>)> done) {
     done(Error{ErrorCode::NotSupported, unavailableReason()});
 }
 

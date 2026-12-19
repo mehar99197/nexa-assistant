@@ -44,6 +44,7 @@ signals:
     void cancelRequested();
     void unlockRequested();
     void answered(quint64 id, bool allow);
+    void liveActionRequested(const QString &action, const QString &arg, quint64 id, bool allow);
     void closed();
 
 private:

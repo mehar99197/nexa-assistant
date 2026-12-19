@@ -30,6 +30,17 @@ public:
     void warmUp() override;
 
     void setVolume(double volume) { player_.setVolume(volume); }
+    // Optional dedicated synthesizer for Urdu/Arabic script sentences (e.g. Piper ur_PK-fasih-medium)
+    // so Urdu replies bypass English-only cloud/local TTS and never trigger English cloud 502 cooldowns.
+    void setUrduSynthesizer(std::unique_ptr<ISpeechSynthesizer> synth);
+    [[nodiscard]] static bool isUrduText(const QString &text);
+
+    // Process-wide synthesizer cooldown shared across rebuilds and TtsFileRenderer so an HTTP 502/5xx
+    // cloud TTS outage does not stall every sentence or every 5-minute token refresh.
+    static bool isSynthesizerCoolingDown(const QString &name);
+    static void noteSynthesizerFailure(const QString &name, const Error &error);
+    static void noteSynthesizerSuccess(const QString &name);
+    static void clearCooldownsForTesting();
 
 private:
     struct Sentence {
@@ -41,13 +52,19 @@ private:
 
     void requestAhead();
     void request(quint64 id, size_t link);
+    void requestUrdu(quint64 id);
     void deliver(quint64 id, size_t link, Result<PcmAudio> clip);
+    void deliverUrdu(quint64 id, Result<PcmAudio> clip);
     void playReady();
     void checkDone();
     size_t firstUsableLink(size_t from) const;
+    bool shouldUseUrdu(const QString &text) const;
 
     std::vector<std::unique_ptr<ISpeechSynthesizer>> chain_;
     std::vector<QDeadlineTimer> skipUntil_;
+    std::vector<bool> linkVerified_;
+    std::unique_ptr<ISpeechSynthesizer> urduSynth_;
+    QDeadlineTimer urduSkipUntil_;
     std::deque<Sentence> sentences_;    // not yet handed to the player
     PcmPlayer player_;
     quint64 nextId_{0};

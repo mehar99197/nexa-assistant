@@ -1,5 +1,8 @@
 #include "app/AppController.h"
 #include "app/GlobalShortcuts.h"
+#include "app/LiveHudBar.h"
+#include "app/LiveModeController.h"
+#include "app/LiveOverlayWindow.h"
 #include "app/MainWindow.h"
 #include "app/PhoneLink.h"
 #include "app/RemoteAccess.h"
@@ -12,6 +15,7 @@
 #include "core/account/UpdateChecker.h"
 #include "core/agent/AppContext.h"
 #include "core/Logging.h"
+#include "core/ai/GeminiLiveSession.h"
 #include "core/ai/ProgramLookup.h"
 #include "core/ai/ProviderRegistry.h"
 #include "core/audit/AuditLog.h"
@@ -54,17 +58,23 @@
 #include "system/input/WinInputLock.h"
 #include "system/input/IInputBackend.h"
 #include "system/input/InputBackendSelector.h"
+#include "system/input/MouseTakeoverGuard.h"
 #include "system/input/RemoteDesktopSession.h"
 #include "system/files/FileAccess.h"
 #include "system/info/SystemInfo.h"
 #include "system/media/MprisController.h"
 #include "system/a11y/AtspiBus.h"
 #include "system/a11y/AtspiScreenReader.h"
+#include "system/a11y/FastActionTools.h"
+#include "system/a11y/OverlayTools.h"
 #include "system/a11y/ScreenTools.h"
 #include "system/screen/ScreenAwake.h"
 #include "system/setup/AssetDownloader.h"
 #include "system/setup/EngineAssets.h"
 #include "system/screen/ScreenCapture.h"
+#include "system/screen/ScreenStream.h"
+#include "system/camera/CameraCapture.h"
+#include "system/camera/CameraTools.h"
 #include "core/mcp/McpConnectors.h"
 #include "ui/NexaDesigns.h"
 #include "ui/NexaTheme.h"
@@ -77,9 +87,11 @@
 #include "voice/capture/RecordedAudioInput.h"
 #include "voice/listen/SpeakerGate.h"
 #include "voice/pipeline/VoicePipeline.h"
+#include "voice/tts/LiveAudioPlayer.h"
 #include "voice/wake/SherpaRuntime.h"
 
 
+#include <QAction>
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFile>
@@ -89,6 +101,8 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMessageBox>
+#include <QPointer>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #ifdef Q_OS_WIN
 #include <QSet>
@@ -240,7 +254,7 @@ bool programExists(const QString &program) {
     return !findProgram(trimmed).isEmpty();
 #else
     if (program.contains(u'/')) return QFileInfo(program).isExecutable();
-    return !QStandardPaths::findExecutable(program).isEmpty();
+    return !findProgram(program).isEmpty();
 #endif
 }
 
@@ -479,13 +493,34 @@ int main(int argc, char *argv[]) {
     // The app the user is in — the one Nexa opened last for them — so the request after goes to
     // the right place: a command into the terminal, a document into LibreOffice.
     AppContext appContext;
-    const auto appOpened = [&appContext](const OpenedApp &app) { appContext.noteOpened(app); };
+    QPointer<BrowserService> browserPtr;
+    const auto appOpened = [&appContext, &browserPtr](const OpenedApp &app) {
+        appContext.noteOpened(app);
+        if (browserPtr && browserPtr->state() == BrowserService::State::Failed
+            && browserPtr->claimsBrowserApp(app.name)) {
+            browserPtr->ensureReady({});
+        }
+    };
+    ScreenStream screenStream;
+    screenStream.setPortalFallback(&screen);
+    screenStream.setRemoteDesktopSession(&remoteDesktop);
+
+    // Nexa Live subsystems — strictly OFF at startup (zero capture, zero overlay, zero mic until summoned).
+    MouseTakeoverGuard takeoverGuard;
+    LiveAudioPlayer liveAudioPlayer;
+    LiveOverlayWindow liveOverlay;
+    LiveHudBar liveHud;
+    AudioCapture liveMic;
+    QPointer<LiveModeController> liveControllerPtr;
+
     registerSystemTools(tools, SystemServices{.commands = &commands,
                                               .apps = &apps,
                                               .audio = &audio,
                                               .media = &media,
                                               .files = &files,
                                               .screen = &screen,
+                                              .screenStream = &screenStream,
+                                              .takeoverGuard = &takeoverGuard,
                                               .rootCommands = &rootCommands,
                                               .input = [&input] { return input.current(); },
                                               .appOpened = appOpened,
@@ -501,6 +536,80 @@ int main(int argc, char *argv[]) {
     registerScreenTools(tools, ScreenServices{.reader = &screenReader,
                                               .input = [&input] { return input.current(); },
                                               .allowed = [&screenGate] { return screenGate && screenGate->isScreenShared(); }});
+
+    auto lastDragStart = std::make_shared<QPoint>();
+    registerFastActionTools(
+        tools,
+        FastActionDeps{
+            .input = [&input] { return input.current(); },
+            .screenStream = &screenStream,
+            .screenReader = &screenReader,
+            .takeoverGuard = &takeoverGuard,
+            .allowed = [&screenGate, &liveControllerPtr] {
+                return screenGate && screenGate->isScreenShared()
+                       && (!liveControllerPtr || !liveControllerPtr->isActive()
+                           || liveControllerPtr->state().inputToolsAllowed());
+            },
+            .onVisualFeedback = [&liveOverlay, &screenStream, lastDragStart](QPoint screenPos, const QString &kind) {
+                QSize refSize = liveOverlay.overlayScreenSize();
+                if (const auto frame = screenStream.latestFrame(); frame && frame->realSize.isValid()) {
+                    refSize = frame->realSize;
+                }
+                if (kind == u"drag_start"_s) {
+                    *lastDragStart = screenPos;
+                    liveOverlay.moveAiCursor(screenPos, refSize, u"Drag"_s);
+                } else if (kind == u"drag_end"_s) {
+                    liveOverlay.moveAiCursor(screenPos, refSize, u"Drop"_s);
+                    liveOverlay.showDragTrail(*lastDragStart, screenPos, refSize);
+                } else if (kind == u"move"_s || kind == u"hover"_s || kind == u"scroll"_s) {
+                    liveOverlay.moveAiCursor(screenPos, refSize, kind == u"scroll"_s ? u"Scroll"_s : QString());
+                } else if (kind == u"multi_click"_s) {
+                    liveOverlay.showClickRipple(screenPos, refSize);
+                } else {
+                    liveOverlay.moveAiCursor(screenPos, refSize,
+                                             kind == u"double_click"_s ? u"Double-click"_s
+                                             : kind == u"right_click"_s ? u"Right-click"_s
+                                                                        : u"Click"_s);
+                    liveOverlay.showClickRipple(screenPos, refSize);
+                }
+            },
+            .onMultiCursor = [&liveOverlay, &screenStream](int index, QPoint screenPos, const QString &label) {
+                QSize refSize = liveOverlay.overlayScreenSize();
+                if (const auto frame = screenStream.latestFrame(); frame && frame->realSize.isValid()) {
+                    refSize = frame->realSize;
+                }
+                liveOverlay.showMultiCursor(index, screenPos, refSize, label);
+            },
+            .actionSpeed = [&screenGate] {
+                return screenGate ? screenGate->config().live.actionSpeed : u"balanced"_s;
+            },
+            .parkUserCursor = [&screenGate] {
+                return screenGate ? screenGate->config().live.parkUserCursor : false;
+            },
+        });
+    registerOverlayTools(
+        tools, &liveOverlay,
+        [&screenGate] { return screenGate && screenGate->isScreenShared(); },
+        [&liveControllerPtr](const LastGuidedTarget &target) {
+            if (liveControllerPtr) liveControllerPtr->noteGuidedTarget(target);
+        },
+        [&screenStream]() -> QSize {
+            if (const auto frame = screenStream.latestFrame(); frame && frame->imageSize.isValid()) {
+                return frame->imageSize;
+            }
+            return {};
+        });
+    panic.addHandler([&screenStream, &takeoverGuard, &liveAudioPlayer, &liveOverlay] {
+        screenStream.stop();
+        takeoverGuard.stopWatching();
+        liveAudioPlayer.flush();
+        liveOverlay.clearAll();
+    });
+
+    // Opt-in single-frame camera snapshots (withheld by AppController whenever Share camera is off).
+    CameraCapture cameraCapture;
+    registerCameraTools(tools, &cameraCapture);
+    panic.addHandler([&cameraCapture] { cameraCapture.cancel(); });
 
     // Voice: microphone → recognition → requests; replies → speech (backends built by AppController).
     // With --hear, recordings stand in for the microphone.
@@ -532,6 +641,7 @@ int main(int argc, char *argv[]) {
     // browser_navigate, browser_snapshot, …: text, so they work for a model that cannot see.
     PlaywrightInstaller playwright;
     BrowserService browser(&tools, &http, &playwright);
+    browserPtr = &browser;
     browser.apply(config.browser);
 
     // What Nexa remembers about the user, and the skills the model may load (Settings → Memory,
@@ -577,6 +687,8 @@ int main(int argc, char *argv[]) {
                     .memory = &memory,
                     .skills = &skills,
                     .browserTarget = [&browser] { return browser.targetPhrase(); },
+                    .claimsBrowserApp = [&browser](const QString &app) { return browser.claimsBrowserApp(app); },
+                    .ensureBrowserReady = [&browser](std::function<void(bool)> done) { browser.ensureReady(std::move(done)); },
                     .inputLock = &inputLock,
                     .account = &account},
         std::move(config), SystemInfo::summary());
@@ -780,10 +892,142 @@ int main(int argc, char *argv[]) {
             return true;
         });
     }
-    shortcuts.bind({
-        {u"talk"_s, QObject::tr("Talk to Nexa (hold to speak)"), u"CTRL+ALT+space"_s},
-        {u"panic"_s, QObject::tr("Stop everything Nexa is doing"), u"CTRL+ALT+Escape"_s},
+    // Nexa Live Mode coordinator: strictly OFF at startup; summoned via Ctrl+Space, toolbar Live pill, or voice.
+    const auto liveApprovalSummary = [](const ConfirmRequest &request) -> QString {
+        for (const QString &key : {u"command"_s, u"path"_s, u"to"_s, u"url"_s, u"target"_s, u"label"_s, u"text"_s}) {
+            const QString val = request.arguments.value(key).toString().simplified();
+            if (!val.isEmpty()) return val.size() > 96 ? val.left(95) + u"…"_s : val;
+        }
+        return summarize(request.question, 96);
+    };
+    LiveModeController liveController(
+        LiveModeDeps{
+            .app = &controller,
+            .voice = &voice,
+            .screenStream = &screenStream,
+            .takeoverGuard = &takeoverGuard,
+            .overlay = &liveOverlay,
+            .hud = &liveHud,
+            .createLiveSession = []() -> std::unique_ptr<ILiveSession> {
+                return std::make_unique<GeminiLiveSession>();
+            },
+            .audioPlayer = &liveAudioPlayer,
+            .onMainWindowToggle = [&window](bool collapsed) {
+                if (collapsed) {
+                    window.hide();
+                } else {
+                    window.show();
+                    window.raise();
+                    window.activateWindow();
+                }
+            },
+            .onGuideInputWithhold = [&controller](bool withheld) { controller.withholdDesktopInputTools(withheld); },
+            .onSmartSafeguardsChanged = [&controller](bool on) { controller.setLiveSafeguards(on); },
+            .onSteerUniversal = [&controller](const QString &text) {
+                controller.steerActiveTask(text, u"live-text"_s);
+            },
+            .tools = &tools,
+            .executor = &executor,
+            .audioInput = &liveMic,
+        });
+    liveControllerPtr = &liveController;
+    remoteBridge.setLiveCollaborators(&liveController, &screenStream, &liveOverlay);
+    const auto pushRemoteLiveState = [&remote, &remoteBridge] {
+        remote.onLiveStateChanged(remoteBridge.liveState());
+    };
+    QObject::connect(&liveController, &LiveModeController::stateChanged, &remote, pushRemoteLiveState);
+    QObject::connect(&liveController, &LiveModeController::activeChanged, &remote, [pushRemoteLiveState, &remote](bool active) {
+        pushRemoteLiveState();
+        if (!active) remote.onLiveOverlayChanged({});
     });
+    QObject::connect(&liveController, &LiveModeController::liveReplyCompleted, &remote, &RemoteServer::onLiveReplySpeak);
+    QObject::connect(&screenStream, &IScreenStream::frameReady, &remote,
+                     [&remote, &liveController](const ScreenFrame &frame) {
+                         if (!liveController.isActive() || frame.jpeg.isEmpty()) return;
+                         remote.onLiveFrameReady(frame.sequence, frame.imageSize.width(), frame.imageSize.height(),
+                                                 frame.realSize.width(), frame.realSize.height());
+                     });
+    QObject::connect(&liveOverlay, &LiveOverlayWindow::sceneJsonChanged, &remote,
+                     [&remote, &liveController](const QString &json) {
+                         if (!liveController.isActive() && !json.isEmpty()) return;
+                         remote.onLiveOverlayChanged(json);
+                     });
+    const auto detachLiveHooks = qScopeGuard([&executor, &controller, &remoteBridge] {
+        remoteBridge.setLiveCollaborators(nullptr, nullptr, nullptr);
+        executor.setLiveConfirmer({});
+        controller.setVoiceInterceptor({});
+    });
+    liveController.applyTheme(window.theme());
+    QObject::connect(&window, &MainWindow::visualChanged, &liveController,
+                     [&window, &liveController] { liveController.applyTheme(window.theme()); });
+    QObject::connect(&window, &MainWindow::liveModeRequested, &liveController, &LiveModeController::toggle);
+    QObject::connect(&liveController, &LiveModeController::activeChanged, &window,
+                     [&window, &controller, &executor, &liveController, liveApprovalSummary](bool active) {
+                         window.setLiveModeActive(active);
+                         controller.setLiveModeActive(active);
+                         if (active) {
+                             executor.setLiveConfirmer(
+                                 [&liveController, liveApprovalSummary](const ConfirmRequest &request,
+                                                                        std::function<void(bool)> answer) {
+                                     liveController.presentApproval(request.id, request.tool,
+                                                                    liveApprovalSummary(request), request.risk,
+                                                                    std::move(answer));
+                                 },
+                                 false);
+                         } else {
+                             executor.setLiveConfirmer({});
+                         }
+                     });
+    QObject::connect(&controller, &AppController::liveModeRequested, &liveController,
+                     [&liveController](bool active) {
+                         if (active) {
+                             liveController.enter();
+                         } else {
+                             liveController.exit();
+                         }
+                     });
+    QObject::connect(&controller, &AppController::liveActionModeRequested, &liveController,
+                     [&liveController](const QString &mode, bool actOnGuidedTarget) {
+                         if (actOnGuidedTarget) {
+                             liveController.doItForMe();
+                         } else if (mode == u"guide"_s) {
+                             if (liveController.isActive()) {
+                                 liveController.setMode(LiveModeKind::Guide);
+                             } else {
+                                 liveController.enter(LiveModeKind::Guide);
+                             }
+                         } else {
+                             if (liveController.isActive()) {
+                                 liveController.setMode(LiveModeKind::Act);
+                             } else {
+                                 liveController.enter(LiveModeKind::Act);
+                             }
+                         }
+                     });
+    controller.setVoiceInterceptor([&liveController](const QString &text) {
+        if (!liveController.isActive()) return false;
+        // When Gemini Live owns raw 16 kHz mic PCM, ignore duplicate VoicePipeline wake hits.
+        if (liveController.engine() == LiveEngineKind::GeminiLive) return true;
+        return liveController.handleVoiceUtterance(text);
+    });
+    auto *liveShortcut = new QAction(&window);
+    liveShortcut->setShortcut(QKeySequence(u"Ctrl+Space"_s));
+    QObject::connect(liveShortcut, &QAction::triggered, &liveController, &LiveModeController::toggle);
+    window.addAction(liveShortcut);
+    QObject::connect(&shortcuts, &GlobalShortcuts::pressed, &liveController, [&liveController](const QString &id) {
+        if (id == u"live_mode"_s) liveController.toggle();
+    });
+
+    const bool scriptedRun = parser.isSet(askOption) || parser.isSet(screenshotOption)
+        || parser.isSet(settingsShotsOption) || parser.isSet(hearOption) || parser.isSet(newInstanceOption)
+        || parser.isSet(voiceFileOption) || parser.isSet(sayOption);
+    if (!scriptedRun) {
+        shortcuts.bind({
+            {u"talk"_s, QObject::tr("Talk to Nexa (hold to speak)"), u"CTRL+ALT+space"_s},
+            {u"live_mode"_s, QObject::tr("Toggle Nexa Live Mode"), u"CTRL+space"_s},
+            {u"panic"_s, QObject::tr("Stop everything Nexa is doing"), u"CTRL+ALT+Escape"_s},
+        });
+    }
 
     if (!startupWarning.isEmpty()) QMessageBox::warning(&window, QObject::tr("Nexa settings"), startupWarning);
     if (parser.isSet(hardcoreOption)) window.setHardcore(true, false);
@@ -792,9 +1036,6 @@ int main(int argc, char *argv[]) {
 
     // Speech models on first start: fetch any missing offline models in the background once, unless disabled
     // in Settings → Voice or this is a scripted/screenshot/test run.
-    const bool scriptedRun = parser.isSet(askOption) || parser.isSet(screenshotOption)
-        || parser.isSet(settingsShotsOption) || parser.isSet(hearOption) || parser.isSet(newInstanceOption)
-        || parser.isSet(voiceFileOption) || parser.isSet(sayOption);
     auto autoDownloadStarted = std::make_shared<bool>(false);
     const auto startMissingModels = [&assets, autoDownloadStarted] {
         if (*autoDownloadStarted || assets.isRunning()) return;

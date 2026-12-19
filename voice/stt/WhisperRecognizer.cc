@@ -1,6 +1,7 @@
 #include "voice/stt/WhisperRecognizer.h"
 
 #include "core/Logging.h"
+#include "voice/stt/CloudRecognizer.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -46,7 +47,11 @@ int threadCount() {
 class WhisperWorker : public QObject {
 public:
     WhisperWorker(QString modelPath, QString language)
-        : modelPath_(std::move(modelPath)), language_(language.isEmpty() ? QByteArray("auto") : language.toLatin1()) {}
+        : modelPath_(std::move(modelPath)),
+          language_([&language]() {
+              const QString iso = CloudRecognizer::isoLanguageCode(language);
+              return iso.isEmpty() ? QByteArray("auto") : iso.toLatin1();
+          }()) {}
     ~WhisperWorker() override { unload(); }
 
     Result<void> load() {

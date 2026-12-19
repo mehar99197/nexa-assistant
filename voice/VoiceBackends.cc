@@ -129,6 +129,25 @@ QString VoiceBackends::piperVoicePath(const QString &name) {
     return {};
 }
 
+QString VoiceBackends::urduPiperVoice() {
+    const QStringList voices = piperVoices();
+    for (const QString &v : voices) {
+        if (v.startsWith(u"ur_PK"_s, Qt::CaseInsensitive)) return v;
+    }
+    for (const QString &v : voices) {
+        if (v.startsWith(u"ur_"_s, Qt::CaseInsensitive) || v.startsWith(u"ur-"_s, Qt::CaseInsensitive)) return v;
+    }
+    return {};
+}
+
+std::unique_ptr<ISpeechSynthesizer> VoiceBackends::createUrduSynthesizer(const VoiceConfig &voice) {
+    const QString urduVoice = urduPiperVoice();
+    if (urduVoice.isEmpty() || !QFileInfo(piperBinary()).isExecutable()) return nullptr;
+    const QString path = piperVoicePath(urduVoice);
+    if (path.isEmpty()) return nullptr;
+    return std::make_unique<PiperSynthesizer>(piperBinary(), path, voice.ttsRate);
+}
+
 bool VoiceBackends::whisperBuilt() {
 #ifdef NEXA_HAVE_WHISPER
     return true;
@@ -245,7 +264,17 @@ Result<std::unique_ptr<ITextToSpeech>> VoiceBackends::createTextToSpeech(const C
 
     QStringList problems;
     std::vector<std::unique_ptr<ISpeechSynthesizer>> chain = createSynthesizers(config, http, &problems, sherpa);
-    if (!chain.empty()) return std::unique_ptr<ITextToSpeech>(std::make_unique<SynthesizedSpeech>(std::move(chain)));
+    if (!chain.empty()) {
+        auto speech = std::make_unique<SynthesizedSpeech>(std::move(chain));
+        // Attach installed Pakistani Urdu Piper voice so Urdu script sentences speak naturally in
+        // Urdu while English stays on the primary cloud/English voice (avoiding duplicate Piper if
+        // the chain's sole/first link is already that exact Urdu voice).
+        if (std::unique_ptr<ISpeechSynthesizer> urdu = createUrduSynthesizer(voice)) {
+            const bool alreadyPrimary = speech->name().startsWith(urdu->name());
+            if (!alreadyPrimary) speech->setUrduSynthesizer(std::move(urdu));
+        }
+        return std::unique_ptr<ITextToSpeech>(std::move(speech));
+    }
     if (backend != u"cloud"_s && backend != u"piper"_s) {
         return std::unique_ptr<ITextToSpeech>(std::make_unique<SpeechdTtsBackend>(voice.speechdVoice, voice.ttsRate));
     }
@@ -284,12 +313,36 @@ std::vector<std::unique_ptr<ISpeechSynthesizer>> VoiceBackends::createSynthesize
             problems.append(u"no provider has a speech model"_s);
         }
     }
-    if (automatic || backend == u"piper"_s) {
+    // When cloud TTS is chosen and configured, still append installed local Piper behind it as a
+    // silent failover so a cloud HTTP 502 / outage never leaves Nexa mute.
+    const bool cloudFailoverToPiper = (backend == u"cloud"_s && !chain.empty());
+    if (automatic || backend == u"piper"_s || cloudFailoverToPiper) {
         const QStringList voices = piperVoices();
-        const QString name = voices.contains(voice.piperVoice) ? voice.piperVoice : voices.value(0);
+        QString name;
+        if (voices.contains(voice.piperVoice)) {
+            name = voice.piperVoice;
+        } else {
+            // Default primary Piper voice prefers English / non-Urdu so installing an Urdu voice
+            // keeps English fallback clean while Urdu routes to the dedicated Urdu synthesizer.
+            for (const QString &v : voices) {
+                if (v.startsWith(u"en_"_s, Qt::CaseInsensitive)) {
+                    name = v;
+                    break;
+                }
+            }
+            if (name.isEmpty()) {
+                for (const QString &v : voices) {
+                    if (!v.startsWith(u"ur_"_s, Qt::CaseInsensitive) && !v.startsWith(u"ur-"_s, Qt::CaseInsensitive)) {
+                        name = v;
+                        break;
+                    }
+                }
+            }
+            if (name.isEmpty()) name = voices.value(0);
+        }
         if (QFileInfo(piperBinary()).isExecutable() && !name.isEmpty()) {
             chain.push_back(std::make_unique<PiperSynthesizer>(piperBinary(), piperVoicePath(name), voice.ttsRate));
-        } else {
+        } else if (!cloudFailoverToPiper) {
 #ifdef Q_OS_WIN
             problems.append(u"Piper voice is not installed — download the speech models in Settings → Voice"_s);
 #else

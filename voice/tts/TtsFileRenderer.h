@@ -26,7 +26,8 @@ public:
     explicit TtsFileRenderer(std::vector<std::unique_ptr<ISpeechSynthesizer>> chain, QObject *parent = nullptr);
     ~TtsFileRenderer() override;
 
-    bool isEmpty() const { return chain_.empty(); }
+    bool isEmpty() const { return chain_.empty() && !urduSynth_; }
+    void setUrduSynthesizer(std::unique_ptr<ISpeechSynthesizer> synth);
     void render(const QString &text, Done done);
     void cancel();
 
@@ -38,6 +39,7 @@ private:
     void tryLink(size_t link, const QString &text, Done done, QStringList problems);
 
     std::vector<std::unique_ptr<ISpeechSynthesizer>> chain_;
+    std::unique_ptr<ISpeechSynthesizer> urduSynth_;
 };
 
 } // namespace nexa

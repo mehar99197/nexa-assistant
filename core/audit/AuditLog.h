@@ -35,6 +35,7 @@ public:
 
 private:
     QString path_;
+    mutable QString ensuredDir_;
 };
 
 } // namespace nexa

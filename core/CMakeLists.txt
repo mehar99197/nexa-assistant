@@ -34,7 +34,10 @@ add_library(nexa_core STATIC
     ai/ChatRequest.h ai/ChatRequest.cc
     ai/ChatStream.h ai/ChatStream.cc
     ai/GeminiProvider.h ai/GeminiProvider.cc
+    ai/GeminiLiveProtocol.h ai/GeminiLiveProtocol.cc
+    ai/GeminiLiveSession.h ai/GeminiLiveSession.cc
     ai/IAiProvider.h
+    ai/ILiveSession.h
     ai/ToolCallAccumulator.h ai/ToolCallAccumulator.cc
     ai/TranscriptWriter.h ai/TranscriptWriter.cc
     ai/TurnLedger.h ai/TurnLedger.cc
@@ -49,7 +52,9 @@ add_library(nexa_core STATIC
     agent/Agent.h agent/Agent.cc
     agent/AppContext.h agent/AppContext.cc
     agent/Attachments.h agent/Attachments.cc
+    agent/CompletionGuard.h agent/CompletionGuard.cc
     agent/Conversation.h agent/Conversation.cc
+    agent/Persona.h agent/Persona.cc
     agent/VoicePrompt.h agent/VoicePrompt.cc
     mission/ActivityFeed.h mission/ActivityFeed.cc
     mission/AgentRole.h mission/AgentRole.cc
@@ -70,6 +75,10 @@ add_library(nexa_core STATIC
     intent/MissionIntents.h intent/MissionIntents.cc
     intent/PcIntents.h intent/PcIntents.cc
     intent/PhoneIntents.h intent/PhoneIntents.cc
+    live/LiveSafety.h live/LiveSafety.cc
+    live/LiveSessionState.h live/LiveSessionState.cc
+    live/LiveVoiceControl.h live/LiveVoiceControl.cc
+    live/SteeringQueue.h live/SteeringQueue.cc
     memory/MemoryStore.h memory/MemoryStore.cc
     memory/MemoryTools.h memory/MemoryTools.cc
     mcp/McpClient.h mcp/McpClient.cc
@@ -104,6 +113,7 @@ target_link_libraries(nexa_core
     PUBLIC
         Qt6::Core
         Qt6::Network
+        Qt6::WebSockets
     PRIVATE
         nexa_options
 )

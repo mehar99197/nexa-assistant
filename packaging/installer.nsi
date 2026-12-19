@@ -2,7 +2,7 @@
 !include "x64.nsh"
 
 !ifndef NEXA_VERSION
-  !define NEXA_VERSION "1.0.2"
+  !define NEXA_VERSION "1.7.0"
 !endif
 !ifndef DIST_DIR
   !define DIST_DIR "dist"

@@ -6,7 +6,13 @@
 
 #include <QHash>
 #include <QMetaObject>
+#include <QPoint>
+#include <QPointer>
+#include <QTimer>
 
+#include <algorithm>
+#include <cmath>
+#include <memory>
 #include <vector>
 
 using namespace Qt::StringLiterals;
@@ -234,12 +240,14 @@ void WinInputBackend::mouseMove(int dx, int dy, Done done) {
 
 void WinInputBackend::mouseMoveAbs(int x, int y, int screenWidth, int screenHeight, Done done) {
 #ifdef Q_OS_WIN
-    const int w = std::max(1, screenWidth > 0 ? screenWidth : GetSystemMetrics(SM_CXVIRTUALSCREEN));
-    const int h = std::max(1, screenHeight > 0 ? screenHeight : GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    const int w = std::max(1, screenWidth > 0 ? screenWidth : GetSystemMetrics(SM_CXSCREEN));
+    const int h = std::max(1, screenHeight > 0 ? screenHeight : GetSystemMetrics(SM_CYSCREEN));
+    const int cx = std::clamp(x, 0, std::max(0, w - 1));
+    const int cy = std::clamp(y, 0, std::max(0, h - 1));
     INPUT in{};
     in.type = INPUT_MOUSE;
-    in.mi.dx = LONG((double(x) * 65535.0) / double(std::max(1, w - 1)));
-    in.mi.dy = LONG((double(y) * 65535.0) / double(std::max(1, h - 1)));
+    in.mi.dx = LONG(std::lround((double(cx) * 65535.0) / double(std::max(1, w - 1))));
+    in.mi.dy = LONG(std::lround((double(cy) * 65535.0) / double(std::max(1, h - 1))));
     in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
     SendInput(1, &in, sizeof(INPUT));
     done(QString());
@@ -264,20 +272,40 @@ void WinInputBackend::mouseClick(int button, int count, Done done) {
         upFlag = MOUSEEVENTF_MIDDLEUP;
     }
     const int clicks = std::clamp(count, 1, 3);
-    std::vector<INPUT> inputs;
-    inputs.reserve(size_t(clicks) * 2);
-    for (int i = 0; i < clicks; ++i) {
-        INPUT down{};
-        down.type = INPUT_MOUSE;
-        down.mi.dwFlags = downFlag;
-        INPUT up{};
-        up.type = INPUT_MOUSE;
-        up.mi.dwFlags = upFlag;
-        inputs.push_back(down);
-        inputs.push_back(up);
+    const auto sendOne = [downFlag, upFlag]() {
+        INPUT pair[2]{};
+        pair[0].type = INPUT_MOUSE;
+        pair[0].mi.dwFlags = downFlag;
+        pair[1].type = INPUT_MOUSE;
+        pair[1].mi.dwFlags = upFlag;
+        SendInput(2, pair, sizeof(INPUT));
+    };
+    if (clicks == 1) {
+        sendOne();
+        done(QString());
+        return;
     }
-    SendInput(UINT(inputs.size()), inputs.data(), sizeof(INPUT));
-    done(QString());
+    // Space double/triple clicks slightly so Chromium, Electron, and Win32 controls never coalesce them.
+    auto donePtr = std::make_shared<Done>(std::move(done));
+    const QPointer<WinInputBackend> self(this);
+    auto nextClick = std::make_shared<std::function<void(int)>>();
+    const std::weak_ptr<std::function<void(int)>> weakNext(nextClick);
+    *nextClick = [self, sendOne, clicks, donePtr, weakNext](int idx) {
+        if (!self) {
+            if (*donePtr) (*donePtr)(Error{ErrorCode::Cancelled, u"Input backend closed during click."_s});
+            return;
+        }
+        sendOne();
+        if (idx + 1 >= clicks) {
+            if (*donePtr) (*donePtr)(QString());
+            return;
+        }
+        auto keep = weakNext.lock();
+        QTimer::singleShot(35, self.data(), [next = idx + 1, keep = std::move(keep)] {
+            if (keep && *keep) (*keep)(next);
+        });
+    };
+    (*nextClick)(0);
 #else
     Q_UNUSED(button);
     Q_UNUSED(count);
@@ -307,6 +335,118 @@ void WinInputBackend::mouseScroll(int dx, int dy, Done done) {
 #else
     Q_UNUSED(dx);
     Q_UNUSED(dy);
+    done(Error{ErrorCode::NotSupported, u"WinInputBackend is only available on Windows."_s});
+#endif
+}
+
+void WinInputBackend::mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight, int button,
+                                Done done) {
+#ifdef Q_OS_WIN
+    // Primary-monitor absolute coordinates matching mouseMoveAbs and ScreenStream (QGuiApplication::primaryScreen()).
+    const int w = std::max(1, screenWidth > 0 ? screenWidth : GetSystemMetrics(SM_CXSCREEN));
+    const int h = std::max(1, screenHeight > 0 ? screenHeight : GetSystemMetrics(SM_CYSCREEN));
+    const auto toAbsX = [w](int x) {
+        const int clamped = std::clamp(x, 0, std::max(0, w - 1));
+        return LONG(std::lround((double(clamped) * 65535.0) / double(std::max(1, w - 1))));
+    };
+    const auto toAbsY = [h](int y) {
+        const int clamped = std::clamp(y, 0, std::max(0, h - 1));
+        return LONG(std::lround((double(clamped) * 65535.0) / double(std::max(1, h - 1))));
+    };
+
+    DWORD downFlag = MOUSEEVENTF_LEFTDOWN;
+    DWORD upFlag = MOUSEEVENTF_LEFTUP;
+    if (button == 2) {
+        downFlag = MOUSEEVENTF_RIGHTDOWN;
+        upFlag = MOUSEEVENTF_RIGHTUP;
+    } else if (button == 3) {
+        downFlag = MOUSEEVENTF_MIDDLEDOWN;
+        upFlag = MOUSEEVENTF_MIDDLEUP;
+    }
+
+    struct DragState {
+        QList<QPoint> points;
+        DWORD downFlag{MOUSEEVENTF_LEFTDOWN};
+        DWORD upFlag{MOUSEEVENTF_LEFTUP};
+        Done done;
+    };
+    auto state = std::make_shared<DragState>();
+    state->downFlag = downFlag;
+    state->upFlag = upFlag;
+    state->done = std::move(done);
+
+    constexpr int kSteps = 6;
+    const int steps = (fromX == toX && fromY == toY) ? 1 : kSteps;
+    state->points.reserve(steps);
+    for (int i = 1; i <= steps; ++i) {
+        state->points.append(QPoint(fromX + (toX - fromX) * i / steps, fromY + (toY - fromY) * i / steps));
+    }
+
+    // 1. Move to drag start immediately.
+    INPUT startMove{};
+    startMove.type = INPUT_MOUSE;
+    startMove.mi.dx = toAbsX(fromX);
+    startMove.mi.dy = toAbsY(fromY);
+    startMove.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    SendInput(1, &startMove, sizeof(INPUT));
+
+    // 2. Pace button down, interpolated motion, and release across short ticks so Electron, Chrome,
+    //    Explorer, and canvas apps reliably process the drag gesture (matching Linux behavior).
+    const QPointer<WinInputBackend> self(this);
+    auto stepMove = std::make_shared<std::function<void(qsizetype)>>();
+    const std::weak_ptr<std::function<void(qsizetype)>> weakStep(stepMove);
+    *stepMove = [self, state, toAbsX, toAbsY, weakStep](qsizetype idx) {
+        if (!self) {
+            INPUT rel{};
+            rel.type = INPUT_MOUSE;
+            rel.mi.dwFlags = state->upFlag;
+            SendInput(1, &rel, sizeof(INPUT));
+            if (state->done) state->done(Error{ErrorCode::Cancelled, u"Input backend closed during drag."_s});
+            return;
+        }
+        if (idx >= state->points.size()) {
+            INPUT rel{};
+            rel.type = INPUT_MOUSE;
+            rel.mi.dwFlags = state->upFlag;
+            SendInput(1, &rel, sizeof(INPUT));
+            if (state->done) state->done(QString());
+            return;
+        }
+        const QPoint pt = state->points.at(idx);
+        INPUT mv{};
+        mv.type = INPUT_MOUSE;
+        mv.mi.dx = toAbsX(pt.x());
+        mv.mi.dy = toAbsY(pt.y());
+        mv.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        SendInput(1, &mv, sizeof(INPUT));
+
+        auto keep = weakStep.lock();
+        QTimer::singleShot(16, self.data(), [next = idx + 1, keep = std::move(keep)] {
+            if (keep && *keep) (*keep)(next);
+        });
+    };
+
+    QTimer::singleShot(25, this, [self, state, stepMove] {
+        if (!self) {
+            if (state->done) state->done(Error{ErrorCode::Cancelled, u"Input backend closed during drag."_s});
+            return;
+        }
+        INPUT press{};
+        press.type = INPUT_MOUSE;
+        press.mi.dwFlags = state->downFlag;
+        SendInput(1, &press, sizeof(INPUT));
+        QTimer::singleShot(16, self.data(), [stepMove] {
+            if (stepMove && *stepMove) (*stepMove)(0);
+        });
+    });
+#else
+    Q_UNUSED(fromX);
+    Q_UNUSED(fromY);
+    Q_UNUSED(toX);
+    Q_UNUSED(toY);
+    Q_UNUSED(screenWidth);
+    Q_UNUSED(screenHeight);
+    Q_UNUSED(button);
     done(Error{ErrorCode::NotSupported, u"WinInputBackend is only available on Windows."_s});
 #endif
 }

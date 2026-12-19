@@ -76,6 +76,62 @@ std::optional<ThemeStyle> decodeTheme(const QJsonValue &val) {
     return s;
 }
 
+QJsonObject encodeLiveState(const LiveState &s) {
+    QJsonObject obj{
+        {u"active"_s, s.active},
+        {u"phase"_s, s.phase},
+        {u"mode"_s, s.mode},
+        {u"engine"_s, s.engine},
+        {u"engineLabel"_s, s.engineLabel},
+        {u"inputMode"_s, s.inputMode},
+        {u"micMuted"_s, s.micMuted},
+        {u"ticker"_s, s.ticker},
+        {u"paused"_s, s.paused},
+        {u"pauseReason"_s, s.pauseReason},
+        {u"guidedAvailable"_s, s.guidedAvailable},
+        {u"guidedLabel"_s, s.guidedLabel},
+        {u"geminiAvailable"_s, s.geminiAvailable},
+    };
+    if (s.approvalId > 0) {
+        obj.insert(u"approvalId"_s, qint64(s.approvalId));
+        obj.insert(u"approvalTool"_s, s.approvalTool);
+        obj.insert(u"approvalSummary"_s, s.approvalSummary);
+        obj.insert(u"approvalRisk"_s, s.approvalRisk);
+    }
+    return obj;
+}
+
+LiveState decodeLiveState(const QJsonObject &o) {
+    LiveState s;
+    s.active = o.value(u"active"_s).toBool();
+    s.phase = o.value(u"phase"_s).toString();
+    s.mode = o.value(u"mode"_s).toString();
+    s.engine = o.value(u"engine"_s).toString();
+    s.engineLabel = o.value(u"engineLabel"_s).toString();
+    s.inputMode = o.value(u"inputMode"_s).toString();
+    s.micMuted = o.value(u"micMuted"_s).toBool();
+    s.ticker = o.value(u"ticker"_s).toString();
+    s.paused = o.value(u"paused"_s).toBool();
+    s.pauseReason = o.value(u"pauseReason"_s).toString();
+    s.guidedAvailable = o.value(u"guidedAvailable"_s).toBool();
+    s.guidedLabel = o.value(u"guidedLabel"_s).toString();
+    s.geminiAvailable = o.value(u"geminiAvailable"_s).toBool();
+    s.approvalId = quint64(std::max<qint64>(0, o.value(u"approvalId"_s).toInteger()));
+    s.approvalTool = o.value(u"approvalTool"_s).toString();
+    s.approvalSummary = o.value(u"approvalSummary"_s).toString();
+    s.approvalRisk = o.value(u"approvalRisk"_s).toString();
+    return s;
+}
+
+bool isKnownLiveAction(const QString &action) {
+    static const QHash<QString, bool> allowed{
+        {u"enter"_s, true},     {u"exit"_s, true},       {u"mode"_s, true},      {u"engine"_s, true},
+        {u"steer"_s, true},     {u"pause"_s, true},      {u"resume"_s, true},    {u"stop"_s, true},
+        {u"do_it"_s, true},     {u"answer"_s, true},     {u"input_mode"_s, true}, {u"mic_mute"_s, true},
+    };
+    return allowed.contains(action);
+}
+
 } // namespace
 
 std::optional<ClientMessage> decode(QByteArrayView frame) {
@@ -111,6 +167,24 @@ std::optional<ClientMessage> decode(QByteArrayView frame) {
         parsed.type = ClientMessage::Type::Answer;
         parsed.id = quint64(number);
         parsed.allow = allow.toBool();
+    } else if (type == u"live_action") {
+        const QString action = object.value(u"action"_s).toString().trimmed().toLower();
+        if (!isKnownLiveAction(action)) return std::nullopt;
+        parsed.type = ClientMessage::Type::LiveAction;
+        parsed.action = action;
+        parsed.arg = object.value(u"arg"_s).toString().trimmed();
+        if (action == u"steer" && parsed.arg.isEmpty()) return std::nullopt;
+        if (action == u"answer") {
+            const QJsonValue id = object.value(u"id"_s);
+            const QJsonValue allow = object.value(u"allow"_s);
+            if (!id.isDouble() || !allow.isBool()) return std::nullopt;
+            const double number = id.toDouble();
+            if (number < 1 || number > 9.0e15 || number != std::floor(number)) return std::nullopt;
+            parsed.id = quint64(number);
+            parsed.allow = allow.toBool();
+        } else if (action == u"mic_mute") {
+            parsed.allow = object.value(u"allow"_s).toBool();
+        }
     } else {
         return std::nullopt;
     }
@@ -194,6 +268,22 @@ QByteArray settled(quint64 id, bool allowed) {
     return message(u"settled"_s, {{u"id"_s, qint64(id)}, {u"allow"_s, allowed}});
 }
 
+QByteArray liveState(const LiveState &state) {
+    return message(u"live_state"_s, encodeLiveState(state));
+}
+
+QByteArray liveFrame(quint64 seq, int width, int height, int realWidth, int realHeight) {
+    return message(u"live_frame"_s, {{u"seq"_s, qint64(seq)},
+                                     {u"w"_s, width},
+                                     {u"h"_s, height},
+                                     {u"realW"_s, realWidth},
+                                     {u"realH"_s, realHeight}});
+}
+
+QByteArray liveOverlay(const QString &sceneJson) {
+    return message(u"live_overlay"_s, {{u"scene"_s, sceneJson}});
+}
+
 std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     QJsonParseError error{};
     const QJsonDocument document = QJsonDocument::fromJson(frame.toByteArray(), &error);
@@ -202,12 +292,13 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
 
     using Type = ServerMessage::Type;
     static const QHash<QString, Type> types{
-        {u"welcome"_s, Type::Welcome},   {u"accepted"_s, Type::Accepted}, {u"delta"_s, Type::Delta},
-        {u"step"_s, Type::Step},         {u"finished"_s, Type::Finished}, {u"failed"_s, Type::Failed},
-        {u"transcript"_s, Type::Transcript}, {u"speech"_s, Type::Speech}, {u"busy"_s, Type::Busy},
-        {u"error"_s, Type::Error},       {u"pong"_s, Type::Pong},         {u"state"_s, Type::State},
-        {u"lock"_s, Type::Lock},         {u"approval"_s, Type::Approval}, {u"settled"_s, Type::Settled},
-        {u"routes"_s, Type::Routes},     {u"theme"_s, Type::Theme},
+        {u"welcome"_s, Type::Welcome},     {u"accepted"_s, Type::Accepted},   {u"delta"_s, Type::Delta},
+        {u"step"_s, Type::Step},           {u"finished"_s, Type::Finished},   {u"failed"_s, Type::Failed},
+        {u"transcript"_s, Type::Transcript}, {u"speech"_s, Type::Speech},     {u"busy"_s, Type::Busy},
+        {u"error"_s, Type::Error},         {u"pong"_s, Type::Pong},           {u"state"_s, Type::State},
+        {u"lock"_s, Type::Lock},           {u"approval"_s, Type::Approval},   {u"settled"_s, Type::Settled},
+        {u"routes"_s, Type::Routes},       {u"theme"_s, Type::Theme},         {u"live_state"_s, Type::LiveState},
+        {u"live_frame"_s, Type::LiveFrame}, {u"live_overlay"_s, Type::LiveOverlay},
     };
     const auto type = types.constFind(object.value(u"t"_s).toString());
     if (type == types.cend()) return std::nullopt;
@@ -234,6 +325,17 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     parsed.routes = decodeRoutes(object.value(u"routes"_s).toArray());
     parsed.fingerprint = object.value(u"fingerprint"_s).toString();
     parsed.theme = decodeTheme(object.value(u"theme"_s));
+    if (parsed.type == Type::LiveState) {
+        parsed.live = decodeLiveState(object);
+    } else if (parsed.type == Type::LiveFrame) {
+        parsed.seq = quint64(std::max<qint64>(0, object.value(u"seq"_s).toInteger()));
+        parsed.width = object.value(u"w"_s).toInt();
+        parsed.height = object.value(u"h"_s).toInt();
+        parsed.realWidth = object.value(u"realW"_s).toInt();
+        parsed.realHeight = object.value(u"realH"_s).toInt();
+    } else if (parsed.type == Type::LiveOverlay) {
+        parsed.overlayJson = object.value(u"scene"_s).toString();
+    }
     for (const QJsonValue &node : object.value(u"nodes"_s).toArray()) {
         if (node.isString()) parsed.nodes.append(node.toString());
     }
@@ -262,6 +364,14 @@ QByteArray unlock() {
 
 QByteArray answer(quint64 id, bool allow) {
     return message(u"answer"_s, {{u"id"_s, qint64(id)}, {u"allow"_s, allow}});
+}
+
+QByteArray liveAction(const QString &action, const QString &arg, quint64 id, bool allow) {
+    QJsonObject fields{{u"action"_s, action}};
+    if (!arg.isEmpty()) fields.insert(u"arg"_s, arg);
+    if (id > 0) fields.insert(u"id"_s, qint64(id));
+    if (action == u"answer" || action == u"mic_mute") fields.insert(u"allow"_s, allow);
+    return message(u"live_action"_s, fields);
 }
 
 } // namespace nexa::remote

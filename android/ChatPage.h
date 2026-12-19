@@ -56,6 +56,9 @@ public:
     void setBusy(bool busy);
     void setVoiceAvailable(bool available);
     void setRecording(bool recording);
+    bool isHandsFree() const { return handsFree_; }
+    void setHandsFree(bool enabled);
+    void setLiveActive(bool active);
     void clear();
     // Hardcore mode: the PC's keyboard and mouse are locked (a red bar with Unlock PC), and until when.
     void setLocked(bool locked, const QString &text);
@@ -73,6 +76,10 @@ signals:
     void forgetRequested();
     void unlockRequested();
     void approvalAnswered(quint64 id, bool allow);
+    void handsFreeChanged(bool enabled);
+    void liveRequested();
+    void liveGuideRequested();
+    void directLiveRequested();
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -108,6 +115,7 @@ private:
     QLineEdit *input_{nullptr};
     QToolButton *attach_{nullptr};
     QToolButton *send_{nullptr};
+    QPushButton *liveButton_{nullptr};
     QToolButton *more_{nullptr};
     QWidget *talkRow_{nullptr};
     NexaCoreButton *talk_{nullptr};
@@ -115,6 +123,9 @@ private:
     QListWidgetItem *reply_{nullptr};
     CoreMode mode_{CoreMode::Idle};
     bool busy_{false};
+    bool liveActive_{false};
+    bool handsFree_{false};
+    bool recording_{false};
     bool compact_{false};
     bool presenceLaidOut_{false};       // the presence has been arranged once (large and centred, or a row)
 };

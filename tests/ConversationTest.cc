@@ -60,3 +60,18 @@ TEST_CASE("Conversation never starts the history in the middle of a tool exchang
     CHECK(messages[0].role == Role::User);
     CHECK(messages[2].role == Role::Tool);
 }
+
+TEST_CASE("Conversation::setMaxMessages enforces a tight Live Mode sliding window on user boundaries") {
+    Conversation conversation;
+    conversation.setMaxMessages(4);
+    for (int i = 1; i <= 5; ++i) {
+        conversation.addUser(u"turn %1"_s.arg(i));
+        conversation.addAssistant(u"reply %1"_s.arg(i));
+    }
+
+    const QList<ChatMessage> messages = conversation.buildRequest(u"m"_s).messages;
+    REQUIRE(messages.size() == 4);
+    CHECK(messages.first().role == Role::User);
+    CHECK(messages.first().text == u"turn 4"_s);
+    CHECK(messages.last().text == u"reply 5"_s);
+}

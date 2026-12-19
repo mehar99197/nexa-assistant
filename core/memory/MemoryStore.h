@@ -3,6 +3,7 @@
 #include "core/Result.h"
 
 #include <QDateTime>
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -41,7 +42,11 @@ public:
     const QList<MemoryEntry> &entries() const { return entries_; }
 
     // Whether the model may save what it learns on its own (Settings → Memory → Learn).
-    void setLearning(bool learn) { learn_ = learn; }
+    void setLearning(bool learn) {
+        if (learn_ == learn) return;
+        learn_ = learn;
+        cachedPromptBudget_ = -1;
+    }
     bool learning() const { return learn_; }
 
     // Saves a fact, or refreshes the one already saved in the same words. Refused: an empty or too
@@ -80,10 +85,15 @@ private:
     Result<QString> checked(const QString &text) const;     // trimmed and allowed, or why not
     QString newId() const;
     qsizetype indexOf(const QString &id) const;
+    void rebuildIndex();
 
     QString path_;
     QList<MemoryEntry> entries_;
+    QHash<QString, qsizetype> byId_;
+    QHash<QString, qsizetype> byKey_;
     bool learn_{true};
+    mutable QString cachedPrompt_;
+    mutable int cachedPromptBudget_{-1};
 };
 
 } // namespace nexa

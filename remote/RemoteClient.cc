@@ -348,6 +348,15 @@ void RemoteClient::onTextMessage(const QString &text) {
     case remote::ServerMessage::Type::Routes:
         emit routesLearned(message->routes, {});
         return;
+    case remote::ServerMessage::Type::LiveState:
+        if (message->live) emit liveStateChanged(*message->live);
+        return;
+    case remote::ServerMessage::Type::LiveFrame:
+        emit liveFrameAvailable(message->seq, message->width, message->height, message->realWidth, message->realHeight);
+        return;
+    case remote::ServerMessage::Type::LiveOverlay:
+        emit liveOverlayChanged(message->overlayJson);
+        return;
     case remote::ServerMessage::Type::Pong:
         return;
     case remote::ServerMessage::Type::Error:
@@ -497,6 +506,34 @@ bool RemoteClient::answer(quint64 id, bool allow) {
     if (!welcomed_ || id == 0) return false;
     socket_->sendTextMessage(QString::fromUtf8(remote::answer(id, allow)));
     return true;
+}
+
+bool RemoteClient::sendLiveAction(const QString &action, const QString &arg, quint64 id, bool allow) {
+    if (!welcomed_ || action.trimmed().isEmpty()) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::liveAction(action, arg, id, allow)));
+    return true;
+}
+
+void RemoteClient::fetchLiveFrame(std::function<void(Result<QByteArray>)> done) {
+    if (!welcomed_ || token_.isEmpty()) {
+        if (done) done(Error{ErrorCode::Network, u"Not connected to Nexa."_s});
+        return;
+    }
+    QNetworkRequest request{QUrl(current().url(u"/api/live/frame"_s))};
+    request.setRawHeader("ngrok-skip-browser-warning", "1");
+    request.setRawHeader("Authorization", "Bearer " + token_.toUtf8());
+    request.setTransferTimeout(5'000);
+    QNetworkReply *reply = network_->get(request);
+    guard(reply);
+    connect(reply, &QNetworkReply::finished, this, [reply, done = std::move(done)] {
+        reply->deleteLater();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() != QNetworkReply::NoError || status != 200) {
+            if (done) done(Error{ErrorCode::Network, status > 0 ? u"Nexa answered %1."_s.arg(status) : reply->errorString()});
+            return;
+        }
+        if (done) done(reply->readAll());
+    });
 }
 
 void RemoteClient::fetch(const QString &path, std::function<void(Result<QByteArray>)> done) {

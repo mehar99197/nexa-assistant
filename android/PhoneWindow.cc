@@ -1,17 +1,29 @@
 #include "PhoneWindow.h"
 
 #include "ChatPage.h"
+#include "LivePage.h"
 #include "PairPage.h"
+#include "PhoneLiveController.h"
 #include "PhoneSettings.h"
 #include "Recorder.h"
 #include "SpeechPlayer.h"
 #include "core/Logging.h"
 
 #include <QApplication>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QImage>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPermissions>
+#include <QPointer>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QTimer>
+#include <QVBoxLayout>
 
 using namespace Qt::StringLiterals;
 
@@ -29,20 +41,44 @@ CoreNodes nodesFromNames(const QStringList &names) {
     return nodes;
 }
 
+QString phaseKeyFromEnum(LivePhase phase) {
+    switch (phase) {
+    case LivePhase::Off: return u"off"_s;
+    case LivePhase::Starting: return u"starting"_s;
+    case LivePhase::Watching: return u"watching"_s;
+    case LivePhase::Listening: return u"listening"_s;
+    case LivePhase::Thinking: return u"thinking"_s;
+    case LivePhase::Acting: return u"acting"_s;
+    case LivePhase::Guiding: return u"guiding"_s;
+    case LivePhase::AwaitingApproval: return u"approval"_s;
+    case LivePhase::PausedByUser: return u"paused"_s;
+    case LivePhase::Stopping: return u"stopping"_s;
+    }
+    return u"off"_s;
+}
+
 } // namespace
 
 PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder *recorder, SpeechPlayer *player,
                          QWidget *parent)
-    : QMainWindow(parent), settings_(settings), client_(client), recorder_(recorder), player_(player) {
+    : QMainWindow(parent),
+      settings_(settings),
+      client_(client),
+      recorder_(recorder),
+      player_(player),
+      phoneLive_(std::make_unique<PhoneLiveController>(recorder, this)) {
     setWindowTitle(tr("Nexa"));
     pages_ = new QStackedWidget(this);
     pair_ = new PairPage(pages_);
     chat_ = new ChatPage(pages_);
+    live_ = new LivePage(pages_);
     pages_->addWidget(pair_);
     pages_->addWidget(chat_);
+    pages_->addWidget(live_);
     setCentralWidget(pages_);
 
     connect(pair_, &PairPage::pairRequested, this, &PhoneWindow::onPairRequested);
+    connect(pair_, &PairPage::directLiveRequested, this, [this] { openPhoneLive(true); });
     connect(chat_, &ChatPage::askRequested, this, &PhoneWindow::onAsk);
     connect(chat_, &ChatPage::askWithFilesRequested, this, &PhoneWindow::onAskWithFiles);
     connect(chat_, &ChatPage::cancelRequested, client_, &RemoteClient::cancel);
@@ -51,10 +87,168 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(chat_, &ChatPage::talkPressed, this, &PhoneWindow::onTalkPressed);
     connect(chat_, &ChatPage::talkReleased, this, &PhoneWindow::onTalkReleased);
     connect(chat_, &ChatPage::forgetRequested, this, &PhoneWindow::forget);
+    connect(chat_, &ChatPage::liveRequested, this, [this] { openPcLive({}); });
+    connect(chat_, &ChatPage::liveGuideRequested, this, [this] { openPcLive(u"guide"_s); });
+    connect(chat_, &ChatPage::directLiveRequested, this, [this] { openPhoneLive(true); });
+
+    // Nexa Live page wiring (handles both Paired PC Live and Direct Phone Gemini Live).
+    connect(live_, &LivePage::backToChatRequested, this, [this] {
+        if (settings_->isPaired()) {
+            pages_->setCurrentWidget(chat_);
+        } else {
+            showPairPage();
+        }
+    });
+    connect(live_, &LivePage::targetSwitchRequested, this, [this](LivePage::Target target) {
+        if (target == LivePage::Target::PcLive) {
+            if (!settings_->isPaired()) {
+                showPairPage(tr("Pair with your PC first to use PC Nexa Live."));
+                return;
+            }
+            openPcLive({});
+        } else {
+            openPhoneLive(true);
+        }
+    });
+    connect(live_, &LivePage::setupRequested, this, &PhoneWindow::showPhoneLiveSetup);
+    connect(live_, &LivePage::exitRequested, this, [this] {
+        if (live_->target() == LivePage::Target::PcLive) {
+            if (pcLiveState_.active) {
+                client_->sendLiveAction(u"exit"_s);
+                pages_->setCurrentWidget(chat_);
+            } else {
+                client_->sendLiveAction(u"enter"_s);
+            }
+        } else {
+            if (phoneLive_->isActive()) {
+                phoneLive_->stop();
+                if (settings_->isPaired()) pages_->setCurrentWidget(chat_);
+                else showPairPage();
+            } else {
+                openPhoneLive(true);
+            }
+        }
+    });
+    connect(live_, &LivePage::modeChanged, this, [this](const QString &mode) {
+        if (live_->target() == LivePage::Target::PcLive) {
+            client_->sendLiveAction(u"mode"_s, mode);
+        }
+    });
+    connect(live_, &LivePage::engineToggleRequested, this, [this] {
+        if (live_->target() == LivePage::Target::PcLive) {
+            client_->sendLiveAction(u"engine"_s);
+        }
+    });
+    connect(live_, &LivePage::cameraToggleRequested, this, [this] {
+        if (live_->target() == LivePage::Target::PhoneLive) {
+            phoneLive_->toggleCamera();
+        }
+    });
+    connect(live_, &LivePage::previewToggled, this, [this](bool on) {
+        if (on && live_->target() == LivePage::Target::PcLive && pcLiveState_.active) {
+            fetchPcLiveFrameNow();
+        }
+    });
+    connect(live_, &LivePage::micMuteToggled, this, [this](bool muted) {
+        if (live_->target() == LivePage::Target::PcLive) {
+            client_->sendLiveAction(u"mic_mute"_s, {}, 0, muted);
+        } else {
+            phoneLive_->setMicMuted(muted);
+        }
+    });
+    connect(live_, &LivePage::steerSubmitted, this, [this](const QString &text) {
+        if (live_->target() == LivePage::Target::PcLive) {
+            if (!pcLiveState_.active) client_->sendLiveAction(u"enter"_s);
+            client_->sendLiveAction(u"steer"_s, text);
+        } else {
+            if (!phoneLive_->isActive()) openPhoneLive(true);
+            phoneLive_->submitText(text);
+        }
+    });
+    connect(live_, &LivePage::approvalDecided, this, [this](quint64 id, bool allow) {
+        if (live_->target() == LivePage::Target::PcLive) {
+            client_->sendLiveAction(u"answer"_s, {}, id, allow);
+        }
+    });
+    connect(live_, &LivePage::resumeRequested, this, [this] {
+        if (live_->target() == LivePage::Target::PcLive) {
+            client_->sendLiveAction(u"resume"_s);
+        } else {
+            phoneLive_->resume();
+        }
+    });
+    connect(live_, &LivePage::stopRequested, this, [this] {
+        if (live_->target() == LivePage::Target::PcLive) {
+            client_->sendLiveAction(u"stop"_s);
+        } else {
+            phoneLive_->interrupt();
+        }
+    });
+    connect(live_, &LivePage::doItForMeRequested, this, [this] {
+        if (live_->target() == LivePage::Target::PcLive) {
+            client_->sendLiveAction(u"do_it"_s);
+        }
+    });
+    connect(live_, &LivePage::talkPressed, this, [this] {
+        if (live_->target() == LivePage::Target::PcLive) {
+            onTalkPressed();
+        } else {
+            if (!phoneLive_->isActive()) {
+                openPhoneLive(true);
+            } else if (phoneLive_->isMicMuted()) {
+                phoneLive_->setMicMuted(false);
+            } else {
+                phoneLive_->interrupt();
+            }
+        }
+    });
+    connect(live_, &LivePage::talkReleased, this, [this] {
+        if (live_->target() == LivePage::Target::PcLive) onTalkReleased();
+    });
+
+    connect(phoneLive_.get(), &PhoneLiveController::stateChanged, this, &PhoneWindow::syncPhoneLiveView);
+    connect(phoneLive_.get(), &PhoneLiveController::framePreviewReady, this, [this](const QImage &frame) {
+        if (live_->target() == LivePage::Target::PhoneLive) live_->setPreviewFrame(frame);
+    });
+    connect(phoneLive_.get(), &PhoneLiveController::levelChanged, this, [this](double level) {
+        if (live_->target() == LivePage::Target::PhoneLive) live_->setAudioLevel(level);
+    });
+    connect(phoneLive_.get(), &PhoneLiveController::errorOccurred, this, [this](const QString &msg) {
+        if (live_->target() == LivePage::Target::PhoneLive) live_->setStatusNote(msg);
+    });
 
     connect(client_, &RemoteClient::stateChanged, this, &PhoneWindow::onStateChanged);
     connect(client_, &RemoteClient::welcomed, this, &PhoneWindow::onWelcomed);
-    connect(client_, &RemoteClient::themeChanged, chat_, &ChatPage::applyRemoteTheme);
+    connect(client_, &RemoteClient::themeChanged, this, [this](const remote::ThemeStyle &style) {
+        chat_->applyRemoteTheme(style);
+        applyLiveThemeFromRemote(style);
+    });
+    connect(client_, &RemoteClient::liveStateChanged, this, [this](const remote::LiveState &state) {
+        const bool becameActive = state.active && !pcLiveState_.active;
+        pcLiveState_ = state;
+        chat_->setLiveActive(state.active);
+        live_->setPairedAvailable(settings_->isPaired());
+        live_->applyPcLiveState(state);
+        if (!state.active) {
+            lastOverlayJson_.clear();
+            if (live_->target() == LivePage::Target::PcLive) live_->clearPreview();
+        } else if (becameActive && pages_->currentWidget() == live_
+                   && live_->target() == LivePage::Target::PcLive && live_->isPreviewEnabled()) {
+            fetchPcLiveFrameNow();
+        }
+    });
+    connect(client_, &RemoteClient::liveFrameAvailable, this, [this](quint64, int, int, int, int) {
+        if (pages_->currentWidget() == live_ && live_->target() == LivePage::Target::PcLive
+            && live_->isPreviewEnabled() && pcLiveState_.active) {
+            fetchPcLiveFrameNow();
+        }
+    });
+    connect(client_, &RemoteClient::liveOverlayChanged, this, [this](const QString &json) {
+        lastOverlayJson_ = json;
+        if (live_->target() == LivePage::Target::PcLive) {
+            live_->setOverlaySceneJson(json);
+        }
+    });
     connect(client_, &RemoteClient::received, this, &PhoneWindow::onReceived);
     connect(client_, &RemoteClient::unauthorized, this, &PhoneWindow::onUnauthorized);
     connect(client_, &RemoteClient::certificateRejected, this, &PhoneWindow::onCertificateRejected);
@@ -67,24 +261,171 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
 
     connect(recorder_, &Recorder::recorded, this, &PhoneWindow::onRecorded);
     connect(recorder_, &Recorder::stopped, this, &PhoneWindow::onRecordingStopped);
-    connect(recorder_, &Recorder::level, chat_, &ChatPage::setLevel);
+    connect(recorder_, &Recorder::level, this, [this](double lvl) {
+        chat_->setLevel(lvl);
+        if (live_->target() == LivePage::Target::PcLive) live_->setAudioLevel(lvl);
+    });
     connect(recorder_, &Recorder::failed, this, [this](const QString &reason) {
         tapRecording_ = false;
         chat_->setRecording(false);
+        live_->setRecording(false);
         setLocalMode(std::nullopt);
         chat_->addMessage(ChatPage::Kind::Error, reason);
+        if (pages_->currentWidget() == live_) live_->setStatusNote(reason);
     });
     connect(player_, &SpeechPlayer::started, this, [this] { setLocalMode(CoreMode::Speaking); });
     connect(player_, &SpeechPlayer::finished, this, [this] {
         if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
+        const bool onPcLiveVoice = (pages_->currentWidget() == live_ && live_->target() == LivePage::Target::PcLive
+                                    && pcLiveState_.active && pcLiveState_.inputMode != u"text"_s
+                                    && !pcLiveState_.micMuted);
+        if ((chat_->isHandsFree() || onPcLiveVoice) && voiceAvailable_ && client_->isOnline()
+            && !recorder_->isRecording()) {
+            QTimer::singleShot(250, this, &PhoneWindow::startHandsFreeFollowUp);
+        }
     });
     connect(player_, &SpeechPlayer::failed, this, [this](const QString &reason) {
         chat_->addMessage(ChatPage::Kind::Error, reason);
     });
 }
 
+PhoneWindow::~PhoneWindow() = default;
+
 void PhoneWindow::setScheme(ThemeScheme scheme) {
     chat_->setScheme(scheme);
+    live_->setScheme(scheme);
+}
+
+void PhoneWindow::applyLiveThemeFromRemote(const remote::ThemeStyle &style) {
+    ThemeTokens tokens = NexaTheme::tokens(ThemeScheme::Dark);
+    const auto parse = [](const QString &hex, QColor &target) {
+        if (const QColor c = QColor::fromString(hex); c.isValid()) target = c;
+    };
+    parse(style.ground, tokens.ground);
+    parse(style.panel, tokens.panel);
+    parse(style.panelRaised, tokens.panelRaised);
+    parse(style.line, tokens.line);
+    parse(style.text, tokens.text);
+    parse(style.muted, tokens.muted);
+    parse(style.idle, tokens.idle);
+    parse(style.wake, tokens.wake);
+    parse(style.listen, tokens.listen);
+    parse(style.stt, tokens.stt);
+    parse(style.think, tokens.think);
+    parse(style.act, tokens.act);
+    parse(style.speak, tokens.speak);
+    parse(style.fast, tokens.fast);
+    parse(style.error, tokens.error);
+    parse(style.onAccent, tokens.onAccent);
+    live_->applyThemeTokens(tokens);
+}
+
+void PhoneWindow::openPcLive(const QString &initialMode) {
+    if (phoneLive_->isActive()) phoneLive_->stop();
+    live_->setPairedAvailable(settings_->isPaired());
+    live_->setTarget(LivePage::Target::PcLive);
+    live_->setVoiceAvailable(voiceAvailable_);
+    live_->applyPcLiveState(pcLiveState_);
+    if (!lastOverlayJson_.isEmpty()) live_->setOverlaySceneJson(lastOverlayJson_);
+    pages_->setCurrentWidget(live_);
+
+    if (!client_->isOnline()) {
+        live_->setStatusNote(tr("Waiting for PC connection…"));
+        return;
+    }
+    if (!pcLiveState_.active) {
+        client_->sendLiveAction(u"enter"_s, initialMode);
+    } else if (!initialMode.isEmpty() && pcLiveState_.mode != initialMode) {
+        client_->sendLiveAction(u"mode"_s, initialMode);
+    }
+    if (pcLiveState_.active && live_->isPreviewEnabled()) {
+        fetchPcLiveFrameNow();
+    }
+}
+
+void PhoneWindow::openPhoneLive(bool autoStart) {
+    live_->setPairedAvailable(settings_->isPaired());
+    live_->setTarget(LivePage::Target::PhoneLive);
+    pages_->setCurrentWidget(live_);
+    syncPhoneLiveView();
+
+    if (!autoStart || phoneLive_->isActive()) return;
+    if (settings_->geminiApiKey().isEmpty()) {
+        showPhoneLiveSetup();
+        return;
+    }
+    phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
+}
+
+void PhoneWindow::showPhoneLiveSetup() {
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Direct Phone Nexa Live (Gemini Live)"));
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *note = new QLabel(
+        tr("Connect directly from Android to Gemini Live over WebSockets with live microphone audio and optional "
+           "phone camera vision. Your API key stays only in this phone's private settings."),
+        &dlg);
+    note->setWordWrap(true);
+    lay->addWidget(note);
+
+    auto *form = new QFormLayout;
+    auto *keyEdit = new QLineEdit(settings_->geminiApiKey(), &dlg);
+    keyEdit->setEchoMode(QLineEdit::Password);
+    keyEdit->setPlaceholderText(tr("AIza… Gemini API key"));
+    form->addRow(tr("Gemini API key:"), keyEdit);
+
+    auto *modelBox = new QComboBox(&dlg);
+    modelBox->setEditable(true);
+    modelBox->addItems({
+        u"gemini-2.5-flash-native-audio-preview-12-2025"_s,
+        u"gemini-2.5-flash-preview-native-audio-dialog"_s,
+        u"gemini-2.0-flash-live-001"_s,
+    });
+    modelBox->setCurrentText(settings_->geminiModel());
+    form->addRow(tr("Model:"), modelBox);
+
+    auto *voiceBox = new QComboBox(&dlg);
+    for (const QString &v : {u"Aoede"_s, u"Puck"_s, u"Charon"_s, u"Kore"_s, u"Fenrir"_s}) {
+        voiceBox->addItem(v, v);
+    }
+    const int vIdx = voiceBox->findData(settings_->geminiVoice());
+    voiceBox->setCurrentIndex(vIdx >= 0 ? vIdx : 0);
+    form->addRow(tr("Voice:"), voiceBox);
+    lay->addLayout(form);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dlg);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    lay->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+    settings_->setGeminiApiKey(keyEdit->text());
+    settings_->setGeminiModel(modelBox->currentText());
+    settings_->setGeminiVoice(voiceBox->currentData().toString());
+    if (!settings_->geminiApiKey().isEmpty() && live_->target() == LivePage::Target::PhoneLive) {
+        phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
+    }
+}
+
+void PhoneWindow::syncPhoneLiveView() {
+    live_->setPhoneLiveState(phoneLive_->isActive(), phaseKeyFromEnum(phoneLive_->phase()), phoneLive_->ticker(),
+                             phoneLive_->isPaused(), phoneLive_->pauseReason(), phoneLive_->isMicMuted(),
+                             phoneLive_->isCameraEnabled(), phoneLive_->voiceName());
+}
+
+void PhoneWindow::fetchPcLiveFrameNow() {
+    if (frameFetchInFlight_ || !client_->isOnline() || !pcLiveState_.active) return;
+    frameFetchInFlight_ = true;
+    const QPointer<PhoneWindow> self(this);
+    client_->fetchLiveFrame([self](Result<QByteArray> res) {
+        if (!self) return;
+        self->frameFetchInFlight_ = false;
+        if (!res || self->live_->target() != LivePage::Target::PcLive) return;
+        QImage img;
+        if (img.loadFromData(res.value(), "JPEG")) {
+            self->live_->setPreviewFrame(img);
+        }
+    });
 }
 
 void PhoneWindow::start() {
@@ -224,9 +565,12 @@ void PhoneWindow::onStateChanged(RemoteClient::State state, const QString &detai
 
 void PhoneWindow::onWelcomed(const QString &device, bool voice, bool busy, const QString &mode) {
     device_ = device;
+    voiceAvailable_ = voice;
     // The phone's own name (as it was paired) says nothing here; the pill keeps to what the phone is connected to.
     chat_->setStatus(tr("Your PC · connected"), ChatPage::Status::Ok);
     chat_->setVoiceAvailable(voice);
+    live_->setPairedAvailable(true);
+    live_->setVoiceAvailable(voice);
     // The PC sends its lock and what waits right after the welcome: whatever was shown before is out of date.
     chat_->setLocked(false, {});
     chat_->clearApprovals();
@@ -293,6 +637,9 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
     case Type::Pong:
     case Type::Routes:      // the client says them (routesLearned)
     case Type::Theme:       // handled by RemoteClient::themeChanged
+    case Type::LiveState:   // handled by RemoteClient::liveStateChanged
+    case Type::LiveFrame:   // handled by RemoteClient::liveFrameAvailable
+    case Type::LiveOverlay: // handled by RemoteClient::liveOverlayChanged
         break;
     }
 }
@@ -349,6 +696,26 @@ void PhoneWindow::onTalkPressed() {
     beginRecording();
 }
 
+void PhoneWindow::startHandsFreeFollowUp() {
+    const bool onPcLiveVoice = (pages_->currentWidget() == live_ && live_->target() == LivePage::Target::PcLive
+                                && pcLiveState_.active && pcLiveState_.inputMode != u"text"_s
+                                && !pcLiveState_.micMuted);
+    if ((!chat_->isHandsFree() && !onPcLiveVoice) || !voiceAvailable_ || !client_->isOnline()
+        || recorder_->isRecording() || localMode_ == CoreMode::Speaking) {
+        return;
+    }
+    wantTalk_ = false;
+    tapRecording_ = true;
+#if QT_CONFIG(permissions)
+    QMicrophonePermission microphone;
+    if (qApp->checkPermission(microphone) != Qt::PermissionStatus::Granted) {
+        tapRecording_ = false;
+        return;
+    }
+#endif
+    beginRecording();
+}
+
 void PhoneWindow::beginRecording() {
     // The button was let go while the permission was being asked for — unless that was a tap.
     if (!wantTalk_ && !tapRecording_) return;
@@ -357,6 +724,7 @@ void PhoneWindow::beginRecording() {
     if (!recorder_->isRecording()) return;
     if (tapRecording_) recorder_->setStopOnSilence(true);
     chat_->setRecording(true);
+    live_->setRecording(true);
     chat_->setStatus(tr("listening…"), ChatPage::Status::Recording);
     setLocalMode(CoreMode::Listening);
 }
@@ -387,11 +755,17 @@ void PhoneWindow::onRecorded(const QByteArray &pcm) {
 void PhoneWindow::onRecordingStopped() {
     tapRecording_ = false;
     chat_->setRecording(false);
+    live_->setRecording(false);
     if (localMode_ == CoreMode::Listening) setLocalMode(std::nullopt);
     onStateChanged(client_->state(), device_);
 }
 
 void PhoneWindow::forget() {
+    if (phoneLive_->isActive()) phoneLive_->stop();
+    pcLiveState_ = {};
+    lastOverlayJson_.clear();
+    chat_->setLiveActive(false);
+    live_->setPairedAvailable(false);
     client_->disconnectFromNexa();
     client_->setToken({});
     settings_->forgetToken();

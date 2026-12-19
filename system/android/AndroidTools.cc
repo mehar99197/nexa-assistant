@@ -72,28 +72,32 @@ struct MediaVolume {
     QString set;
 };
 
-// Asks each source in turn until one answers.
-void readMediaVolume(AndroidDevice *device, qsizetype attempt, std::function<void(Result<MediaVolume>)> done) {
+// Asks the remembered working source first, then falls back through the remaining sources.
+void readMediaVolume(AndroidDevice *device, const std::shared_ptr<qsizetype> &preferred, qsizetype tried,
+                     std::function<void(Result<MediaVolume>)> done) {
     const QList<VolumeSource> &sources = volumeSources();
-    if (attempt >= sources.size()) {
+    if (tried >= sources.size()) {
         done(Error{ErrorCode::NotSupported, u"This phone does not report its volume."_s});
         return;
     }
-    device->shell(sources[attempt].get, kDumpTimeoutMs,
-                  [device, attempt, done = std::move(done)](Result<AdbClient::Output> output) mutable {
+    const qsizetype start = preferred ? (*preferred % sources.size()) : 0;
+    const qsizetype index = (start + tried) % sources.size();
+    device->shell(sources[index].get, kDumpTimeoutMs,
+                  [device, preferred, tried, index, done = std::move(done)](Result<AdbClient::Output> output) mutable {
                       if (!output) {
                           done(output.error());
                           return;
                       }
-                      const VolumeSource &source = volumeSources()[attempt];
+                      const VolumeSource &source = volumeSources()[index];
                       const QString printed = output.value().text();
                       const std::optional<StreamVolume> volume =
                           source.set.isEmpty() ? adb::parseDumpsysVolume(printed, u"STREAM_MUSIC"_s) : adb::parseVolume(printed);
                       if (volume) {
+                          if (preferred) *preferred = index;
                           done(MediaVolume{*volume, source.set});
                           return;
                       }
-                      readMediaVolume(device, attempt + 1, std::move(done));
+                      readMediaVolume(device, preferred, tried + 1, std::move(done));
                   });
 }
 
@@ -235,9 +239,10 @@ void addControlTools(ToolRegistry &registry, AndroidDevice *device, const std::f
 
     registry.add(std::make_unique<FunctionTool>(
         ToolSpec{u"android_tap"_s,
-                 u"Tap the phone's screen: an element by its ref from android_snapshot (the centre of it), or x and y "
-                 "— by default pixel coordinates in the phone screenshot you last took."_s,
+                 u"Tap the phone's screen: an element by its ref from android_snapshot (e.g. p7), by its visible label "
+                 "(e.g. \"Send\", \"Search\" — snapshots automatically if needed), or x and y pixel coordinates."_s,
                  schema::object({{u"ref"_s, schema::string(u"An element's ref from android_snapshot, e.g. p7"_s)},
+                                 {u"label"_s, schema::string(u"Visible button or element text on the phone, e.g. \"Send\""_s)},
                                  {u"x"_s, schema::integer(u"Horizontal position"_s, 0, 20000)},
                                  {u"y"_s, schema::integer(u"Vertical position"_s, 0, 20000)},
                                  {u"space"_s, kSpaceArgument}})},
@@ -249,14 +254,37 @@ void addControlTools(ToolRegistry &registry, AndroidDevice *device, const std::f
                     return;
                 }
                 device->act(u"input tap %1 %2"_s.arg(centre.value().x()).arg(centre.value().y()),
-                            u"Tapped %1 (%2) at %3, %4 on the phone."_s.arg(refName(device, ref), ref).arg(centre.value().x()).arg(centre.value().y()),
+                            u"Tapped %1 (%2) at %3, %4 on the phone."_s.arg(refName(device, ref), ref)
+                                .arg(centre.value().x())
+                                .arg(centre.value().y()),
                             say(done));
+                return;
+            }
+            if (const QString label = arguments.value(u"label"_s).toString().trimmed(); !label.isEmpty()) {
+                device->resolveUiElement(label, [device, done](Result<QString> resolved) {
+                    if (!resolved) {
+                        done(resolved.error());
+                        return;
+                    }
+                    const QString ref = resolved.value();
+                    const Result<QPoint> centre = refCentre(device, ref);
+                    if (!centre) {
+                        done(centre.error());
+                        return;
+                    }
+                    device->act(u"input tap %1 %2"_s.arg(centre.value().x()).arg(centre.value().y()),
+                                u"Tapped %1 (%2) at %3, %4 on the phone."_s.arg(refName(device, ref), ref)
+                                    .arg(centre.value().x())
+                                    .arg(centre.value().y()),
+                                say(done));
+                });
                 return;
             }
             const std::optional<int> x = intArg(arguments, u"x"_s);
             const std::optional<int> y = intArg(arguments, u"y"_s);
             if (!x || !y) {
-                done(Error{ErrorCode::InvalidArgument, u"Give an element's ref from android_snapshot, or both \"x\" and \"y\"."_s});
+                done(Error{ErrorCode::InvalidArgument,
+                           u"Give an element's ref from android_snapshot, or both \"x\" and \"y\" (or \"label\")."_s});
                 return;
             }
             const PhonePoint at = phonePoint(*x, *y, arguments, device);
@@ -323,24 +351,19 @@ void addControlTools(ToolRegistry &registry, AndroidDevice *device, const std::f
 
     registry.add(std::make_unique<FunctionTool>(
         ToolSpec{u"android_type"_s,
-                 u"Type text on the phone: into the field named by ref (from android_snapshot; it is tapped first), or "
-                 "into whatever field has focus. adb types plain ASCII only; anything else is left out and reported. "
-                 "For Enter use android_key."_s,
+                 u"Type text on the phone: into the field named by ref (from android_snapshot) or label (e.g. \"Search\" "
+                 "— tapped first), or into whatever field has focus. Set submit=true to press Enter right after typing. "
+                 "adb types plain ASCII only; anything else is left out and reported."_s,
                  schema::object({{u"text"_s, schema::string(u"The text to type"_s)},
-                                 {u"ref"_s, schema::string(u"The field's ref from android_snapshot, tapped before typing"_s)}},
+                                 {u"ref"_s, schema::string(u"The field's ref from android_snapshot, tapped before typing"_s)},
+                                 {u"label"_s, schema::string(u"Visible field label on the phone, tapped before typing"_s)},
+                                 {u"submit"_s, schema::boolean(u"Press Enter right after typing (default false)"_s)}},
                                 {u"text"_s})},
         [device](const QJsonObject &arguments, ITool::Done done) {
             const QString value = arguments.value(u"text"_s).toString();
             const QString ref = arguments.value(u"ref"_s).toString().trimmed();
-            std::optional<QPoint> tapFirst;
-            if (!ref.isEmpty()) {
-                const Result<QPoint> centre = refCentre(device, ref);
-                if (!centre) {
-                    done(centre.error());
-                    return;
-                }
-                tapFirst = centre.value();
-            }
+            const QString label = arguments.value(u"label"_s).toString().trimmed();
+            const bool submit = boolArg(arguments, u"submit"_s).value_or(false);
             if (value.isEmpty()) {
                 done(Error{ErrorCode::InvalidArgument, u"Missing \"text\""_s});
                 return;
@@ -359,13 +382,40 @@ void addControlTools(ToolRegistry &registry, AndroidDevice *device, const std::f
             const QString note = command.skipped.isEmpty()
                                      ? QString()
                                      : u" Left out, because adb types plain ASCII only: %1"_s.arg(command.skipped);
-            if (tapFirst) {
-                device->act(u"input tap %1 %2 && sleep 0.3 && %3"_s.arg(tapFirst->x()).arg(tapFirst->y()).arg(command.command),
-                            u"Tapped %1 (%2), then typed %3 characters on the phone.%4"_s.arg(refName(device, ref), ref).arg(value.size()).arg(note),
+            const QString typeCmd = submit ? (command.command + u" && input keyevent KEYCODE_ENTER"_s) : command.command;
+            const QString submitNote = submit ? u" and pressed Enter"_s : QString();
+
+            const auto runWithRef = [device, value, typeCmd, submitNote, note, done](const QString &targetRef) {
+                const Result<QPoint> centre = refCentre(device, targetRef);
+                if (!centre) {
+                    done(centre.error());
+                    return;
+                }
+                device->act(u"input tap %1 %2 && sleep 0.08 && %3"_s.arg(centre.value().x()).arg(centre.value().y()).arg(typeCmd),
+                            u"Tapped %1 (%2), then typed %3 characters%4 on the phone.%5"_s
+                                .arg(refName(device, targetRef), targetRef)
+                                .arg(value.size())
+                                .arg(submitNote, note),
                             say(done));
+            };
+
+            if (!ref.isEmpty()) {
+                runWithRef(ref);
                 return;
             }
-            device->act(command.command, u"Typed %1 characters on the phone.%2"_s.arg(value.size()).arg(note), say(done));
+            if (!label.isEmpty()) {
+                device->resolveUiElement(label, [runWithRef, done](Result<QString> resolved) {
+                    if (!resolved) {
+                        done(resolved.error());
+                        return;
+                    }
+                    runWithRef(resolved.value());
+                });
+                return;
+            }
+            device->act(typeCmd,
+                        u"Typed %1 characters%2 on the phone.%3"_s.arg(value.size()).arg(submitNote, note),
+                        say(done));
         },
         cancel));
 
@@ -410,6 +460,41 @@ void addControlTools(ToolRegistry &registry, AndroidDevice *device, const std::f
                         .arg(value.realSize.width())
                         .arg(value.realSize.height());
                 done(ToolResult{description, ImageAttachment{value.jpeg, u"image/jpeg"_s}});
+            });
+        },
+        cancel));
+
+    ToolSpec camSpec{
+        u"android_camera_photo"_s,
+        u"Open the phone's camera viewfinder (optionally pressing the shutter when take_photo=true) and attach what "
+        "the phone camera sees so you can inspect it visually."_s,
+        schema::object({{u"take_photo"_s, schema::boolean(u"Press the camera shutter key as well (default false)"_s)}}),
+    };
+    camSpec.privileged = true;
+    camSpec.risk = u"opens the camera on your phone"_s;
+    registry.add(std::make_unique<FunctionTool>(
+        camSpec,
+        [device](const QJsonObject &arguments, ITool::Done done) {
+            const bool shutter = boolArg(arguments, u"take_photo"_s).value_or(false);
+            QString cmd = u"input keyevent KEYCODE_WAKEUP && am start -a android.media.action.STILL_IMAGE_CAMERA && sleep 0.8"_s;
+            if (shutter) cmd += u" && input keyevent KEYCODE_CAMERA && sleep 0.4"_s;
+            device->act(cmd, u"Camera opened"_s, [device, shutter, done](Result<QString> opened) {
+                if (!opened) {
+                    done(opened.error());
+                    return;
+                }
+                device->screenshot([shutter, done](Result<AndroidDevice::Shot> shot) {
+                    if (!shot) {
+                        done(shot.error());
+                        return;
+                    }
+                    const AndroidDevice::Shot &val = shot.value();
+                    const QString desc = u"Phone camera %1 attached (%2x%3 JPEG)."_s
+                                             .arg(shutter ? u"photo & viewfinder"_s : u"viewfinder"_s)
+                                             .arg(val.imageSize.width())
+                                             .arg(val.imageSize.height());
+                    done(ToolResult{desc, ImageAttachment{val.jpeg, u"image/jpeg"_s}});
+                });
             });
         },
         cancel));
@@ -478,19 +563,20 @@ void addControlTools(ToolRegistry &registry, AndroidDevice *device, const std::f
         },
         cancel));
 
+    auto preferredVolumeSource = std::make_shared<qsizetype>(0);
     registry.add(std::make_unique<FunctionTool>(
         ToolSpec{u"android_volume"_s,
                  u"Set the phone's media volume: an absolute `level` (0-100) or a relative `change` (-100..100)."_s,
                  schema::object({{u"level"_s, schema::integer(u"Volume in percent"_s, 0, 100)},
                                  {u"change"_s, schema::integer(u"Change in percentage points"_s, -100, 100)}})},
-        [device](const QJsonObject &arguments, ITool::Done done) {
+        [device, preferredVolumeSource](const QJsonObject &arguments, ITool::Done done) {
             const std::optional<int> level = intArg(arguments, u"level"_s);
             const std::optional<int> change = intArg(arguments, u"change"_s);
             if (!level && !change) {
                 done(Error{ErrorCode::InvalidArgument, u"Give either \"level\" or \"change\""_s});
                 return;
             }
-            readMediaVolume(device, 0, [device, level, change, done](Result<MediaVolume> read) {
+            readMediaVolume(device, preferredVolumeSource, 0, [device, level, change, done](Result<MediaVolume> read) {
                 if (!read) {
                     // Nothing on this phone says where the volume is. The keys still move it, blind.
                     if (!change) {

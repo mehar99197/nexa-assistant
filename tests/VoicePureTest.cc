@@ -444,6 +444,22 @@ TEST_CASE("CloudRecognizer picks the endpoint by model and parses both replies")
     CHECK(form.contains("name=\"language\"\r\n\r\nen\r\n"));
     CHECK(form.contains("filename=\"speech.wav\""));
 
+    // Language names like "urdu" or locale tags like "ur-PK" normalize to ISO 639-1 for Whisper APIs.
+    CHECK(CloudRecognizer::isoLanguageCode(u"urdu"_s) == u"ur"_s);
+    CHECK(CloudRecognizer::isoLanguageCode(u"Urdu"_s) == u"ur"_s);
+    CHECK(CloudRecognizer::isoLanguageCode(u"ur-PK"_s) == u"ur"_s);
+    CHECK(CloudRecognizer::isoLanguageCode(u"en_US"_s) == u"en"_s);
+    CHECK(CloudRecognizer::isoLanguageCode(u"auto"_s).isEmpty());
+    CHECK(CloudRecognizer::isoLanguageCode(u"not-a-language"_s).isEmpty());
+    const CloudRecognizer::Settings urduSettings{.model = u"nexa-transcribe"_s, .language = u"urdu"_s};
+    const QByteArray urduForm = CloudRecognizer::transcriptionForm(urduSettings, "RIFF", {}).body();
+    CHECK(urduForm.contains("name=\"language\"\r\n\r\nur\r\n"));
+
+    // Urdu full stop (۔) and question mark (؟) split streaming sentences cleanly for low-latency TTS.
+    const QStringList urduChunks =
+        chunkAll(u"میں نے Canva کھول دیا ہے۔ کیا اب ٹیکسٹ تبدیل کروں؟ جی ہاں۔"_s, 7);
+    CHECK(urduChunks == QStringList{u"میں نے Canva کھول دیا ہے۔"_s, u"کیا اب ٹیکسٹ تبدیل کروں؟"_s, u"جی ہاں۔"_s});
+
     CHECK(CloudRecognizer::parseTranscription(R"({"text":" Open Firefox. "})").value() == u"Open Firefox."_s);
     CHECK(CloudRecognizer::parseTranscription("plain transcript\n").value() == u"plain transcript"_s);
     CHECK_FALSE(CloudRecognizer::parseTranscription(R"({"error":"x"})").isOk());
@@ -469,6 +485,22 @@ TEST_CASE("CloudSynthesizer asks for WAV with the configured voice and speed") {
     settings.rate = 1.0;
     body = QJsonDocument::fromJson(CloudSynthesizer::requestBody(settings, u"Hi."_s)).object();
     CHECK(body.value(u"speed"_s).toDouble() == 2.0);
+
+    // Groq Orpheus rejects `speed` and caps `input` at 200 characters per request.
+    CloudSynthesizer::Settings orpheus{.model = u"canopylabs/orpheus-v1-english"_s, .voice = u"troy"_s, .rate = 0.5};
+    body = QJsonDocument::fromJson(CloudSynthesizer::requestBody(orpheus, u"Hi there."_s)).object();
+    CHECK_FALSE(body.contains(u"speed"_s));
+
+    const QString longReply =
+        u"I opened your project directory and checked the running memory usage across all background processes. "
+        "Next I can inspect the configuration file, check which local speech models are installed, and switch "
+        "your assistant to cloud voice mode cleanly."_s;
+    REQUIRE(longReply.size() > 200);
+    const QStringList orpheusParts = CloudSynthesizer::splitInput(orpheus, longReply);
+    REQUIRE(orpheusParts.size() >= 2);
+    for (const QString &part : orpheusParts) CHECK(part.size() <= 200);
+    CHECK(orpheusParts.join(u' ') == longReply);
+    CHECK(CloudSynthesizer::splitInput(settings, longReply) == QStringList{longReply});
 }
 
 TEST_CASE("ProviderRegistry::upgrade gives v1 providers the preset speech models") {

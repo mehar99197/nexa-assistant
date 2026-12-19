@@ -51,6 +51,7 @@ public:
     QString displayName() const override { return u"Scripted"_s; }
     Capabilities capabilities() const override { return {.nativeTools = nativeTools, .vision = vision}; }
     std::optional<bool> takesImages(const QString &) const override { return images; }
+    void warmUp() override { ++warmUpCalls; }
     void listModels(std::function<void(Result<QStringList>)> done) override { done(QStringList{u"m"_s}); }
 
     std::shared_ptr<ChatStream> chat(const ChatRequest &request) override {
@@ -73,6 +74,7 @@ public:
     bool vision{true};
     std::optional<bool> images;     // what takesImages() answers
     QList<ChatRequest> requests;
+    int warmUpCalls{0};
     ScriptedStream *lastStream{nullptr};
     QList<std::shared_ptr<ScriptedStream>> streams;
 };

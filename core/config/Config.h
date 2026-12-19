@@ -110,9 +110,14 @@ struct RemoteConfig {
 
 // The agent loop. Driving a phone by screenshot and tap takes a dozen rounds for one request, and a
 // longer task many dozens, so the cap is generous; it only stops a model that is going in circles.
+// Smaller models also stop mid-task after malformed tool markup, output-length cutoffs or "I'll do X next"
+// announcements; `autoContinue` nudges them up to `maxContinuations` times per step so they complete the work.
 struct AgentConfig {
     static constexpr int kMaxToolRounds = 1000;
+    static constexpr int kMaxContinuations = 10;
     int maxToolRounds{200};
+    bool autoContinue{true};
+    int maxContinuations{3};
 
     QJsonObject toJson() const;
     static AgentConfig fromJson(const QJsonObject &json);
@@ -173,11 +178,13 @@ struct MissionConfig {
     bool operator==(const MissionConfig &) const = default;
 };
 
-// Settings → General → Appearance, and the toolbar's palette button. Every theme is dark; "system",
-// "dark" and "light" (from when there was a light look) mean Nexa's own.
+// Settings → General → Appearance, Persona and the toolbar's palette/persona controls. Every theme is dark;
+// "system", "dark" and "light" (from when there was a light look) mean Nexa's own.
 struct UiConfig {
-    QString theme{QStringLiteral("system")};    // a theme pack's id, or system | dark | light = Nexa's own
-    QString design{QStringLiteral("mission")};  // one of ui/NexaDesigns: the shape of everything else
+    QString theme{QStringLiteral("system")};        // a theme pack's id, or system | dark | light = Nexa's own
+    QString design{QStringLiteral("mission")};      // one of ui/NexaDesigns: the shape of everything else
+    QString persona{QStringLiteral("operator")};    // one of core/agent/Persona: tone & style, full tool control kept
+    QString personaNote;                            // optional custom persona style note (capped, plain style guidance)
 
     QJsonObject toJson() const;
     static UiConfig fromJson(const QJsonObject &json);
@@ -247,6 +254,27 @@ struct HelperConfig {
     bool operator==(const HelperConfig &) const = default;
 };
 
+// Settings → Live Mode (Nexa Live): hybrid real-time desktop co-pilot (Gemini Live API or active provider).
+struct LiveConfig {
+    QString engine{QStringLiteral("auto")};             // auto | gemini-live | active-provider
+    QString geminiModel{QStringLiteral("gemini-2.5-flash-native-audio-preview-12-2025")};
+    QString geminiVoice{QStringLiteral("Aoede")};       // Aoede | Puck | Charon | Kore | Fenrir
+    bool useNexaVoice{false};                           // route Gemini Live speech via Nexa TTS/ZipVoice
+    bool smartSafeguards{true};                         // auto-run supervised GUI nav; confirm risky/irreversible
+    bool mouseTakeover{true};                           // auto-pause on deliberate physical mouse movement
+    int mouseTakeoverPx{48};                            // physical pixel distance threshold
+    bool watchBorderGlow{true};                         // subtle monitor border glow while live watching
+    int maxFps{2};                                      // 1..5 adaptive frame stream cap
+    QString defaultMode{QStringLiteral("act")};         // act | guide
+    QString actionSpeed{QStringLiteral("balanced")};    // deliberate | balanced | fast (Skydive decoupled speed)
+    bool parkUserCursor{false};                         // opt-in: restore user's physical pointer after AI clicks (off keeps hover state intact)
+
+    QJsonObject toJson() const;
+    static LiveConfig fromJson(const QJsonObject &json);
+
+    bool operator==(const LiveConfig &) const = default;
+};
+
 // Typed view of ~/.config/nexa/config.json. Sections this build does not know stay in `extra` and
 // are written back unchanged, so no build drops settings it does not understand.
 struct Config {
@@ -273,6 +301,7 @@ struct Config {
     MissionConfig mission;
     LocalApiConfig localApi;
     HelperConfig helper;
+    LiveConfig live;
     QJsonObject extra;
 
     QJsonObject toJson() const;

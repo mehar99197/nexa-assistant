@@ -29,8 +29,10 @@ private:
     void toggleWindow();
 
     MainWindow *window_;
+    AppController *controller_;
     QSystemTrayIcon *icon_{nullptr};
     QAction *showAction_{nullptr};
+    QAction *liveAction_{nullptr};
     bool told_{false};
     bool wasLocked_{false};     // hardcore mode held the keyboard and mouse: say when they are back
 };

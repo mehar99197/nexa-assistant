@@ -1,12 +1,14 @@
 #include "core/agent/Agent.h"
 
 #include "core/Logging.h"
+#include "core/agent/CompletionGuard.h"
 #include "core/agent/Conversation.h"
 #include "core/ai/IAiProvider.h"
 #include "core/tools/TextToolParser.h"
 #include "core/tools/ToolExecutor.h"
 #include "core/tools/ToolRegistry.h"
 
+#include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QRegularExpression>
@@ -27,13 +29,56 @@ void Agent::run(IAiProvider *provider, Conversation *conversation, const QString
     model_ = model;
     source_ = source;
     step_ = 0;
+    consecutiveContinuations_ = 0;
+    lastFailedSignature_.clear();
+    sameFailureCount_ = 0;
     pendingCalls_.clear();
     currentCall_.reset();
     pendingImages_.clear();
+    steeringImages_.clear();
+    steering_.clear();
     pendingBlind_.reset();
     ++generation_;
     running_ = true;
     requestStep();
+}
+
+void Agent::steer(const QString &text, const QString &source, const QList<ImageAttachment> &images) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty() || !running_) return;
+    const QString resolvedSource = source.isEmpty() ? u"live-text"_s : source;
+    steering_.push(trimmed, resolvedSource, QDateTime::currentMSecsSinceEpoch());
+    if (!images.isEmpty()) steeringImages_ = images;
+    emit steered(trimmed, resolvedSource);
+
+    // If we are currently waiting on an in-flight model stream (no tool running yet), cancel the
+    // stale response immediately and replan with the user's new instruction right away.
+    if (stream_ && !currentCall_.has_value()) {
+        std::shared_ptr<ChatStream> stale = std::move(stream_);
+        stale->disconnect(this);
+        stale->cancel();
+        pendingBlind_.reset();
+        consecutiveContinuations_ = 0;
+        if (step_ > 0) --step_;
+        requestStep();
+    }
+}
+
+QString Agent::takeSteeringMessage() {
+    if (steering_.isEmpty()) return {};
+    return SteeringQueue::formatForAgent(steering_.drain());
+}
+
+void Agent::injectPendingSteering() {
+    const QString message = takeSteeringMessage();
+    const QList<ImageAttachment> images = std::exchange(steeringImages_, {});
+    if (!message.isEmpty() && conversation_) {
+        if (!images.isEmpty()) {
+            conversation_->addUser(message, images);
+        } else {
+            conversation_->addUser(message);
+        }
+    }
 }
 
 void Agent::cancel(const QString &note) {
@@ -60,18 +105,37 @@ void Agent::cancel(const QString &note) {
 
 // When the screen can be read as text, a blind model is not stuck: the notice says so.
 QString Agent::textScreenHint() const {
-    for (const ToolSpec &spec : offeredTools()) {
-        if (spec.name == u"screen_snapshot"_s) return u" The screen can still be read as text with screen_snapshot."_s;
+    if (knownToolNames().contains(u"screen_snapshot"_s)) {
+        return u" The screen can still be read as text with screen_snapshot."_s;
     }
     return {};
 }
 
-QList<ToolSpec> Agent::offeredTools() const {
-    QList<ToolSpec> tools = registry_->specs();
-    if (!hidden_.isEmpty()) {
-        tools.removeIf([this](const ToolSpec &spec) { return hidden_.contains(spec.name); });
+void Agent::refreshOfferedCache() const {
+    const quint64 regRev = registry_->revision();
+    if (cachedRegistryRev_ == regRev && cachedHiddenRev_ == hiddenRev_) return;
+    cachedRegistryRev_ = regRev;
+    cachedHiddenRev_ = hiddenRev_;
+    if (hidden_.isEmpty()) {
+        cachedOffered_ = registry_->specs();
+        cachedKnownNames_ = registry_->offeredNames();
+        return;
     }
-    return tools;
+    cachedOffered_ = registry_->specs();
+    cachedOffered_.removeIf([this](const ToolSpec &spec) { return hidden_.contains(spec.name); });
+    cachedKnownNames_.clear();
+    cachedKnownNames_.reserve(cachedOffered_.size());
+    for (const ToolSpec &spec : cachedOffered_) cachedKnownNames_.insert(spec.name);
+}
+
+const QList<ToolSpec> &Agent::offeredTools() const {
+    refreshOfferedCache();
+    return cachedOffered_;
+}
+
+const QSet<QString> &Agent::knownToolNames() const {
+    refreshOfferedCache();
+    return cachedKnownNames_;
 }
 
 void Agent::requestStep() {
@@ -83,6 +147,7 @@ void Agent::requestStep() {
         return;
     }
     ++step_;
+    injectPendingSteering();
     sendStep();
 }
 
@@ -204,43 +269,93 @@ void Agent::onStepFinished(ChatStream *stream, FinishReason reason) {
     // Calls written as text: the convention for providers without tools, and a habit of some
     // models even with them.
     if (calls.isEmpty()) {
-        QStringList known;
-        for (const ToolSpec &spec : offeredTools()) known.append(spec.name);
-        TextToolParser::Parsed parsed = TextToolParser::parse(text, known);
+        TextToolParser::Parsed parsed = TextToolParser::parse(text, knownToolNames());
         if (!parsed.calls.isEmpty()) {
             for (qsizetype i = 0; i < parsed.calls.size(); ++i) parsed.calls[i].id = u"text_%1_%2"_s.arg(step_).arg(i + 1);
             text = parsed.text;
             calls = parsed.calls;
         }
     }
-    // What the filter held back while the reply streamed: everything after the words already shown.
-    if (filtering_) {
+
+    const auto flushFiltered = [this](const QString &visible) {
+        if (!filtering_) return;
         const QString shown = filter_.shown();
         qsizetype start = 0;    // the filter never shows leading whitespace
-        while (start < text.size() && text.at(start).isSpace()) ++start;
+        while (start < visible.size() && visible.at(start).isSpace()) ++start;
         qsizetype common = 0;
-        while (common < shown.size() && start + common < text.size() && shown.at(common) == text.at(start + common)) {
+        while (common < shown.size() && start + common < visible.size() && shown.at(common) == visible.at(start + common)) {
             ++common;
         }
-        if (const QString rest = text.mid(start + common); !rest.trimmed().isEmpty()) emit textDelta(rest);
+        if (const QString rest = visible.mid(start + common); !rest.trimmed().isEmpty()) emit textDelta(rest);
+    };
+
+    if (calls.isEmpty() && !steering_.isEmpty()) {
+        flushFiltered(text);
+        if (!text.trimmed().isEmpty() && !text.endsWith(u'\n')) emit textDelta(u"\n"_s);
+        if (!text.isEmpty()) conversation_->addAssistant(text);
+        injectPendingSteering();
+        consecutiveContinuations_ = 0;
+        requestStep();
+        return;
     }
+
+    if (calls.isEmpty() && autoContinue_ && step_ < maxSteps_) {
+        const CompletionGuard::Decision decision =
+            CompletionGuard::evaluate(reason, text, knownToolNames(), consecutiveContinuations_, maxContinuations_);
+        if (decision.trigger != CompletionGuard::Trigger::None) {
+            const bool hideBrokenMarkup = decision.trigger == CompletionGuard::Trigger::MalformedToolCall;
+            const QString visible = hideBrokenMarkup ? CompletionGuard::cleanVisibleText(text) : text;
+            flushFiltered(visible);
+            if (!visible.trimmed().isEmpty() && !visible.endsWith(u'\n')) emit textDelta(u"\n"_s);
+            if (!text.isEmpty()) conversation_->addAssistant(text);
+            conversation_->addUser(decision.prompt);
+            ++consecutiveContinuations_;
+            qCDebug(lcAi) << "Agent auto-continuing after mid-task stop (trigger" << int(decision.trigger)
+                          << "round" << consecutiveContinuations_ << "of" << maxContinuations_ << ")";
+            requestStep();
+            return;
+        }
+    }
+
+    // What the filter held back while the reply streamed: everything after the words already shown.
+    flushFiltered(text);
 
     if (calls.isEmpty()) {
         if (!text.isEmpty()) conversation_->addAssistant(text);
         stop(std::nullopt, reason);
         return;
     }
+    consecutiveContinuations_ = 0;
     conversation_->addAssistant(text, calls);
     pendingCalls_ = calls;
     runNextTool();
 }
 
 void Agent::runNextTool() {
+    // If the user interrupted/steered mid-batch, skip any unexecuted remaining tool calls right now
+    // (recording paired tool results so the API conversation stays valid) and replan immediately.
+    if (!pendingCalls_.isEmpty() && !steering_.isEmpty()) {
+        for (const ToolCall &skipped : std::as_const(pendingCalls_)) {
+            conversation_->addToolResult(skipped.id, skipped.name,
+                                         u"Skipped: user interrupted with a new live instruction."_s);
+        }
+        pendingCalls_.clear();
+    }
     if (pendingCalls_.isEmpty()) {
-        // Tool messages carry text only; images (screenshots) go back as a user message.
-        if (!pendingImages_.isEmpty()) {
+        // Tool messages carry text only; images (screenshots) and live steering notes go back as a user message.
+        const QString steeringText = takeSteeringMessage();
+        const QList<ImageAttachment> steerImgs = std::exchange(steeringImages_, {});
+        if (!steerImgs.isEmpty()) {
+            pendingImages_ = steerImgs; // fresher live screen supersedes older tool frame
+        }
+        if (!pendingImages_.isEmpty() && !steeringText.isEmpty()) {
+            conversation_->addUser(u"[Image returned by the tool call above]\n\n"_s + steeringText, pendingImages_);
+            pendingImages_.clear();
+        } else if (!pendingImages_.isEmpty()) {
             conversation_->addUser(u"[Image returned by the tool call above]"_s, pendingImages_);
             pendingImages_.clear();
+        } else if (!steeringText.isEmpty()) {
+            conversation_->addUser(steeringText);
         }
         requestStep();
         return;
@@ -252,7 +367,9 @@ void Agent::runNextTool() {
     const QJsonDocument arguments = QJsonDocument::fromJson(call.argumentsJson.toUtf8(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !arguments.isObject()) {
         const QString message = u"Error: the arguments were not a valid JSON object (%1)."_s.arg(parseError.errorString());
-        conversation_->addToolResult(call.id, call.name, message);
+        const QString forModel = message
+            + u" Re-issue the tool call with a valid JSON object of arguments and continue completing the request."_s;
+        conversation_->addToolResult(call.id, call.name, forModel);
         currentCall_.reset();
         emit toolFinished(call.name, false, message, 0);
         runNextTool();
@@ -280,7 +397,24 @@ void Agent::runNextTool() {
                        [this, generation, call, timer](Result<ToolResult> result) {
         if (generation != generation_) return;  // cancelled meanwhile
         currentCall_.reset();
-        const QString text = result ? result.value().text : u"Error: "_s + result.error().message;
+        QString text = result ? result.value().text : u"Error: "_s + result.error().message;
+        if (result) {
+            lastFailedSignature_.clear();
+            sameFailureCount_ = 0;
+        } else {
+            const QString sig = call.name + u':' + call.argumentsJson.trimmed();
+            if (sig == lastFailedSignature_) {
+                ++sameFailureCount_;
+            } else {
+                lastFailedSignature_ = sig;
+                sameFailureCount_ = 1;
+            }
+            if (sameFailureCount_ >= 2) {
+                text += u"\n[Note: This exact tool call failed %1 times in a row. Do not repeat identical arguments — "
+                        "inspect current state first or switch to an alternative tool to finish the user's request.]"_s
+                            .arg(sameFailureCount_);
+            }
+        }
         conversation_->addToolResult(call.id, call.name, text);
         if (result && result.value().image) pendingImages_.append(*result.value().image);
         const QString summary = result ? summarize(result.value().text)
@@ -296,12 +430,15 @@ void Agent::closeOpenCalls(const QString &text) {
     currentCall_.reset();
     pendingCalls_.clear();
     pendingImages_.clear();
+    steeringImages_.clear();
 }
 
 void Agent::stop(std::optional<Error> error, FinishReason reason) {
     if (!running_) return;
     const QString cancelled = cancelNote_.isEmpty() ? u"Cancelled by the user."_s : cancelNote_;
     closeOpenCalls(reason == FinishReason::Cancelled ? cancelled : u"Not run."_s);
+    steering_.clear();
+    steeringImages_.clear();
     ++generation_;
     running_ = false;
     stream_.reset();

@@ -17,6 +17,7 @@ public:
     void setSystemPrompt(const QString &prompt) { systemPrompt_ = prompt; }
     const QString &systemPrompt() const { return systemPrompt_; }
     void setHistoryBudget(qsizetype chars) { historyBudget_ = chars; }
+    void setMaxMessages(qsizetype count) { maxMessages_ = count; }
 
     void addUser(const QString &text, const QList<ImageAttachment> &images = {});
     void addAssistant(const QString &text, const QList<ToolCall> &toolCalls = {});
@@ -39,6 +40,7 @@ private:
     QString systemPrompt_;
     QList<ChatMessage> messages_;
     qsizetype historyBudget_{48'000};
+    qsizetype maxMessages_{0};      // 0 = unlimited (budget-only); >0 caps Live Mode sliding window
 };
 
 } // namespace nexa

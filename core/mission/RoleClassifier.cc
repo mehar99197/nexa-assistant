@@ -14,13 +14,17 @@ const QRegularExpression &pattern(AgentRole role) {
         uR"(\b(?:on|from|to|in) (?:my|the) (?:phone|mobile|android)\b|\bmy phone\b|\bandroid\b|\bsms\b|\btext messages?\b)"_s,
         options);
     static const QRegularExpression screen(
-        uR"(\b(?:my|the|this) screen\b|\bscreenshot\b|\bsee this\b|\blook at (?:this|that)\b|\bclick (?:on |the |that )|)"
+        uR"(\b(?:my|the|this) (?:screen|camera|webcam)\b|\bscreenshot\b|\bcamera (?:photo|snapshot)\b|\bsee this\b|)"
+        uR"(\blook (?:at (?:this|that)|through (?:my|the) (?:camera|webcam))\b|\bclick (?:on |the |that )|)"
         uR"(\bbuttons?\b|\bdialog\b|\bwindows?\b(?! ?(?:10|11|pc|laptop))|\btype (?:into|in) )"_s,
         options);
     static const QRegularExpression web(
         uR"(https?://|\bwww\.|\b[a-z0-9-]+\.(?:com|org|net|io|pk|edu|gov|dev|ai|co|uk|in|me|app)\b|\bwebsites?\b|)"
-        uR"(\bweb ?pages?\b|\bbrows(?:e|er|ing)\b|\bgoogle\b|\bsearch (?:the )?(?:web|online|internet)\b|\bonline\b|)"
-        uR"(\byoutube\b|\bgithub\b|\bamazon\b|\blog ?in (?:to|on)\b|\bsign (?:up|in) (?:to|on|at)\b|)"
+        uR"(\bweb ?pages?\b|\bbrows(?:e|ers?|ing)\b|\bchrome\b|\bgoogle ?chrome\b|\bmsedge\b|\bmicrosoft ?edge\b|)"
+        uR"(\bfirefox\b|\bbrave\b|\bchromium\b|\b(?:open|launch|start)(?:chrome|edge|firefox|brave|browser)\b|)"
+        uR"(\btabs?\b|\bgoogle\b|\bsearch (?:the )?(?:web|online|internet)\b|\bonline\b|\byoutube\b|\bgithub\b|)"
+        uR"(\bamazon\b|\blog ?in (?:to|on)\b|\bsign (?:up|in) (?:to|on|at)\b|\bassignments?\b|\bhomework\b|)"
+        uR"(\bclassroom\b|\bcanvas\b|\bmoodle\b|\bblackboard\b|\bcoursera\b|\bportal\b|)"
         uR"(\bfill (?:in |out )?(?:the |a |this |that )?forms?\b|\binbox\b|\be-?mails?\b|\bmail\b|\bgmail\b)"_s,
         options);
     static const QRegularExpression code(
@@ -52,8 +56,8 @@ AgentRole RoleClassifier::classify(const QString &text) {
 AgentRole RoleClassifier::forTool(QStringView toolName) {
     if (toolName.startsWith(u"android_"_s)) return AgentRole::Phone;
     if (toolName.startsWith(u"browser_"_s)) return AgentRole::Web;
-    if (toolName == u"take_screenshot"_s || toolName.startsWith(u"screen_"_s) || toolName.startsWith(u"mouse_"_s)
-        || toolName == u"type_text"_s || toolName == u"press_keys"_s) {
+    if (toolName == u"take_screenshot"_s || toolName.startsWith(u"screen_"_s) || toolName.startsWith(u"camera_"_s)
+        || toolName.startsWith(u"mouse_"_s) || toolName == u"type_text"_s || toolName == u"press_keys"_s) {
         return AgentRole::Screen;
     }
     return AgentRole::General;

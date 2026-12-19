@@ -98,3 +98,36 @@ TEST_CASE("PolicyEngine: a browser click asks in confirm-risky mode with its own
     CHECK_FALSE(risky.evaluate(type, QJsonObject{{u"text"_s, u"rm -rf /"_s}}).destructive);
     CHECK_FALSE(PolicyEngine(PolicyMode::Autonomous).evaluate(click, {}).needsConfirmation);
 }
+
+TEST_CASE("PolicyEngine delegates to Smart Live Safeguards when liveSafeguardsActive is enabled") {
+    PolicyEngine policy(PolicyMode::Autonomous);
+    policy.setLiveSafeguards(true);
+    CHECK(policy.liveSafeguardsActive());
+
+    const ToolSpec click{u"mouse_click"_s, u"Click"_s, {}, true, true, u"clicks for you"_s};
+    const ToolSpec act{u"screen_act"_s, u"Act"_s, {}, true, true, u"controls your screen"_s};
+    const ToolSpec overlay{u"overlay_annotate"_s, u"Overlay"_s, {}, false, false, {}};
+
+    // Supervised GUI navigation auto-executes even when base policy is ConfirmAll.
+    PolicyEngine strictPolicy(PolicyMode::ConfirmAll);
+    strictPolicy.setLiveSafeguards(true);
+    CHECK_FALSE(strictPolicy.evaluate(click, QJsonObject{{u"x"_s, 100}, {u"y"_s, 100}}).needsConfirmation);
+    CHECK_FALSE(strictPolicy.evaluate(overlay, QJsonObject{{u"kind"_s, u"box"_s}}).needsConfirmation);
+
+    // Destructive, root, and sensitive GUI targets require confirmation even when base policy is Autonomous.
+    const PolicyDecision root = policy.evaluate(kRootCommand, command(u"apt update"_s));
+    CHECK(root.needsConfirmation);
+    CHECK_FALSE(root.reason.isEmpty());
+
+    const PolicyDecision wipe = policy.evaluate(kRunCommand, command(u"rm -rf /tmp/old"_s));
+    CHECK(wipe.needsConfirmation);
+    CHECK(wipe.destructive);
+
+    const PolicyDecision pay = policy.evaluate(act, QJsonObject{{u"target"_s, u"Pay Now"_s}});
+    CHECK(pay.needsConfirmation);
+    CHECK_FALSE(pay.reason.isEmpty());
+
+    // Disabling live safeguards restores Autonomous behavior immediately.
+    policy.setLiveSafeguards(false);
+    CHECK_FALSE(policy.evaluate(kRootCommand, command(u"apt update"_s)).needsConfirmation);
+}

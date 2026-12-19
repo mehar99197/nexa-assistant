@@ -80,7 +80,10 @@ void ToolExecutor::execute(const QString &toolName, const QJsonObject &arguments
         invoke(id, action, tool, arguments, context, decision.destructive, false);
         return;
     }
-    if (!confirmer_) {
+    const bool useLiveConfirmer =
+        bool(liveConfirmer_) && (!liveConfirmerOnlyLiveSources_ || context.source.startsWith(u"live"_s));
+    const Confirmer &activeConfirmer = useLiveConfirmer ? liveConfirmer_ : confirmer_;
+    if (!activeConfirmer) {
         report(id, action, Error{ErrorCode::PermissionDenied, u"Needs confirmation, but no one can be asked"_s}, 0);
         return;
     }
@@ -93,7 +96,7 @@ void ToolExecutor::execute(const QString &toolName, const QJsonObject &arguments
     // answered, since a connector that went or listed its tools again has deleted the old one.
     // An answer to a question its task withdrew (cancelTask) is ignored.
     const QPointer<ToolExecutor> self(this);
-    confirmer_(request, [self, id, action, toolName, arguments, context, decision](bool allowed) {
+    activeConfirmer(request, [self, id, action, toolName, arguments, context, decision](bool allowed) {
         if (!self || action->reported) return;
         if (!allowed) {
             self->report(id, action, Error{ErrorCode::PermissionDenied, u"The user declined this action"_s}, 0);

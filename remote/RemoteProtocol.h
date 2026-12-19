@@ -50,14 +50,40 @@ struct ThemeStyle {
     bool operator==(const ThemeStyle &) const = default;
 };
 
+// Synchronized Nexa Live state mirrored between the PC's LiveModeController and paired Android /
+// remote clients so every control, safeguard prompt, and status ticker stays identical across devices.
+struct LiveState {
+    bool active{false};
+    QString phase;              // "off"|"starting"|"watching"|"listening"|"thinking"|"acting"|"guiding"|"approval"|"paused"|"stopping"
+    QString mode;               // "act" | "guide"
+    QString engine;             // "gemini-live" | "universal"
+    QString engineLabel;        // e.g. "Gemini Live" or active PC provider name
+    QString inputMode;          // "voice" | "text"
+    bool micMuted{false};
+    QString ticker;
+    bool paused{false};
+    QString pauseReason;
+    bool guidedAvailable{false};
+    QString guidedLabel;
+    bool geminiAvailable{false};
+    quint64 approvalId{0};
+    QString approvalTool;
+    QString approvalSummary;
+    QString approvalRisk;
+
+    bool operator==(const LiveState &) const = default;
+};
+
 // What a client may send.
 struct ClientMessage {
-    enum class Type { Hello, Text, Cancel, Ping, Unlock, Answer };
+    enum class Type { Hello, Text, Cancel, Ping, Unlock, Answer, LiveAction };
     Type type{Type::Ping};
     QString token;      // Hello: the token pairing handed out
     QString text;       // Text: the request, as typed
-    quint64 id{0};      // Answer: the question answered (approval's id)
-    bool allow{false};  // Answer: yes or no
+    QString action;     // LiveAction: "enter"|"exit"|"mode"|"engine"|"steer"|"pause"|"resume"|"stop"|"do_it"|"answer"|"input_mode"|"mic_mute"
+    QString arg;        // LiveAction: optional text / mode / state argument
+    quint64 id{0};      // Answer / LiveAction(answer): the question answered (approval's id)
+    bool allow{false};  // Answer / LiveAction(answer): yes or no
 };
 
 // Anything malformed, unknown or oversized is refused rather than guessed at.
@@ -90,12 +116,16 @@ QByteArray lock(bool locked, const QString &text);
 // A question a task waits on (the confirm-risky policy's), answered with answer(id, allow); settled when it was.
 QByteArray approval(quint64 id, const QString &agent, const QString &tool, const QString &question);
 QByteArray settled(quint64 id, bool allowed);
+// Nexa Live state, throttled screen-frame notification, and visual overlay scene JSON.
+QByteArray liveState(const LiveState &state);
+QByteArray liveFrame(quint64 seq, int width, int height, int realWidth, int realHeight);
+QByteArray liveOverlay(const QString &sceneJson);
 
 // The same messages as Nexa's own phone app reads them (the browser page reads the JSON itself).
 struct ServerMessage {
     enum class Type {
         Welcome, Accepted, Delta, Step, Finished, Failed, Transcript, Speech, Busy, Error, Pong, State, Lock, Approval,
-        Settled, Routes, Theme,
+        Settled, Routes, Theme, LiveState, LiveFrame, LiveOverlay,
     };
     Type type{Type::Pong};
     QString text;       // Accepted, Delta, Step, Failed, Transcript, Error: the words; Lock: until when; Approval: the question
@@ -119,6 +149,13 @@ struct ServerMessage {
     QList<RemoteRoute> routes;  // Welcome, Routes: the ways to this PC
     QString fingerprint;        // Welcome: Nexa's own certificate
     std::optional<ThemeStyle> theme; // Welcome, Theme: PC colour palette & design tokens
+    std::optional<LiveState> live;   // LiveState: mirrored PC Nexa Live session state
+    quint64 seq{0};                  // LiveFrame: monotonic screen frame sequence
+    int width{0};                    // LiveFrame: encoded JPEG width
+    int height{0};                   // LiveFrame: encoded JPEG height
+    int realWidth{0};                // LiveFrame: screen width
+    int realHeight{0};               // LiveFrame: screen height
+    QString overlayJson;             // LiveOverlay: OverlayScene::toJsonString payload
 };
 
 // Unknown types are refused; missing fields take their empty value.
@@ -131,5 +168,6 @@ QByteArray cancel();
 QByteArray ping();
 QByteArray unlock();                            // Unlock PC
 QByteArray answer(quint64 id, bool allow);      // Approve / Deny
+QByteArray liveAction(const QString &action, const QString &arg = {}, quint64 id = 0, bool allow = false);
 
 } // namespace nexa::remote

@@ -304,13 +304,18 @@ TEST_CASE("Tasks are paused, resumed, stopped, approved and asked about by voice
     REQUIRE(add);
     CHECK(add->control == Control::AddTask);
     CHECK(add->target == u"write unit tests and run them"_s);
-    CHECK(routed(u"that's all"_s)->control == Control::EndConversation);
-    CHECK(routed(u"go to sleep"_s)->control == Control::EndConversation);
+    for (const QString &text : {u"that's all"_s, u"thats all"_s, u"that is all"_s, u"okay, that's all"_s,
+                                u"that's all for now"_s, u"thank you, that's all"_s, u"go to sleep"_s}) {
+        INFO(text.toStdString());
+        const auto match = routed(text);
+        REQUIRE(match);
+        CHECK(match->control == Control::EndConversation);
+    }
 
     // Ordinary talk is not a command.
     for (const QString &text : {u"pause the video"_s, u"no problem, thanks"_s, u"yes I know the answer is four"_s,
                                 u"what are you doing tomorrow in Lahore"_s, u"add salt to the task list on my phone app"_s,
-                                u"stop the music"_s}) {
+                                u"stop the music"_s, u"that's all I remember"_s}) {
         INFO(text.toStdString());
         const auto match = routed(text);
         CHECK((!match || match->control == Control::None));
@@ -341,5 +346,111 @@ TEST_CASE("Hardcore mode is switched on and the laptop unlocked by voice, and no
         INFO(text.toStdString());
         const auto match = routed(text);
         CHECK((!match || (match->control != Control::Unlock && match->control != Control::HardcoreOn)));
+    }
+}
+
+TEST_CASE("IntentRouter matches glued verb+app names without false positives on English words") {
+    Fixture f;
+    f.catalog.scores.insert(u"chrome"_s, 1.0);
+    f.catalog.scores.insert(u"ly"_s, 0.5);       // below 0.90 glued threshold
+
+    const auto openChrome = f.router.route(u"openchrome"_s);
+    REQUIRE(openChrome.has_value());
+    CHECK(openChrome->toolName == u"open_app"_s);
+    CHECK(openChrome->arguments.value(u"name"_s).toString() == u"chrome"_s);
+
+    const auto launchFirefox = f.router.route(u"launchfirefox"_s);
+    REQUIRE(launchFirefox.has_value());
+    CHECK(launchFirefox->toolName == u"open_app"_s);
+    CHECK(launchFirefox->arguments.value(u"name"_s).toString() == u"firefox"_s);
+
+    const auto closeChrome = f.router.route(u"closechrome"_s);
+    REQUIRE(closeChrome.has_value());
+    CHECK(closeChrome->toolName == u"close_app"_s);
+    CHECK(closeChrome->arguments.value(u"name"_s).toString() == u"chrome"_s);
+
+    // Ordinary words never match glued app intents.
+    CHECK(toolOf(f.router, u"openly"_s) == u"<none>"_s);
+    CHECK(toolOf(f.router, u"startup"_s) == u"<none>"_s);
+    CHECK(toolOf(f.router, u"closely"_s) == u"<none>"_s);
+}
+
+TEST_CASE("IntentRouter::routeCompound chains safe fast-path steps and preserves agent tails") {
+    Fixture f;
+    f.catalog.scores.insert(u"chrome"_s, 1.0);
+
+    // route() still returns nullopt for compound requests (existing contract).
+    CHECK_FALSE(f.router.route(u"openchrome and check assaignments"_s).has_value());
+    CHECK_FALSE(f.router.route(u"open firefox and set volume to 30"_s).has_value());
+
+    // Prefix-to-agent: "openchrome and check assaignments"
+    const auto web = f.router.routeCompound(u"openchrome and check assaignments"_s);
+    REQUIRE(web.has_value());
+    REQUIRE(web->steps.size() == 1);
+    CHECK(web->steps.first().toolName == u"open_app"_s);
+    CHECK(web->steps.first().arguments.value(u"name"_s).toString() == u"chrome"_s);
+    CHECK(web->agentTail == u"check assaignments"_s);
+
+    // Pure multi-step fast-path (no agent tail).
+    const auto pure = f.router.routeCompound(u"open firefox and set volume to 30, then mute"_s);
+    REQUIRE(pure.has_value());
+    REQUIRE(pure->steps.size() == 3);
+    CHECK(pure->steps.at(0).toolName == u"open_app"_s);
+    CHECK(pure->steps.at(1).toolName == u"set_volume"_s);
+    CHECK(pure->steps.at(1).arguments.value(u"level"_s).toInt() == 30);
+    CHECK(pure->steps.at(2).toolName == u"mute"_s);
+    CHECK(pure->agentTail.isEmpty());
+
+    // Non-chainable tools (run_command) are never pre-chained.
+    CHECK_FALSE(f.router.routeCompound(u"run ls and open firefox"_s).has_value());
+}
+
+TEST_CASE("IntentRouter recognises Nexa Live mode control phrases without swallowing ordinary chat") {
+    Fixture f;
+    const auto routed = [&f](const QString &text) { return f.router.route(text); };
+
+    for (const QString &text : {u"live mode"_s, u"start live mode"_s, u"open live mode"_s, u"enter live mode"_s,
+                                u"Hey Nexa, start live mode please"_s, u"turn on live mode"_s}) {
+        INFO(text.toStdString());
+        const auto match = routed(text);
+        REQUIRE(match.has_value());
+        CHECK(match->control == Control::LiveModeOn);
+    }
+    for (const QString &text : {u"exit live mode"_s, u"stop live mode"_s, u"close live mode"_s, u"live mode off"_s}) {
+        INFO(text.toStdString());
+        const auto match = routed(text);
+        REQUIRE(match.has_value());
+        CHECK(match->control == Control::LiveModeOff);
+    }
+    for (const QString &text : {u"guide mode"_s, u"show me mode"_s, u"switch to guide mode"_s}) {
+        INFO(text.toStdString());
+        const auto match = routed(text);
+        REQUIRE(match.has_value());
+        CHECK(match->control == Control::LiveGuideMode);
+    }
+    for (const QString &text : {u"act mode"_s, u"switch to act mode"_s}) {
+        INFO(text.toStdString());
+        const auto match = routed(text);
+        REQUIRE(match.has_value());
+        CHECK(match->control == Control::LiveActMode);
+        CHECK(match->target.isEmpty());
+    }
+    for (const QString &text : {u"do it for me"_s, u"Nexa, do it for me!"_s, u"please do it for me"_s}) {
+        INFO(text.toStdString());
+        const auto match = routed(text);
+        REQUIRE(match.has_value());
+        CHECK(match->control == Control::LiveActMode);
+        CHECK(match->target == u"act-guided"_s);
+    }
+    // Bare "do it" remains Approve for TaskIntent.
+    REQUIRE(routed(u"do it"_s).has_value());
+    CHECK(routed(u"do it"_s)->control == Control::Approve);
+
+    // Ordinary chat must never be swallowed.
+    for (const QString &text : {u"what is live mode"_s, u"how do I use guide mode"_s, u"show me how to fix cmake"_s,
+                                u"can you do it for me tomorrow"_s, u"explain act mode in detail"_s}) {
+        INFO(text.toStdString());
+        const auto match = routed(text);
+        CHECK((!match || match->control == Control::None));
     }
 }

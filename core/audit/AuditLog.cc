@@ -63,12 +63,19 @@ QJsonObject AuditLog::toJson(const Entry &entry) {
 
 Result<void> AuditLog::append(const Entry &entry) const {
     const QString dir = QFileInfo(path_).absolutePath();
-    if (!QDir().mkpath(dir)) return Error{ErrorCode::Io, u"Cannot create %1"_s.arg(dir)};
+    if (ensuredDir_ != dir) {
+        if (!QDir().mkpath(dir)) return Error{ErrorCode::Io, u"Cannot create %1"_s.arg(dir)};
+        ensuredDir_ = dir;
+    }
 
     QFile file(path_);
     const bool created = !file.exists();
     if (!file.open(QIODevice::WriteOnly | QIODevice::Append)) {
-        return Error{ErrorCode::Io, u"Cannot write %1: %2"_s.arg(path_, file.errorString())};
+        ensuredDir_.clear();
+        if (!QDir().mkpath(dir) || !file.open(QIODevice::WriteOnly | QIODevice::Append)) {
+            return Error{ErrorCode::Io, u"Cannot write %1: %2"_s.arg(path_, file.errorString())};
+        }
+        ensuredDir_ = dir;
     }
     if (created) file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     file.write(QJsonDocument(toJson(entry)).toJson(QJsonDocument::Compact) + '\n');

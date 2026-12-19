@@ -4,6 +4,7 @@
 #include "app/RemoteAccess.h"
 
 #include "app/BrowserSettingsPage.h"
+#include "app/LiveSettingsPage.h"
 #include "app/MemorySettingsPage.h"
 #include "app/MissionSettingsPage.h"
 #include "app/ProviderGalleryDialog.h"
@@ -13,6 +14,7 @@
 #include "app/VoiceSampleDialog.h"
 
 #include "core/account/AccountManager.h"
+#include "core/agent/Persona.h"
 #include "core/ai/IAiProvider.h"
 #include "app/GlobalShortcuts.h"
 #include "remote/PairingManager.h"
@@ -107,6 +109,12 @@ QStringList installedWhisperModels() {
     return models;
 }
 
+bool hasGeminiApiKey(const Config &config) {
+    return std::any_of(config.providers.cbegin(), config.providers.cend(), [](const ProviderConfig &provider) {
+        return provider.kind == kKindGemini && !provider.apiKey.trimmed().isEmpty();
+    });
+}
+
 } // namespace
 
 SettingsDialog::SettingsDialog(Config config, ProviderRegistry *registry, HttpClient *http, SystemStatus status,
@@ -124,6 +132,9 @@ SettingsDialog::SettingsDialog(Config config, ProviderRegistry *registry, HttpCl
     addPage(missionPage_, tr("Mission"));
     voicePage_ = buildVoiceTab();
     addPage(voicePage_, tr("Voice"));
+    livePage_ = new LiveSettingsPage(config_.live, this);
+    livePage_->setGeminiKeyDetected(hasGeminiApiKey(config_));
+    addPage(livePage_, tr("Live Mode"));
 #ifdef Q_OS_WIN
     addPage(buildHelperTab(), tr("Permissions"));
 #else
@@ -146,6 +157,10 @@ SettingsDialog::SettingsDialog(Config config, ProviderRegistry *registry, HttpCl
     // Back on Providers: the sign-in shown there is looked at again (not within 20 s of the last look).
     connect(tabs_, &QTabWidget::currentChanged, this, [this](int index) {
         if (tabs_->widget(index) == tabOf(providersPage_)) checkSignIn();
+        if (livePage_ && tabs_->widget(index) == tabOf(livePage_)) {
+            storeProvider();
+            livePage_->setGeminiKeyDetected(hasGeminiApiKey(config_));
+        }
     });
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -305,6 +320,8 @@ void SettingsDialog::accept() {
     config_.policyMode = policyCombo_->currentData().toString();
     if (!themeChoice_.isEmpty()) config_.ui.theme = themeChoice_;
     if (const QListWidgetItem *design = designGallery_->currentItem()) config_.ui.design = design->data(Qt::UserRole).toString();
+    if (personaCombo_) config_.ui.persona = personaCombo_->currentData().toString();
+    if (personaNoteEdit_) config_.ui.personaNote = personaNoteEdit_->text().trimmed().left(600);
     storeConnector();
     if (const QString name = wakeNameEdit_->text().trimmed(); !name.isEmpty()) {
         if (const Result<void> checked = WakePhrases::check(name); !checked) {
@@ -337,8 +354,9 @@ void SettingsDialog::accept() {
     config_.remote.ngrok = ngrokCheck_->isChecked();
     config_.remote.ngrokDomain = ngrokDomain_->text().trimmed().toLower();
     browserPage_->store(config_.browser);
+    if (livePage_) livePage_->store(config_.live);
     memoryPage_->store(config_.memory);
-    missionPage_->store(config_.mission);
+    missionPage_->store(config_.mission, config_.agent);
     skillsPage_->store(config_.skills);
     if (accountPage_) accountPage_->store(config_.localApi);
     // The memory's own file, not the config: what the page changed, applied to the memory as it is now.
@@ -987,7 +1005,7 @@ void SettingsDialog::updateVoiceStatus() {
     if (!VoiceBackends::whisperBuilt()) {
         whisperStatus_->setText(tr("This build has no local recognition (configure with -DNEXA_BUILD_WHISPER=ON)."));
         whisperDownloadButton_->hide();
-        wakeCheck_->setEnabled(false);
+        wakeCheck_->setEnabled(status_.sherpa && status_.sherpa->load());
         return;
     }
     const QString model = whisperCombo_->currentText().trimmed();
@@ -1209,7 +1227,11 @@ void SettingsDialog::testVoice() {
     });
     connect(testSpeech_.get(), &ITextToSpeech::finished, this, [this] { voiceTestResult_->setText(tr("Done.")); });
     voiceTestResult_->setText(tr("Speaking with %1…").arg(testSpeech_->name()));
-    testSpeech_->speak(tr("Hello! This is how Nexa sounds."));
+    if (trial.voice.piperVoice.startsWith(u"ur_"_s, Qt::CaseInsensitive)) {
+        testSpeech_->speak(u"السلام علیکم! نیکسہ کی اردو آواز بالکل تیار ہے۔"_s);
+    } else {
+        testSpeech_->speak(tr("Hello! This is how Nexa sounds."));
+    }
 }
 
 // Settings → Helper: whether the root-privileged part is installed, what it is needed for, and
@@ -2037,7 +2059,8 @@ QWidget *SettingsDialog::buildGeneralTab() {
             const QString key = status_.shortcuts->trigger(id);
             return key.isEmpty() ? tr("no key yet") : key;
         };
-        hotkeys = tr("Talk: %1 · Stop everything: %2").arg(describe(u"talk"_s), describe(u"panic"_s));
+        hotkeys = tr("Talk: %1 · Live Mode: %2 · Stop everything: %3")
+                      .arg(describe(u"talk"_s), describe(u"live_mode"_s), describe(u"panic"_s));
     } else {
         hotkeys = tr("not available — the desktop did not grant global hotkeys");
     }
@@ -2139,7 +2162,33 @@ QWidget *SettingsDialog::buildGeneralTab() {
         showTheme(NexaDesigns::resolve(current->data(Qt::UserRole).toString()).palette);
     });
 
+    auto *personaGroup = new QGroupBox(tr("Persona & control style"), page);
+    auto *personaLayout = new QVBoxLayout(personaGroup);
+    auto *personaRow = new QHBoxLayout;
+    personaCombo_ = new QComboBox(personaGroup);
+    personaCombo_->setObjectName(u"personaCombo"_s);
+    for (const PersonaSpec &spec : Personas::all()) {
+        personaCombo_->addItem(u"%1 — %2"_s.arg(spec.name, spec.summary), spec.id);
+    }
+    selectData(personaCombo_, Personas::resolve(config_.ui.persona).id);
+    auto *wearPersonaTheme = new QPushButton(tr("Use suggested theme"), personaGroup);
+    connect(wearPersonaTheme, &QPushButton::clicked, this, [this] {
+        const PersonaSpec &spec = Personas::resolve(personaCombo_->currentData().toString());
+        showTheme(NexaThemes::resolve(spec.suggestedTheme).id);
+    });
+    personaRow->addWidget(personaCombo_, 1);
+    personaRow->addWidget(wearPersonaTheme);
+    personaNoteEdit_ = new QLineEdit(config_.ui.personaNote, personaGroup);
+    personaNoteEdit_->setObjectName(u"personaNote"_s);
+    personaNoteEdit_->setMaxLength(600);
+    personaNoteEdit_->setPlaceholderText(
+        tr("Optional style preference (e.g. \"use bullet points for multi-step reports\") — full tool control always stays on"));
+    personaLayout->addLayout(personaRow);
+    personaLayout->addWidget(personaNoteEdit_);
+
     auto *layout = new QVBoxLayout(page);
+    layout->addWidget(personaGroup);
+    layout->addSpacing(6);
     layout->addWidget(new QLabel(tr("Design (%n, each its own arrangement and core):", nullptr, int(NexaDesigns::all().size())), page));
     layout->addWidget(designGallery_);
     layout->addSpacing(6);

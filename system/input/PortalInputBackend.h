@@ -30,6 +30,8 @@ public:
     void mouseMoveAbs(int x, int y, int screenWidth, int screenHeight, Done done) override;
     void mouseClick(int button, int count, Done done) override;
     void mouseScroll(int dx, int dy, Done done) override;
+    void mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight, int button,
+                   Done done) override;
 
     // Pure, so the easy-to-flip details are tested. The tools number buttons 1 left, 2 right,
     // 3 middle; the portal wants evdev codes.
@@ -43,6 +45,7 @@ private:
 
     Step keyStep(int code, bool down) const;
     Step buttonStep(int code, bool down) const;
+    Step delayStep(int ms);
     // Runs the steps one after another, stopping at the first that fails. One D-Bus connection keeps
     // them in order; waiting for each answer is what makes "done" mean the events were taken.
     void run(std::vector<Step> steps, Done done, QString note = {});

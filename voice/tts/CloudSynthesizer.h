@@ -4,6 +4,7 @@
 #include "voice/tts/ISpeechSynthesizer.h"
 
 #include <QPointer>
+#include <QStringList>
 
 #include <map>
 
@@ -35,15 +36,25 @@ public:
     void cancel() override;
 
     static QByteArray requestBody(const Settings &settings, const QString &text);
+    // Splits long text into <=200-char chunks for models with a hard input cap (Groq Orpheus).
+    static QStringList splitInput(const Settings &settings, const QString &text);
 
 private:
+    struct Job {
+        Done done;
+        QStringList parts;
+        qsizetype index{0};
+        PcmAudio combined;
+    };
+
+    void sendNext(quint64 id);
     void complete(quint64 id, Result<PcmAudio> result);
 
     HttpClient *http_;
     Settings settings_;
     AudioFileDecoder decoder_;
     quint64 nextId_{0};
-    std::map<quint64, Done> pending_;
+    std::map<quint64, Job> jobs_;
     std::map<quint64, QPointer<QNetworkReply>> replies_;
 };
 

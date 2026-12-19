@@ -19,9 +19,49 @@ namespace nexa {
 
 namespace {
 
+QString stripTrailingJsonCommas(QStringView text) {
+    QString out;
+    out.reserve(text.size());
+    bool inString = false;
+    bool escaped = false;
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (inString) {
+            out.append(c);
+            if (escaped) {
+                escaped = false;
+            } else if (c == u'\\') {
+                escaped = true;
+            } else if (c == u'"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (c == u'"') {
+            inString = true;
+            out.append(c);
+            continue;
+        }
+        if (c == u',') {
+            qsizetype j = i + 1;
+            while (j < text.size() && text.at(j).isSpace()) ++j;
+            if (j < text.size() && (text.at(j) == u'}' || text.at(j) == u']')) {
+                continue;
+            }
+        }
+        out.append(c);
+    }
+    return out;
+}
+
 std::optional<QJsonValue> parseJson(QStringView text) {
+    const QStringView trimmed = text.trimmed();
     QJsonParseError error{};
-    const QJsonDocument document = QJsonDocument::fromJson(text.trimmed().toUtf8(), &error);
+    QJsonDocument document = QJsonDocument::fromJson(trimmed.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError && trimmed.contains(u',')) {
+        const QString cleaned = stripTrailingJsonCommas(trimmed);
+        if (cleaned != trimmed) document = QJsonDocument::fromJson(cleaned.toUtf8(), &error);
+    }
     if (error.error != QJsonParseError::NoError) return std::nullopt;
     if (document.isObject()) return QJsonValue(document.object());
     if (document.isArray()) return QJsonValue(document.array());
@@ -213,23 +253,23 @@ QString describe(const QString &name, const QJsonObject &property, bool required
     return text;
 }
 
-} // namespace
+TextToolParser::Parsed parseKnown(const QString &reply, const QSet<QStringView> &knownSet) {
+    TextToolParser::Parsed parsed;
 
-TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QStringList &known) {
-    Parsed parsed;
-    QSet<QStringView> knownSet;
-    knownSet.reserve(known.size());
-    for (const QString &name : known) knownSet.insert(QStringView(name));
-
-    // O(n) single-pass scan over `<tool_call>…</tool_call>`, `<function_calls>…</function_calls>`
-    // and `<antml:function_calls>…</antml:function_calls>`.
-    constexpr std::array<QStringView, 3> kOpenTags{
+    // O(n) single-pass scan over `<tool_call>…</tool_call>`, `<tool_use>…</tool_use>`,
+    // `<|tool_call|>…<|/tool_call|>`, `<function_calls>…</function_calls>` and
+    // `<antml:function_calls>…</antml:function_calls>`.
+    constexpr std::array<QStringView, 5> kOpenTags{
         u"<tool_call>",
+        u"<tool_use>",
+        u"<|tool_call|>",
         u"<function_calls>",
         u"<antml:function_calls>",
     };
-    constexpr std::array<QStringView, 3> kCloseTags{
+    constexpr std::array<QStringView, 5> kCloseTags{
         u"</tool_call>",
+        u"</tool_use>",
+        u"<|/tool_call|>",
         u"</function_calls>",
         u"</antml:function_calls>",
     };
@@ -239,17 +279,19 @@ TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QString
     rest.reserve(reply.size());
     qsizetype cursor = 0;
 
-    std::array<qsizetype, 3> cachedOpen{
+    std::array<qsizetype, 5> cachedOpen{
         view.indexOf(kOpenTags[0], 0),
         view.indexOf(kOpenTags[1], 0),
         view.indexOf(kOpenTags[2], 0),
+        view.indexOf(kOpenTags[3], 0),
+        view.indexOf(kOpenTags[4], 0),
     };
-    std::array<bool, 3> exhaustedClose{false, false, false};
+    std::array<bool, 5> exhaustedClose{false, false, false, false, false};
 
     while (cursor < view.size()) {
         int nextKind = -1;
         qsizetype nextIdx = view.size() + 1;
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 5; ++k) {
             if (cachedOpen[k] >= 0 && cachedOpen[k] < cursor) {
                 cachedOpen[k] = view.indexOf(kOpenTags[k], cursor);
             }
@@ -268,6 +310,18 @@ TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QString
         }
         const qsizetype closeIdx = view.indexOf(kCloseTags[nextKind], nextIdx + openLen);
         if (closeIdx < 0) {
+            // Small models sometimes forget the closing </tool_call> tag after a complete JSON object at EOF.
+            if (nextKind <= 2) {
+                const QStringView tail = view.sliced(nextIdx + openLen);
+                const std::optional<QJsonValue> json = parseJson(tail);
+                const QList<ToolCall> calls = json ? callsFrom(*json, knownSet) : QList<ToolCall>{};
+                if (!calls.isEmpty()) {
+                    rest.append(view.sliced(cursor, nextIdx - cursor));
+                    parsed.calls += calls;
+                    cursor = view.size();
+                    break;
+                }
+            }
             exhaustedClose[nextKind] = true;
             rest.append(view.sliced(cursor, (nextIdx + openLen) - cursor));
             cursor = nextIdx + openLen;
@@ -276,7 +330,7 @@ TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QString
 
         const QStringView body = view.sliced(nextIdx + openLen, closeIdx - (nextIdx + openLen));
         QList<ToolCall> calls;
-        if (nextKind == 0) {
+        if (nextKind <= 2) {
             const std::optional<QJsonValue> json = parseJson(body);
             calls = json ? callsFrom(*json, knownSet) : QList<ToolCall>{};
         } else {
@@ -294,13 +348,49 @@ TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QString
     }
     rest.append(view.sliced(cursor));
 
-    // A reply that is nothing but a call, as some models answer when told to "use a tool".
+    // Mistral / Llama text format: `[TOOL_CALLS] [{"name": "…", "arguments": {…}}]`.
     if (parsed.calls.isEmpty()) {
-        static const QRegularExpression fenced(u"^\\s*```(?:json)?\\s*(.*?)\\s*```\\s*$"_s,
-                                               QRegularExpression::DotMatchesEverythingOption);
-        const QRegularExpressionMatch m = fenced.match(reply);
-        const QString candidate = m.hasMatch() ? m.captured(1) : reply;
-        const QString trimmed = candidate.trimmed();
+        constexpr QStringView kMistralTag = u"[TOOL_CALLS]";
+        if (const qsizetype idx = view.indexOf(kMistralTag); idx >= 0) {
+            const QStringView tail = view.sliced(idx + kMistralTag.size());
+            if (const std::optional<QJsonValue> json = parseJson(tail)) {
+                const QList<ToolCall> calls = callsFrom(*json, knownSet);
+                if (!calls.isEmpty()) {
+                    parsed.calls = calls;
+                    rest = view.left(idx).toString();
+                }
+            }
+        }
+    }
+
+    // Fenced ```json / ```tool_call blocks naming a known tool (with or without surrounding prose).
+    if (parsed.calls.isEmpty() && reply.contains(u"```"_s)) {
+        static const QRegularExpression fencedBlock(
+            u"```(?:json|tool_call|tool)?\\s*([\\[{].*?[\\]}])\\s*```"_s,
+            QRegularExpression::DotMatchesEverythingOption | QRegularExpression::CaseInsensitiveOption);
+        QString stripped;
+        stripped.reserve(reply.size());
+        qsizetype lastEnd = 0;
+        QRegularExpressionMatchIterator it = fencedBlock.globalMatch(reply);
+        while (it.hasNext()) {
+            const QRegularExpressionMatch m = it.next();
+            const std::optional<QJsonValue> json = parseJson(m.capturedView(1));
+            const QList<ToolCall> calls = json ? callsFrom(*json, knownSet) : QList<ToolCall>{};
+            if (!calls.isEmpty()) {
+                stripped.append(QStringView(reply).sliced(lastEnd, m.capturedStart(0) - lastEnd));
+                parsed.calls += calls;
+                lastEnd = m.capturedEnd(0);
+            }
+        }
+        if (!parsed.calls.isEmpty()) {
+            stripped.append(QStringView(reply).sliced(lastEnd));
+            rest = stripped;
+        }
+    }
+
+    // A reply that is nothing but a bare JSON call, as some models answer when told to "use a tool".
+    if (parsed.calls.isEmpty()) {
+        const QString trimmed = reply.trimmed();
         if (trimmed.startsWith(u'{') || trimmed.startsWith(u'[')) {
             if (const std::optional<QJsonValue> json = parseJson(trimmed)) {
                 parsed.calls = callsFrom(*json, knownSet);
@@ -314,26 +404,70 @@ TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QString
     return parsed;
 }
 
+} // namespace
+
+TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QStringList &known) {
+    QSet<QStringView> knownSet;
+    knownSet.reserve(known.size());
+    for (const QString &name : known) knownSet.insert(QStringView(name));
+    return parseKnown(reply, knownSet);
+}
+
+TextToolParser::Parsed TextToolParser::parse(const QString &reply, const QSet<QString> &known) {
+    QSet<QStringView> knownSet;
+    knownSet.reserve(known.size());
+    for (const QString &name : known) knownSet.insert(QStringView(name));
+    return parseKnown(reply, knownSet);
+}
+
+bool TextToolParser::hasToolMarkup(const QString &reply) {
+    static constexpr std::array<QStringView, 6> kMarkers{
+        u"<tool_call",
+        u"<tool_use",
+        u"<|tool_call|>",
+        u"<function_calls",
+        u"<antml:function_calls",
+        u"[TOOL_CALLS]",
+    };
+    const QStringView view(reply);
+    return std::any_of(kMarkers.cbegin(), kMarkers.cend(),
+                       [view](QStringView marker) { return view.contains(marker); });
+}
+
 QString TextToolParser::instructions(const QList<ToolSpec> &tools) {
+    // O(1) memoization when the same implicitly-shared ToolSpec list comes back on consecutive steps.
+    thread_local bool hasCache = false;
+    thread_local QList<ToolSpec> cachedTools;
+    thread_local QString cachedText;
+    if (hasCache && cachedTools.size() == tools.size() && cachedTools.constData() == tools.constData()) {
+        return cachedText;
+    }
     QStringList lines{
         u"You can act on the user's computer with tools. To use one, write a line exactly like this:"_s,
         u"<tool_call>{\"name\": \"TOOL_NAME\", \"arguments\": {\"ARGUMENT\": \"VALUE\"}}</tool_call>"_s,
         u"You may write several such lines. Write nothing after them: the result of each comes back in a "
         "message that starts with <tool_result name=\"TOOL_NAME\">. Then carry on, or answer normally once "
-        "you are done. Never invent a result."_s,
+        "you are done. Never invent a result. Complete every step of the user's request before stopping — "
+        "never say you are about to run a tool without writing its <tool_call> line in the same reply."_s,
         QString(),
         u"Tools:"_s,
     };
+    lines.reserve(5 + tools.size() * 4);
     for (const ToolSpec &tool : tools) {
         lines.append(u"- %1: %2"_s.arg(tool.name, tool.description));
         const QJsonObject properties = tool.parameters.value(u"properties"_s).toObject();
-        QStringList required;
-        for (const QJsonValue &value : tool.parameters.value(u"required"_s).toArray()) required.append(value.toString());
+        const QJsonArray reqArray = tool.parameters.value(u"required"_s).toArray();
+        QSet<QString> required;
+        required.reserve(reqArray.size());
+        for (const QJsonValue &value : reqArray) required.insert(value.toString());
         for (auto property = properties.constBegin(); property != properties.constEnd(); ++property) {
             lines.append(u"    "_s + describe(property.key(), property.value().toObject(), required.contains(property.key())));
         }
     }
-    return lines.join(u'\n');
+    cachedTools = tools;
+    cachedText = lines.join(u'\n');
+    hasCache = true;
+    return cachedText;
 }
 
 QList<ChatMessage> TextToolParser::asText(const QList<ChatMessage> &messages) {
@@ -395,10 +529,15 @@ QString TextToolParser::StreamFilter::feed(const QString &delta) {
         pending_.remove(0, first);
     }
 
-    static constexpr std::array<QStringView, 3> kTags{
+    static constexpr std::array<QStringView, 8> kTags{
         u"<tool_call",
+        u"<tool_use",
+        u"<|tool_call|>",
         u"<function_calls",
         u"<antml:function_calls",
+        u"[TOOL_CALLS]",
+        u"```json",
+        u"```tool",
     };
     qsizetype safe = pending_.size();
     qsizetype earliest = pending_.size() + 1;

@@ -105,6 +105,9 @@ public:
     void cancel();
     bool unlock();                                      // Unlock PC (hardcore mode); false when not online
     bool answer(quint64 id, bool allow);                // a question a task waits on
+    // Nexa Live Mode remote controls & authenticated frame fetch.
+    bool sendLiveAction(const QString &action, const QString &arg = {}, quint64 id = 0, bool allow = false);
+    void fetchLiveFrame(std::function<void(Result<QByteArray>)> done);
 
     // GET a path on the server — the spoken reply — under the same trust rules.
     void fetch(const QString &path, std::function<void(Result<QByteArray>)> done);
@@ -117,6 +120,9 @@ signals:
     void connectedVia(const QString &via);
     void received(const nexa::remote::ServerMessage &message);     // everything after the welcome
     void themeChanged(const nexa::remote::ThemeStyle &theme);      // PC palette/design arrived or updated
+    void liveStateChanged(const nexa::remote::LiveState &state);   // PC Nexa Live session updated
+    void liveFrameAvailable(quint64 seq, int width, int height, int realWidth, int realHeight);
+    void liveOverlayChanged(const QString &sceneJson);             // PC Guide overlay / AI cursor scene
     void unauthorized(const QString &reason);                       // the token was refused: pair again
     void certificateRejected(const QString &fingerprint);           // not the pinned one; nothing was sent
 

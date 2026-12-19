@@ -4,7 +4,9 @@
 #include "system/input/RemoteDesktopSession.h"
 
 #include <QPoint>
+#include <QPointer>
 #include <QSize>
+#include <QTimer>
 
 #include "proto/LinuxKeyCodes.h"
 
@@ -13,6 +15,12 @@ using namespace Qt::StringLiterals;
 namespace nexa {
 
 namespace {
+
+// Realistic button press duration and multi-click cadence so web/canvas apps (Canva, Chromium,
+// Electron) register clicks and double/triple-clicks reliably instead of dropping 0 ms bursts.
+constexpr int kClickHoldMs = 25;
+constexpr int kInterClickGapMs = 55;
+constexpr int kDragSettleMs = 25;
 
 // The session answers with a bare success; the tools want a note, even an empty one.
 RemoteDesktopSession::Done finished(IInputBackend::Done done) {
@@ -65,6 +73,17 @@ PortalInputBackend::Step PortalInputBackend::buttonStep(int code, bool down) con
     };
 }
 
+PortalInputBackend::Step PortalInputBackend::delayStep(int ms) {
+    const QPointer<PortalInputBackend> self(this);
+    return [self, ms](std::function<void(Result<void>)> next) {
+        if (!self) {
+            next(Error{ErrorCode::Cancelled, tr("Input backend closed during click.")});
+            return;
+        }
+        QTimer::singleShot(ms, self, [next = std::move(next)]() mutable { next({}); });
+    };
+}
+
 void PortalInputBackend::run(std::vector<Step> steps, Done done, QString note) {
     runFrom(std::make_shared<const std::vector<Step>>(std::move(steps)), 0, std::move(done), std::move(note));
 }
@@ -75,12 +94,17 @@ void PortalInputBackend::runFrom(std::shared_ptr<const std::vector<Step>> steps,
         done(note);
         return;
     }
-    (*steps)[index]([this, steps, index, done, note](Result<void> result) {
+    const QPointer<PortalInputBackend> self(this);
+    (*steps)[index]([self, steps, index, done, note](Result<void> result) {
         if (!result) {
             done(result.error());
             return;
         }
-        runFrom(steps, index + 1, done, note);
+        if (!self) {
+            done(Error{ErrorCode::Cancelled, tr("Input backend closed.")});
+            return;
+        }
+        self->runFrom(steps, index + 1, done, note);
     });
 }
 
@@ -131,9 +155,13 @@ void PortalInputBackend::mouseMoveAbs(int x, int y, int screenWidth, int screenH
 
 void PortalInputBackend::mouseClick(int button, int count, Done done) {
     const int code = evdevButton(button);
+    const int clicks = qBound(1, count, 3);
     std::vector<Step> steps;
-    for (int i = 0; i < qBound(1, count, 3); ++i) {
+    steps.reserve(std::size_t(clicks) * 4);
+    for (int i = 0; i < clicks; ++i) {
+        if (i > 0) steps.push_back(delayStep(kInterClickGapMs));
         steps.push_back(buttonStep(code, true));
+        steps.push_back(delayStep(kClickHoldMs));
         steps.push_back(buttonStep(code, false));
     }
     run(std::move(steps), std::move(done));
@@ -142,6 +170,89 @@ void PortalInputBackend::mouseClick(int button, int count, Done done) {
 void PortalInputBackend::mouseScroll(int dx, int dy, Done done) {
     const auto [vertical, horizontal] = portalScrollSteps(dx, dy);
     session_->pointerScroll(vertical, horizontal, finished(std::move(done)));
+}
+
+void PortalInputBackend::mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight,
+                                   int button, Done done) {
+    struct DragState {
+        QList<QPoint> points;
+        QSize screen;
+        int code{BTN_LEFT};
+        Done done;
+    };
+
+    auto state = std::make_shared<DragState>();
+    state->screen = QSize(screenWidth, screenHeight);
+    state->code = evdevButton(button);
+    state->done = std::move(done);
+    constexpr int kSteps = 6;
+    const int steps = (fromX == toX && fromY == toY) ? 1 : kSteps;
+    state->points.reserve(steps);
+    for (int i = 1; i <= steps; ++i) {
+        const int x = fromX + (toX - fromX) * i / steps;
+        const int y = fromY + (toY - fromY) * i / steps;
+        state->points.append(QPoint(x, y));
+    }
+
+    const QPointer<PortalInputBackend> self(this);
+    auto moveNext = std::make_shared<std::function<void(qsizetype)>>();
+    const std::weak_ptr<std::function<void(qsizetype)>> weakNext(moveNext);
+    *moveNext = [self, state, weakNext](qsizetype idx) {
+        if (!self) {
+            state->done(Error{ErrorCode::Cancelled, tr("Input backend closed during drag.")});
+            return;
+        }
+        if (idx >= state->points.size()) {
+            QTimer::singleShot(kDragSettleMs, self, [self, state] {
+                if (!self) {
+                    state->done(Error{ErrorCode::Cancelled, tr("Input backend closed during drag.")});
+                    return;
+                }
+                self->session_->pointerButton(state->code, false, finished(std::move(state->done)));
+            });
+            return;
+        }
+        auto keep = weakNext.lock();
+        self->session_->pointerTo(state->points.at(idx), state->screen,
+                                  [self, state, idx, keep = std::move(keep)](Result<void> moved) {
+            if (!moved) {
+                const Error err = moved.error();
+                if (self) {
+                    self->session_->pointerButton(state->code, false, [state, err](Result<void>) {
+                        state->done(err);
+                    });
+                } else {
+                    state->done(err);
+                }
+                return;
+            }
+            if (keep && *keep) (*keep)(idx + 1);
+        });
+    };
+
+    session_->pointerTo(QPoint(fromX, fromY), state->screen, [self, state, moveNext](Result<void> positioned) {
+        if (!positioned) {
+            state->done(positioned.error());
+            return;
+        }
+        if (!self) {
+            state->done(Error{ErrorCode::Cancelled, tr("Input backend closed during drag.")});
+            return;
+        }
+        QTimer::singleShot(kDragSettleMs, self, [self, state, moveNext] {
+            if (!self) {
+                state->done(Error{ErrorCode::Cancelled, tr("Input backend closed during drag.")});
+                return;
+            }
+            self->session_->pointerButton(state->code, true, [state, moveNext](Result<void> pressed) {
+                if (!pressed) {
+                    state->done(pressed.error());
+                    return;
+                }
+                (*moveNext)(0);
+            });
+        });
+    });
 }
 
 } // namespace nexa

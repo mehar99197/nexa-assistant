@@ -1,5 +1,6 @@
 // app/AppController against real core services (registry, policy, executor, agent, router) and a scripted model:
-// what the controller makes of the tools that run and of the requests it is given. No window, no voice.
+// what the controller makes of the tools that run and of the requests it is given. No window; the voice only as the
+// pipeline on a silent microphone, for what the controller builds it with.
 
 #include "app/AppController.h"
 #include "core/account/AccountManager.h"
@@ -16,11 +17,16 @@
 #include "core/policy/PolicyEngine.h"
 #include "core/tools/FunctionTool.h"
 #include "core/tools/ToolRegistry.h"
+#include "voice/VoiceBackends.h"
+#include "voice/capture/IAudioInput.h"
+#include "voice/pipeline/VoicePipeline.h"
 
 #include "FakeInputLock.h"
 #include "QtStringMakers.h"
 #include "ScriptedProvider.h"
 
+#include <QDir>
+#include <QFile>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -44,7 +50,8 @@ Config withScriptedModel() {
 }
 
 struct ControllerRig {
-    explicit ControllerRig(Config config = withScriptedModel(), AccountManager *account = nullptr)
+    explicit ControllerRig(Config config = withScriptedModel(), AccountManager *account = nullptr,
+                           VoicePipeline *voice = nullptr)
         : store(dir.filePath(u"config.json"_s)),
           providers(&http),
           audit(dir.filePath(u"audit.jsonl"_s)),
@@ -75,6 +82,7 @@ struct ControllerRig {
                                                                  .router = &router,
                                                                  .panic = &panic,
                                                                  .policy = &policy,
+                                                                 .voice = voice,
                                                                  .context = &context,
                                                                  .inputLock = &lock,
                                                                  .account = account},
@@ -105,6 +113,20 @@ struct ControllerRig {
     QList<QList<test::ScriptedProvider::Reply>> scripts;      // for the model instances, in the order they are made
     QList<QPointer<test::ScriptedProvider>> made;
     std::unique_ptr<AppController> controller;
+};
+
+// A microphone that hears nothing: enough for the voice pipeline to open and close it.
+class SilentMicrophone : public IAudioInput {
+public:
+    QString name() const override { return u"silent"_s; }
+    Result<void> start() override {
+        active = true;
+        return {};
+    }
+    void stop() override { active = false; }
+    bool isActive() const override { return active; }
+
+    bool active{false};
 };
 
 } // namespace
@@ -629,4 +651,176 @@ TEST_CASE("A request submitted when no model can answer stays in the chat with a
         CHECK(accountRequired.isEmpty());
         CHECK(rig.controller->mission()->tasks().isEmpty());
     }
+}
+
+TEST_CASE("With requests recognised in the cloud, the wake word still listens for the name on this machine") {
+    if (!VoiceBackends::whisperBuilt()) SKIP("this build has no local recognition (NEXA_BUILD_WHISPER)");
+    // The owner's setting: the wake word on, requests recognised in the cloud, the whisper model installed, and no
+    // spotter that hears the name (sherpa-onnx's English model misses names like "Huzaifa"; here it is not there at
+    // all). Whisper, the second net, must hear it then: without it nothing on this machine listens for the name.
+    QTemporaryDir data;
+    REQUIRE(data.isValid());
+    const bool hadDataHome = qEnvironmentVariableIsSet("XDG_DATA_HOME");
+    const QByteArray dataHome = qgetenv("XDG_DATA_HOME");
+    qputenv("XDG_DATA_HOME", data.path().toUtf8());
+    const auto restore = qScopeGuard([hadDataHome, dataHome] {
+        if (hadDataHome) {
+            qputenv("XDG_DATA_HOME", dataHome);
+        } else {
+            qunsetenv("XDG_DATA_HOME");
+        }
+    });
+    REQUIRE(QDir().mkpath(data.filePath(u"nexa/models"_s)));
+    QFile model(data.filePath(u"nexa/models/ggml-base.en.bin"_s));
+    REQUIRE(model.open(QIODevice::WriteOnly));
+    model.write("stands in for the model: only that it is there is read here");
+    model.close();
+
+    Config config = withScriptedModel();
+    config.voice.wakeWord = true;
+    config.voice.sttBackend = u"cloud"_s;
+    config.voice.whisperModel = u"base.en"_s;
+    SilentMicrophone microphone;
+    VoicePipeline voice(&microphone);
+    ControllerRig rig(config, nullptr, &voice);
+    rig.controller->reloadVoice();
+
+    CHECK(voice.wakeWordActive());
+    CHECK(microphone.active);       // the room is listened to for the name
+}
+
+TEST_CASE("Camera sharing stays off by default until enabled, and persona switching merges style with full tool control") {
+    ControllerRig rig;
+    rig.tools.add(FunctionTool::sync(ToolSpec{u"camera_snapshot"_s, u"camera_snapshot"_s, {}, false},
+                                     [](const QJsonObject &) -> Result<ToolResult> { return ToolResult{u"frame"_s, {}}; }));
+    rig.scripts = {{}, {}};
+    rig.controller->start();
+
+    // Camera is withheld at start; voice/text switch offers and withholds it cleanly.
+    CHECK_FALSE(rig.controller->isCameraShared());
+    CHECK_FALSE(rig.tools.isOffered(u"camera_snapshot"_s));
+    CHECK(rig.tools.withheldReason(u"camera_snapshot"_s).contains(u"Share camera"_s));
+
+    REQUIRE(rig.controller->submit(u"share my camera"_s) != 0);
+    CHECK(rig.controller->isCameraShared());
+    CHECK(rig.tools.isOffered(u"camera_snapshot"_s));
+
+    REQUIRE(rig.controller->submit(u"stop sharing my camera"_s) != 0);
+    CHECK_FALSE(rig.controller->isCameraShared());
+    CHECK_FALSE(rig.tools.isOffered(u"camera_snapshot"_s));
+
+    // Switching persona by voice/text command updates the active persona while preserving every offered tool.
+    CHECK(rig.controller->personaId() == u"operator"_s);
+    CHECK(rig.controller->submit(u"switch persona to companion"_s, u"voice"_s) == 0);
+    CHECK(rig.controller->personaId() == u"companion"_s);
+    CHECK(rig.tools.isOffered(u"run_command"_s));
+
+    const QString sys = rig.controller->systemPrompt(u"gui"_s, AgentRole::General);
+    CHECK(sys.contains(u"Communication style — Companion"_s));
+    CHECK(sys.contains(u"merges with full control"_s));
+}
+
+TEST_CASE("Live Mode automatically switches off known-blind models to a vision-capable model on the same provider") {
+    struct SharedQueue {
+        QList<test::ScriptedProvider::Reply> replies;
+        QStringList seenModels;
+    };
+    class VisionAwareScriptedProvider : public test::ScriptedProvider {
+    public:
+        explicit VisionAwareScriptedProvider(SharedQueue *queue) : queue_(queue) {}
+        QStringList imageModels() const override { return {u"vision-fast"_s, u"custom-blind"_s}; }
+        std::shared_ptr<ChatStream> chat(const ChatRequest &request) override {
+            queue_->seenModels.append(request.model);
+            if (!queue_->replies.isEmpty()) script = {queue_->replies.takeFirst()};
+            return test::ScriptedProvider::chat(request);
+        }
+
+    private:
+        SharedQueue *queue_;
+    };
+
+    Config config;
+    config.providers = {ProviderConfig{.id = u"custom"_s,
+                                       .kind = u"scripted-vision"_s,
+                                       .name = u"Custom"_s,
+                                       .defaultModel = u"nexa-max-cyber"_s,
+                                       .requiresKey = false}};
+    config.activeProvider = u"custom"_s;
+
+    ControllerRig rig(config);
+    SharedQueue queue;
+    queue.replies = {
+        test::ScriptedProvider::Reply{.text = u"I see your desktop."_s},
+        test::ScriptedProvider::Reply{.error = Error{ErrorCode::Http, u"HTTP 400: custom-blind does not support image input"_s}},
+        test::ScriptedProvider::Reply{.text = u"Answered without image."_s},
+        test::ScriptedProvider::Reply{.text = u"Switched to vision-fast."_s},
+    };
+    rig.providers.registerKind(u"scripted-vision"_s, [&queue](const ProviderConfig &, HttpClient *) {
+        return std::unique_ptr<IAiProvider>(std::make_unique<VisionAwareScriptedProvider>(&queue));
+    });
+    rig.controller->start();
+
+    QSignalSpy notices(rig.controller.get(), &AppController::replyNotice);
+    const QList<ImageAttachment> frame{{QByteArray("fakejpeg"), u"image/jpeg"_s}};
+
+    // 1. Known blind model ("nexa-max-cyber") automatically routes Live turns to "vision-fast".
+    const quint64 firstId = rig.controller->submitLive(u"What is on my screen?"_s, u"live-voice"_s, frame);
+    REQUIRE(firstId != 0);
+    const Task *firstTask = rig.controller->mission()->task(firstId);
+    REQUIRE(firstTask != nullptr);
+    CHECK(firstTask->model.model == u"vision-fast"_s);
+    REQUIRE(QTest::qWaitFor([&rig, firstId] {
+        const Task *t = rig.controller->mission()->task(firstId);
+        return t && isFinished(t->state);
+    }, kWaitMs));
+    bool sawSwitchNotice = false;
+    for (const QList<QVariant> &sig : notices) {
+        if (sig.first().toString().contains(u"Using vision-fast for Live Mode"_s)) sawSwitchNotice = true;
+    }
+    CHECK(sawSwitchNotice);
+
+    // 2. Dynamically learn an unknown blind model ("custom-blind") from Agent's "cannot see images" notice.
+    rig.controller->resetLiveConversation();
+    rig.controller->setCurrentModel(u"custom-blind"_s);
+    const quint64 secondId = rig.controller->submitLive(u"Look again"_s, u"live-voice"_s, frame);
+    REQUIRE(secondId != 0);
+    REQUIRE(QTest::qWaitFor([&rig, secondId] {
+        const Task *t = rig.controller->mission()->task(secondId);
+        return t && isFinished(t->state);
+    }, kWaitMs));
+    CHECK(rig.controller->modelFor(rig.controller->mission()->task(secondId)->model) == u"custom-blind"_s);
+
+    // 3. The very next Live turn on "custom-blind" automatically routes to "vision-fast"!
+    const quint64 thirdId = rig.controller->submitLive(u"Look a third time"_s, u"live-voice"_s, frame);
+    REQUIRE(thirdId != 0);
+    const Task *thirdTask = rig.controller->mission()->task(thirdId);
+    REQUIRE(thirdTask != nullptr);
+    CHECK(thirdTask->model.model == u"vision-fast"_s);
+    REQUIRE(QTest::qWaitFor([&rig, thirdId] {
+        const Task *t = rig.controller->mission()->task(thirdId);
+        return t && isFinished(t->state);
+    }, kWaitMs));
+    CHECK(queue.seenModels.last() == u"vision-fast"_s);
+}
+
+TEST_CASE("Voice preemption stops a running task immediately and executes the replacement command", "[live][voice]") {
+    ControllerRig rig;
+    // Task 1 hangs until cancelled; task 2 answers right away.
+    rig.scripts = {{}, {}, {test::ScriptedProvider::Reply{u"Minimized terminal."_s, {}, {}}}};
+    rig.controller->start();
+
+    const quint64 first = rig.controller->submit(u"switch terminal twice"_s, u"voice"_s);
+    REQUIRE(first != 0);
+    REQUIRE(QTest::qWaitFor([&rig] { return rig.made.size() >= 2 && rig.made.at(1)->lastStream; }, kWaitMs));
+    CHECK(rig.controller->mission()->task(first)->state == TaskState::Running);
+
+    // User says Urdu stop+switch phrase while task 1 is still running: task 1 stops and task 2 runs.
+    const quint64 second = rig.controller->submit(u"Ruko, is terminal ko minimize karo"_s, u"voice"_s);
+    REQUIRE(second != 0);
+    CHECK(rig.controller->mission()->task(first)->state == TaskState::Stopped);
+    REQUIRE(QTest::qWaitFor([&rig, second] {
+        const Task *t = rig.controller->mission()->task(second);
+        return t && t->state == TaskState::Done;
+    }, kWaitMs));
+    CHECK(rig.controller->mission()->task(second)->text == u"is terminal ko minimize karo"_s);
 }

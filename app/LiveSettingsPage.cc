@@ -1,0 +1,270 @@
+#include "app/LiveSettingsPage.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+using namespace Qt::StringLiterals;
+
+namespace nexa {
+
+namespace {
+
+void selectData(QComboBox *combo, const QString &value) {
+    if (!combo) return;
+    const int idx = combo->findData(value);
+    combo->setCurrentIndex(idx >= 0 ? idx : 0);
+}
+
+QLabel *makeNote(const QString &text, QWidget *parent) {
+    auto *label = new QLabel(text, parent);
+    label->setWordWrap(true);
+    return label;
+}
+
+} // namespace
+
+LiveSettingsPage::LiveSettingsPage(QWidget *parent) : LiveSettingsPage(LiveConfig{}, parent) {}
+
+LiveSettingsPage::LiveSettingsPage(const LiveConfig &config, QWidget *parent) : QWidget(parent) {
+    buildUi();
+    load(config);
+}
+
+void LiveSettingsPage::buildUi() {
+    auto *column = new QVBoxLayout(this);
+
+    auto *intro = makeNote(
+        tr("Nexa Live turns Nexa into a compact, always-on-top floating HUD bar with continuous screen watching "
+           "and real-time voice or text control. Summon or exit Live Mode anytime with Ctrl+Space (customizable "
+           "in system Global Shortcuts) or the toolbar Live pill. Screen watching and the microphone stay strictly "
+           "off at startup and stop immediately whenever you pause or exit Live Mode."),
+        this);
+    column->addWidget(intro);
+
+    // ---- Engine & Voice ----
+    auto *engineBox = new QGroupBox(tr("Live engine && voice"), this);
+    auto *engineCol = new QVBoxLayout(engineBox);
+    auto *engineForm = new QFormLayout;
+
+    engine_ = new QComboBox(engineBox);
+    engine_->setObjectName(u"liveEngine"_s);
+    engine_->addItem(tr("Auto (Gemini Live when a Gemini key is configured, else active provider)"), u"auto"_s);
+    engine_->addItem(tr("Gemini Live (native real-time audio & video WebSocket)"), u"gemini-live"_s);
+    engine_->addItem(tr("Active Nexa provider (Universal high-speed engine)"), u"active-provider"_s);
+    engineForm->addRow(tr("Engine:"), engine_);
+
+    geminiModel_ = new QComboBox(engineBox);
+    geminiModel_->setObjectName(u"liveGeminiModel"_s);
+    geminiModel_->setEditable(true);
+    geminiModel_->addItems({
+        u"gemini-2.5-flash-native-audio-preview-12-2025"_s,
+        u"gemini-2.5-flash-preview-native-audio-dialog"_s,
+        u"gemini-2.0-flash-live-001"_s,
+    });
+    engineForm->addRow(tr("Gemini Live model:"), geminiModel_);
+
+    geminiVoice_ = new QComboBox(engineBox);
+    geminiVoice_->setObjectName(u"liveGeminiVoice"_s);
+    for (const QString &voice : {u"Aoede"_s, u"Puck"_s, u"Charon"_s, u"Kore"_s, u"Fenrir"_s}) {
+        geminiVoice_->addItem(voice, voice);
+    }
+    engineForm->addRow(tr("Gemini voice:"), geminiVoice_);
+
+    engineCol->addLayout(engineForm);
+
+    useNexaVoice_ = new QCheckBox(
+        tr("Speak Gemini Live replies using Nexa's own voice (ZipVoice / Piper / Cloud TTS)"), engineBox);
+    useNexaVoice_->setObjectName(u"liveUseNexaVoice"_s);
+    engineCol->addWidget(useNexaVoice_);
+
+    geminiDetectNote_ = makeNote(
+        tr("Auto checks Settings → Providers for a Gemini provider with a saved API key. When present, Nexa "
+           "connects to the native Gemini Live WebSocket; otherwise (or on disconnect) it seamlessly runs the "
+           "Universal high-speed engine on your active provider (agy, opencode, Codex, Claude Code, API, or local)."),
+        engineBox);
+    engineCol->addWidget(geminiDetectNote_);
+    column->addWidget(engineBox);
+
+    // ---- Session & Screen Watching ----
+    auto *sessionBox = new QGroupBox(tr("Session && screen watching"), this);
+    auto *sessionCol = new QVBoxLayout(sessionBox);
+    auto *sessionForm = new QFormLayout;
+
+    defaultMode_ = new QComboBox(sessionBox);
+    defaultMode_->setObjectName(u"liveDefaultMode"_s);
+    defaultMode_->addItem(tr("Act — Nexa can click, type, drag, and annotate live"), u"act"_s);
+    defaultMode_->addItem(tr("Guide — visual overlays and speech only (input tools withheld)"), u"guide"_s);
+    sessionForm->addRow(tr("Default mode:"), defaultMode_);
+
+    actionSpeed_ = new QComboBox(sessionBox);
+    actionSpeed_->setObjectName(u"liveActionSpeed"_s);
+    actionSpeed_->addItem(tr("Deliberate — easy to follow every click visually"), u"deliberate"_s);
+    actionSpeed_->addItem(tr("Balanced — crisp and natural (recommended)"), u"balanced"_s);
+    actionSpeed_->addItem(tr("Fast — maximum desktop throughput"), u"fast"_s);
+    sessionForm->addRow(tr("Action speed:"), actionSpeed_);
+
+    auto *fpsRow = new QHBoxLayout;
+    maxFps_ = new QSpinBox(sessionBox);
+    maxFps_->setObjectName(u"liveMaxFps"_s);
+    maxFps_->setRange(1, 5);
+    maxFps_->setSuffix(tr(" fps"));
+    fpsRow->addWidget(maxFps_);
+    fpsRow->addWidget(new QLabel(tr("maximum adaptive screen frame rate while Live Mode is watching"), sessionBox));
+    fpsRow->addStretch();
+    sessionForm->addRow(tr("Screen stream cap:"), fpsRow);
+
+    sessionCol->addLayout(sessionForm);
+
+    watchBorderGlow_ = new QCheckBox(
+        tr("Show a subtle live-watch border glow around the screen while watching"), sessionBox);
+    watchBorderGlow_->setObjectName(u"liveWatchBorderGlow"_s);
+    sessionCol->addWidget(watchBorderGlow_);
+
+    parkUserCursor_ = new QCheckBox(
+        tr("Keep my physical mouse parked (restore pointer after Nexa clicks while AI cursors stay visible)"),
+        sessionBox);
+    parkUserCursor_->setObjectName(u"liveParkUserCursor"_s);
+    sessionCol->addWidget(parkUserCursor_);
+    column->addWidget(sessionBox);
+
+    // ---- Smart Safeguards & Mouse Takeover ----
+    auto *safetyBox = new QGroupBox(tr("Safeguards && user takeover"), this);
+    auto *safetyCol = new QVBoxLayout(safetyBox);
+
+    smartSafeguards_ = new QCheckBox(
+        tr("Smart Live Safeguards (auto-run supervised GUI navigation; confirm risky actions)"),
+        safetyBox);
+    smartSafeguards_->setObjectName(u"liveSmartSafeguards"_s);
+    safetyCol->addWidget(smartSafeguards_);
+
+    auto *safetyNote = makeNote(
+        tr("When enabled, routine desktop navigation (clicks, typing, scrolling, dragging, switching apps, and "
+           "overlays) runs at full speed while you watch live. Irreversible or sensitive actions — deleting files, "
+           "root or destructive shell commands, sending emails/messages/posts, or payment/submit actions — pause "
+           "for inline Approve / Deny in the HUD (or saying “approve” / “deny”)."),
+        safetyBox);
+    safetyCol->addWidget(safetyNote);
+
+    auto *takeoverRow = new QHBoxLayout;
+    mouseTakeover_ = new QCheckBox(tr("Auto-pause when I move the mouse more than"), safetyBox);
+    mouseTakeover_->setObjectName(u"liveMouseTakeover"_s);
+    mouseTakeoverPx_ = new QSpinBox(safetyBox);
+    mouseTakeoverPx_->setObjectName(u"liveMouseTakeoverPx"_s);
+    mouseTakeoverPx_->setRange(12, 300);
+    mouseTakeoverPx_->setSingleStep(4);
+    mouseTakeoverPx_->setSuffix(tr(" px"));
+    takeoverRow->addWidget(mouseTakeover_);
+    takeoverRow->addWidget(mouseTakeoverPx_);
+    takeoverRow->addWidget(new QLabel(tr("away from Nexa's pointer"), safetyBox));
+    takeoverRow->addStretch();
+    safetyCol->addLayout(takeoverRow);
+
+    auto *takeoverNote = makeNote(
+        tr("Deliberate physical mouse movement pauses the active Live run and shows [Resume] / [Stop] in the HUD "
+           "(suppressed while Hardcore Mode is locked). Press Esc twice within 1 second at any time to stop immediately."),
+        safetyBox);
+    safetyCol->addWidget(takeoverNote);
+
+    column->addWidget(safetyBox);
+    column->addStretch(1);
+
+    connect(engine_, &QComboBox::currentIndexChanged, this, &LiveSettingsPage::updateEnabledStates);
+    connect(useNexaVoice_, &QCheckBox::toggled, this, &LiveSettingsPage::updateEnabledStates);
+    connect(mouseTakeover_, &QCheckBox::toggled, this, &LiveSettingsPage::updateEnabledStates);
+}
+
+void LiveSettingsPage::load(const LiveConfig &config) {
+    const QSignalBlocker b1(engine_);
+    const QSignalBlocker b2(geminiModel_);
+    const QSignalBlocker b3(geminiVoice_);
+    const QSignalBlocker b4(useNexaVoice_);
+    const QSignalBlocker b5(defaultMode_);
+    const QSignalBlocker b5b(actionSpeed_);
+    const QSignalBlocker b6(maxFps_);
+    const QSignalBlocker b7(watchBorderGlow_);
+    const QSignalBlocker b7b(parkUserCursor_);
+    const QSignalBlocker b8(smartSafeguards_);
+    const QSignalBlocker b9(mouseTakeover_);
+    const QSignalBlocker b10(mouseTakeoverPx_);
+
+    selectData(engine_, config.engine);
+
+    const QString model = config.geminiModel.trimmed();
+    if (!model.isEmpty()) {
+        if (geminiModel_->findText(model) < 0) geminiModel_->addItem(model);
+        geminiModel_->setCurrentText(model);
+    }
+
+    selectData(geminiVoice_, config.geminiVoice);
+    useNexaVoice_->setChecked(config.useNexaVoice);
+
+    selectData(defaultMode_, config.defaultMode);
+    selectData(actionSpeed_, config.actionSpeed);
+    maxFps_->setValue(std::clamp(config.maxFps, 1, 5));
+    watchBorderGlow_->setChecked(config.watchBorderGlow);
+    parkUserCursor_->setChecked(config.parkUserCursor);
+
+    smartSafeguards_->setChecked(config.smartSafeguards);
+    mouseTakeover_->setChecked(config.mouseTakeover);
+    mouseTakeoverPx_->setValue(std::clamp(config.mouseTakeoverPx, 12, 300));
+
+    updateEnabledStates();
+}
+
+LiveConfig LiveSettingsPage::collect() const {
+    LiveConfig out;
+    out.engine = engine_->currentData().toString();
+    if (out.engine.isEmpty()) out.engine = u"auto"_s;
+
+    const QString model = geminiModel_->currentText().trimmed();
+    if (!model.isEmpty()) out.geminiModel = model;
+
+    out.geminiVoice = geminiVoice_->currentData().toString();
+    if (out.geminiVoice.isEmpty()) out.geminiVoice = u"Aoede"_s;
+
+    out.useNexaVoice = useNexaVoice_->isChecked();
+    out.smartSafeguards = smartSafeguards_->isChecked();
+    out.mouseTakeover = mouseTakeover_->isChecked();
+    out.mouseTakeoverPx = mouseTakeoverPx_->value();
+    out.watchBorderGlow = watchBorderGlow_->isChecked();
+    out.parkUserCursor = parkUserCursor_->isChecked();
+    out.maxFps = maxFps_->value();
+    out.defaultMode = defaultMode_->currentData().toString();
+    if (out.defaultMode.isEmpty()) out.defaultMode = u"act"_s;
+    out.actionSpeed = actionSpeed_->currentData().toString();
+    if (out.actionSpeed.isEmpty()) out.actionSpeed = u"balanced"_s;
+    return out;
+}
+
+void LiveSettingsPage::store(LiveConfig &config) const {
+    config = collect();
+}
+
+void LiveSettingsPage::setGeminiKeyDetected(bool detected) {
+    if (!geminiDetectNote_) return;
+    geminiDetectNote_->setText(
+        detected
+            ? tr("Gemini API key detected in Settings → Providers — Auto will connect natively to Gemini Live "
+                 "and fall back to your active provider automatically if disconnected.")
+            : tr("No Gemini API key detected in Settings → Providers — Auto will use the Universal high-speed "
+                 "engine on your active Nexa provider. Add a Gemini key anytime to enable native Gemini Live."));
+}
+
+void LiveSettingsPage::updateEnabledStates() {
+    const bool universalOnly = engine_->currentData().toString() == u"active-provider"_s;
+    geminiModel_->setEnabled(!universalOnly);
+    useNexaVoice_->setEnabled(!universalOnly);
+    geminiVoice_->setEnabled(!universalOnly && !useNexaVoice_->isChecked());
+    mouseTakeoverPx_->setEnabled(mouseTakeover_->isChecked());
+}
+
+} // namespace nexa

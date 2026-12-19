@@ -1,5 +1,6 @@
 #include "core/intent/MissionIntents.h"
 
+#include <QHash>
 #include <QRegularExpression>
 #include <QStringList>
 
@@ -12,8 +13,14 @@ namespace {
 constexpr auto kCase = QRegularExpression::CaseInsensitiveOption;
 
 QRegularExpressionMatch whole(const QString &pattern, const QString &text) {
-    const QRegularExpression expression(u"^(?:"_s + pattern + u")$"_s, kCase);
-    return expression.match(text);
+    thread_local QHash<QString, QRegularExpression> cache;
+    auto it = cache.find(pattern);
+    if (it == cache.end()) {
+        QRegularExpression re(u"^(?:"_s + pattern + u")$"_s, kCase);
+        re.optimize();
+        it = cache.insert(pattern, std::move(re));
+    }
+    return it.value().match(text);
 }
 
 // Which task: "task two", "the browser task", "the code agent", "browser 01" → "2", "browser", "code", "browser 01".
@@ -91,7 +98,9 @@ std::optional<IntentMatch> TaskIntent::match(const IntentInput &input) const {
             .hasMatch()) {
         return IntentMatch{.control = Control::HardcoreOn};
     }
-    if (whole(u"that'?s (?:all|it)|thanks,? that'?s (?:all|it)|go to sleep|stop listening|goodbye|bye(?: bye)?"_s, text)
+    if (whole(u"(?:(?:ok(?:ay)?|alright|thanks?|thank you),? )?(?:that'?s|that is) (?:all|it)(?: for(?: now)?)?|"
+              "go to sleep|stop listening|goodbye|bye(?: bye)?"_s,
+              text)
             .hasMatch()) {
         return IntentMatch{.control = Control::EndConversation};
     }

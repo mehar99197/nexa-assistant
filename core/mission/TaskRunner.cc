@@ -85,10 +85,15 @@ void TaskRunner::runAgent(const QString &systemPrompt) {
 }
 
 void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text, const IntentMatch &match) {
+    startFastPath([systemPrompt] { return systemPrompt; }, text, match);
+}
+
+void TaskRunner::startFastPath(PromptProvider systemPrompt, const QString &text, const IntentMatch &match) {
     running_ = true;
     fastPath_ = true;
     hasContent_ = false;
     emit route(u"fast"_s);
+    if (match.forwardToAgent && provider_) provider_->warmUp();
     const quint64 generation = ++generation_;
     QElapsedTimer timer;
     timer.start();
@@ -101,7 +106,8 @@ void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text,
     qCDebug(lcApp) << "fast path:" << toolName << match.arguments;
     const QPointer<TaskRunner> self(this);
     executor_->execute(toolName, match.arguments, ToolContext{source_, id_},
-                       [self, generation, timer, systemPrompt, text, match, toolName](Result<ToolResult> result) {
+                       [self, generation, timer, systemPrompt = std::move(systemPrompt), text, match, toolName](
+                           Result<ToolResult> result) {
         if (!self || generation != self->generation_) return;     // paused or stopped meanwhile
         TaskRunner *runner = self.data();
         const qint64 elapsed = timer.elapsed();
@@ -113,7 +119,7 @@ void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text,
         if (!result && result.error().code == ErrorCode::NotFound && !match.forwardToAgent && runner->hasProvider()) {
             qCDebug(lcApp) << "fast path missed, asking the model:" << result.error().message;
             runner->conversation_.addUser(markedForModel(text, runner->source_));
-            runner->runAgent(systemPrompt);
+            runner->runAgent(systemPrompt ? systemPrompt() : QString());
             return;
         }
 
@@ -135,7 +141,7 @@ void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text,
             const QString question = match.agentPrompt.isEmpty() ? text : match.agentPrompt;
             runner->conversation_.addUser(
                 u"%1\n\n(%2)"_s.arg(markedForModel(question, runner->source_), result.value().text), images);
-            runner->runAgent(systemPrompt);
+            runner->runAgent(systemPrompt ? systemPrompt() : QString());
             return;
         }
         // Multi-line results (command output, …) are shown in full under the step line.
@@ -151,6 +157,121 @@ void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text,
         runner->conversation_.addAssistant(result.value().text);
         runner->end(FinishReason::Stop);
     });
+}
+
+void TaskRunner::startPipeline(PromptProvider systemPrompt, const QString &text, QList<PipelineStep> steps,
+                               const QString &agentTail) {
+    if (steps.isEmpty()) {
+        start(systemPrompt ? systemPrompt() : QString(), text);
+        return;
+    }
+    running_ = true;
+    fastPath_ = agentTail.isEmpty();
+    hasContent_ = false;
+    emit route(u"fast"_s);
+    // Warm up the AI provider concurrently while pre-steps run (e.g. Chrome launch / Playwright permission).
+    if (!agentTail.isEmpty() && provider_) provider_->warmUp();
+
+    struct PipelineState {
+        PromptProvider systemPrompt;
+        QString text;
+        QList<PipelineStep> steps;
+        QString agentTail;
+        quint64 generation{0};
+        QStringList outputs;
+        QList<ImageAttachment> images;
+    };
+
+    auto state = std::make_shared<PipelineState>();
+    state->systemPrompt = std::move(systemPrompt);
+    state->text = text;
+    state->steps = std::move(steps);
+    state->agentTail = agentTail;
+    state->generation = ++generation_;
+
+    // Self-passing lambda (no shared_ptr stored inside PipelineState) so cancelling mid-step cannot leak.
+    auto runStep = std::make_shared<std::function<void(qsizetype, bool)>>();
+    const QPointer<TaskRunner> self(this);
+    const std::weak_ptr<std::function<void(qsizetype, bool)>> weakRun(runStep);
+    *runStep = [self, state, weakRun](qsizetype index, bool useFallback) {
+        if (!self || state->generation != self->generation_) return;
+        TaskRunner *runner = self.data();
+        if (index >= state->steps.size()) {
+            const QString combined = state->outputs.join(u"\n"_s);
+            if (state->agentTail.isEmpty()) {
+                runner->conversation_.addUser(markedForModel(state->text, runner->source_));
+                runner->conversation_.addAssistant(combined);
+                runner->end(FinishReason::Stop);
+                return;
+            }
+            if (!runner->hasProvider()) {
+                runner->end(FinishReason::Stop);
+                return;
+            }
+            // Evaluate systemPrompt AFTER pre-steps finish so AppContext and browserTarget reflect them.
+            const QString sys = state->systemPrompt ? state->systemPrompt() : QString();
+            const QString handoff = u"%1\n\n[Completed immediately before this agent turn:\n%2\n"
+                                    "Proceed directly with the remaining task without repeating completed steps: %3]"_s
+                                        .arg(markedForModel(state->text, runner->source_), combined, state->agentTail);
+            runner->conversation_.addUser(handoff, state->images);
+            runner->runAgent(sys);
+            return;
+        }
+
+        const PipelineStep &step = state->steps.at(index);
+        const IntentMatch &chosen = (useFallback && step.fallback) ? *step.fallback : step.primary;
+        const bool blind = runner->provider_
+                           && !runner->provider_->takesImages(runner->model_).value_or(runner->provider_->capabilities().vision);
+        const QString toolName = blind && !chosen.textToolName.isEmpty() && runner->registry_
+                                     && runner->registry_->contains(chosen.textToolName)
+                                     ? chosen.textToolName
+                                     : chosen.toolName;
+
+        QElapsedTimer timer;
+        timer.start();
+        qCDebug(lcApp) << "pipeline step" << index << (useFallback ? "(fallback):" : ":") << toolName << chosen.arguments;
+        if (!state->agentTail.isEmpty()) emit runner->toolStarted(toolName, chosen.arguments);
+        auto keepRun = weakRun.lock();
+        runner->executor_->execute(toolName, chosen.arguments, ToolContext{runner->source_, runner->id_},
+                                   [self, state, keepRun = std::move(keepRun), index, useFallback, toolName, timer](
+                                       Result<ToolResult> result) {
+            if (!self || state->generation != self->generation_) return;
+            TaskRunner *r = self.data();
+            const qint64 elapsed = timer.elapsed();
+            if (!result && result.error().code == ErrorCode::Cancelled) {
+                r->end(FinishReason::Cancelled);
+                return;
+            }
+            const PipelineStep &cur = state->steps.at(index);
+            const bool isLiveBrowserPageError =
+                cur.primary.toolName.startsWith(u"browser_"_s) && !result
+                && (result.error().message.contains(u"net::ERR_"_s)
+                    || result.error().message.contains(u"TimeoutError: browserBackend"_s));
+            if (!result && !useFallback && cur.fallback && !isLiveBrowserPageError) {
+                qCDebug(lcApp) << "pipeline primary failed, running fallback:" << toolName << result.error().message;
+                state->outputs.append(u"- %1 (failed: %2)"_s.arg(toolName, summarize(result.error().message)));
+                if (keepRun && *keepRun) (*keepRun)(index, true);
+                return;
+            }
+            const QString summary = result ? summarize(result.value().text) : summarize(result.error().message);
+            r->hasContent_ = true;
+            emit r->toolFinished(toolName, result.isOk(), summary, elapsed);
+            if (!result) {
+                if (state->agentTail.isEmpty()) {
+                    r->running_ = false;
+                    emit r->failed(result.error());
+                    return;
+                }
+                state->outputs.append(u"- %1 (error: %2)"_s.arg(toolName, result.error().message));
+                if (keepRun && *keepRun) (*keepRun)(index + 1, false);
+                return;
+            }
+            state->outputs.append(u"- %1 (%2 ms): %3"_s.arg(toolName).arg(elapsed).arg(result.value().text));
+            if (result.value().image) state->images.append(*result.value().image);
+            if (keepRun && *keepRun) (*keepRun)(index + 1, false);
+        });
+    };
+    (*runStep)(0, false);
 }
 
 void TaskRunner::answer(const QString &text, const QString &reply) {
@@ -175,6 +296,12 @@ void TaskRunner::resume(const QString &systemPrompt) {
 
 void TaskRunner::stop() {
     halt({});
+}
+
+bool TaskRunner::steer(const QString &text, const QString &source, const QList<ImageAttachment> &images) {
+    if (!running_ || !agent_.isRunning() || text.trimmed().isEmpty()) return false;
+    agent_.steer(text, source, images);
+    return true;
 }
 
 void TaskRunner::halt(const QString &note) {

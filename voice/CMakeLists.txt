@@ -31,6 +31,7 @@ add_library(nexa_voice STATIC
     tts/CloudVoices.h tts/CloudVoices.cc
     tts/ISpeechSynthesizer.h
     tts/ITextToSpeech.h
+    tts/LiveAudioPlayer.h tts/LiveAudioPlayer.cc
     tts/PcmPlayer.h tts/PcmPlayer.cc
     tts/Phonemizer.h tts/Phonemizer.cc
     tts/PiperSynthesizer.h tts/PiperSynthesizer.cc

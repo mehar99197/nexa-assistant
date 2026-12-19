@@ -42,6 +42,8 @@ public:
     virtual QList<ProviderFacts> providerFacts() = 0;
     virtual QString systemPrompt(const QString &source, AgentRole role) = 0;
     virtual int maxSteps() = 0;
+    virtual bool autoContinue() { return true; }
+    virtual int maxContinuations() { return 3; }
 };
 
 // One request for the board.
@@ -53,6 +55,8 @@ struct TaskRequest {
                                                 // attached, as labelled data); empty: `text` itself
     QString attachments;                        // the chat's line under the words: "📎 report.pdf (1.2 MB)"
     std::optional<IntentMatch> fastPath;        // the fast path's tool for it; none: the model's
+    QList<PipelineStep> pipeline;               // multi-step fast-path or prefix-to-agent pipeline
+    QString pipelineAgentTail;                  // non-empty: hand off to the agent after pipeline steps
     QString shownFirst;                         // a line the reply opens with ("Into GNOME Terminal: `ls`")
     std::optional<QString> answer;              // the reply itself, no tool and no model (a switch was flipped)
     std::optional<ModelChoice> model;           // none: what the role is given (Settings → Mission, ModelFit)
@@ -60,6 +64,7 @@ struct TaskRequest {
     std::optional<TaskId> continues;            // the task whose conversation this one carries on
     std::optional<TaskId> parent;               // delegate_task's sub-task of this task
     bool hardcore{false};                       // lock the keyboard and mouse while it is active (a sub-task: its lead's)
+    bool liveSession{false};                    // Nexa Live turn: fast sliding-window history + screen role
 };
 
 // A question a task waits on (the confirm-risky policy's), shown on its card and in the live activity.
@@ -93,6 +98,13 @@ public:
     TaskId add(const TaskRequest &request);
     // A finished or paused task asked again, in its own conversation.
     void followUp(TaskId id, const QString &text, const QString &source);
+    // Live mid-run steering for a running task without cancelling it.
+    bool steer(TaskId id, const QString &text, const QString &source = QStringLiteral("live-text"),
+               const QList<ImageAttachment> &images = {});
+    // Desktop-GUI exclusivity while Nexa Live owns the screen: non-GUI background tasks (Code, Phone, Web, General)
+    // keep running concurrently while competing non-live Screen tasks stay queued until Live Mode yields.
+    void setLiveDesktopActive(bool active);
+    bool isLiveDesktopActive() const { return liveDesktopActive_; }
     void pause(TaskId id);
     void resume(TaskId id);
     void stop(TaskId id);
@@ -134,6 +146,7 @@ signals:
     void queueChanged();
     void countsChanged();
     void busyChanged(bool busy);
+    void liveDesktopActiveChanged(bool active);
     void approvalRequested(quint64 task, quint64 actionId);
     void approvalSettled(quint64 task, quint64 actionId, bool allowed);
     void activity(const nexa::ActivityEvent &event);
@@ -157,6 +170,8 @@ private:
         std::optional<IntentMatch> match;           // Start: the fast path's tool…
         std::optional<QString> answer;              // …or the reply itself
         QString shownFirst;
+        QList<PipelineStep> pipeline;
+        QString pipelineAgentTail;
         std::optional<Result<ToolResult>> result;   // ReturnToParent: the sub-task's answer…
         ITool::Done done;                           // …for the lead's delegate_task call
     };
@@ -166,6 +181,7 @@ private:
     };
 
     Task *find(TaskId id);
+    bool blockedByLiveDesktop(const Task &task) const;
     void enqueue(TaskId id, Pending pending, bool first = false);
     void drain();                                   // start what waits while slots are free
     void dispatch(TaskId id, Pending pending);
@@ -203,6 +219,7 @@ private:
     QDate doneDate_;
     int doneCount_{0};
     bool busy_{false};
+    bool liveDesktopActive_{false};
 };
 
 } // namespace nexa

@@ -5,6 +5,8 @@
 #include <QJsonObject>
 #include <QString>
 
+#include <functional>
+
 namespace nexa {
 
 enum class PolicyMode {
@@ -22,10 +24,18 @@ struct PolicyDecision {
 // Strategy for "may this action run unattended?". Pure: no I/O.
 class PolicyEngine {
 public:
+    using LiveClassifier = std::function<PolicyDecision(const ToolSpec &spec, const QJsonObject &arguments)>;
+
     explicit PolicyEngine(PolicyMode mode = PolicyMode::Autonomous) : mode_(mode) {}
 
     PolicyMode mode() const { return mode_; }
     void setMode(PolicyMode mode) { mode_ = mode; }
+
+    // Smart Live Safeguards: active while Nexa Live is running and live.smartSafeguards is enabled.
+    // Auto-runs supervised GUI navigation at full speed while confirming destructive/root/sensitive actions.
+    bool liveSafeguardsActive() const { return liveSafeguardsActive_; }
+    void setLiveSafeguards(bool active) { liveSafeguardsActive_ = active; }
+    void setLiveClassifier(LiveClassifier classifier) { liveClassifier_ = std::move(classifier); }
 
     PolicyDecision evaluate(const ToolSpec &spec, const QJsonObject &arguments) const;
 
@@ -37,6 +47,8 @@ public:
 
 private:
     PolicyMode mode_;
+    bool liveSafeguardsActive_{false};
+    LiveClassifier liveClassifier_;
 };
 
 } // namespace nexa

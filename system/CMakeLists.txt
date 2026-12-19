@@ -5,6 +5,8 @@ add_library(nexa_system STATIC
     a11y/IScreenReader.h
     a11y/AtspiBus.h a11y/AtspiBus.cc
     a11y/AtspiScreenReader.h a11y/AtspiScreenReader.cc
+    a11y/FastActionTools.h a11y/FastActionTools.cc
+    a11y/OverlayTools.h a11y/OverlayTools.cc
     a11y/ScreenTools.h a11y/ScreenTools.cc
     android/AdbClient.h android/AdbClient.cc
     android/AdbDiscovery.h android/AdbDiscovery.cc
@@ -24,6 +26,8 @@ add_library(nexa_system STATIC
     browser/BrowserService.h browser/BrowserService.cc
     browser/ChromeProfiles.h browser/ChromeProfiles.cc
     browser/PlaywrightInstaller.h browser/PlaywrightInstaller.cc
+    camera/CameraCapture.h camera/CameraCapture.cc
+    camera/CameraTools.h camera/CameraTools.cc
     commands/LocalCommandRunner.h commands/LocalCommandRunner.cc
     files/FileAccess.h files/FileAccess.cc
     files/AttachmentLoader.h files/AttachmentLoader.cc
@@ -34,6 +38,7 @@ add_library(nexa_system STATIC
     input/HelperInputBackend.h input/HelperInputBackend.cc
     input/HelperInputLock.h input/HelperInputLock.cc
     input/InputBackendSelector.h input/InputBackendSelector.cc
+    input/MouseTakeoverGuard.h input/MouseTakeoverGuard.cc
     input/PortalInputBackend.h input/PortalInputBackend.cc
     input/RemoteDesktopSession.h input/RemoteDesktopSession.cc
     input/WinInputBackend.h input/WinInputBackend.cc
@@ -46,8 +51,11 @@ add_library(nexa_system STATIC
     net/TailscaleWatcher.h net/TailscaleWatcher.cc
     net/TunnelLog.h net/TunnelLog.cc
     net/TunnelProcess.h net/TunnelProcess.cc
+    screen/FrameDiff.h screen/FrameDiff.cc
+    screen/IScreenStream.h
     screen/ScreenAwake.h screen/ScreenAwake.cc
     screen/ScreenCapture.h screen/ScreenCapture.cc
+    screen/ScreenStream.h screen/ScreenStream.cc
     setup/AssetDownloader.h setup/AssetDownloader.cc
     setup/EngineAssets.h setup/EngineAssets.cc
 )
@@ -57,6 +65,7 @@ target_link_libraries(nexa_system
         nexa_core
         nexa_proto
         Qt6::Gui
+        Qt6::Multimedia
     PRIVATE
         nexa_options
 )

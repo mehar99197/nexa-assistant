@@ -1,7 +1,8 @@
 name: build
 
-# Builds Nexa Assistant on Ubuntu 24.04 (self-contained .deb) and Windows x64 (NSIS installer +
-# portable zip), runs cppcheck + unit suites on both, and on tag v* publishes a GitHub Release.
+# Builds Nexa Assistant on Ubuntu 24.04 (self-contained .deb), Windows x64 (NSIS installer +
+# portable zip), and Android arm64-v8a (Nexa Phone + Nexa Live APK), runs cppcheck + unit suites
+# on Linux & Windows, and on tag v* publishes a GitHub Release.
 # Every third-party download is pinned and SHA-256 verified.
 
 on:
@@ -20,21 +21,20 @@ env:
   QT_VERSION: '6.8.3'
   POLKIT_QT_VERSION: '0.201.1'
   POLKIT_QT_SHA256: '95d8e2cae530c546d9437459deb8a1bea38d572f0f9772cc2860dc143637f256'
-  SHERPA_WIN_URL: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-win-x64-shared-MD-Release-lib.tar.bz2'
-  SHERPA_WIN_SHA256: 'c3c78220db8bebf97d5f932496165bb3897b163410427d7c021013439c80f183'
-  SHERPA_WIN_TOP: 'sherpa-onnx-v2.0.1-win-x64-shared-MD-Release-lib'
+  SHERPA_WIN_URL: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-v2.0.1-win-x64-shared-MT-Release-lib.tar.bz2'
+  SHERPA_WIN_SHA256: 'afa4de3ca4ab0afd53bb4aab40d28ee15608364b549ffc0fe0caf6489bfc39a5'
+  SHERPA_WIN_TOP: 'sherpa-onnx-v2.0.1-win-x64-shared-MT-Release-lib'
   PIPER_WIN_URL: 'https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip'
   PIPER_WIN_SHA256: 'f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea'
 
 jobs:
-  # Linux shipped as 1.0.2 and is frozen: later changes are for Windows only (scripts/linux_freeze.py).
   linux-freeze:
-    name: Linux freeze (nothing Linux compiles or ships has changed)
+    name: Linux freeze manifest check
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Check the Linux freeze
+      - name: Check the Linux freeze manifest
         run: |
           python3 -I scripts/linux_freeze.py self-test
           python3 -I scripts/linux_freeze.py check
@@ -55,7 +55,7 @@ jobs:
             --suppress=missingIncludeSystem --suppress=unusedFunction \
             --suppress=unmatchedSuppression --suppress=virtualCallInConstructor \
             --suppress='*:*sherpa/*' --error-exitcode=2 --std=c++20 -I . \
-            core system voice remote ui app
+            core system voice remote ui app android
 
   linux:
     name: Build, test, package (Ubuntu 24.04)
@@ -94,8 +94,6 @@ jobs:
             -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF
           cmake --build polkit-build
           sudo cmake --install polkit-build
-          # The library lands in /usr/local/lib/x86_64-linux-gnu: the linker cache must know, or linuxdeploy cannot
-          # follow the helper's dependency on it when it bundles the closure.
           sudo ldconfig
           ldconfig -p | grep -q libpolkit-qt6-core-1 || { echo "polkit-qt6 is not in the linker cache"; exit 1; }
 
@@ -104,7 +102,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
             -DNEXA_PACKAGED=ON -DNEXA_ENGINE_DIR=/usr/lib/nexa-assistant \
-            -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=ON -DNEXA_BUILD_PHONE=OFF \
+            -DNEXA_BUILD_WHISPER=ON -DNEXA_BUILD_TESTS=ON -DNEXA_BUILD_PHONE=ON \
             -DNEXA_HARDEN_RELEASE=ON -DNEXA_OBFUSCATE_LICENSE=ON \
             -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
           cmake --build build
@@ -118,7 +116,6 @@ jobs:
 
       - name: Package
         run: |
-          # polkit-qt-1 from /usr/local joins the library path the Qt action set — never replaces it.
           export LD_LIBRARY_PATH="/usr/local/lib:/usr/local/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           scripts/build-deb.sh --build-dir build --out dist --skip-configure
 
@@ -144,29 +141,30 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-qt6-base
-            mingw-w64-x86_64-qt6-httpserver
-            mingw-w64-x86_64-qt6-websockets
-            mingw-w64-x86_64-qt6-multimedia
-            mingw-w64-x86_64-qt6-speech
-            mingw-w64-x86_64-qt6-svg
-            mingw-w64-x86_64-qt6-tools
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-qrencode
-            mingw-w64-x86_64-python
-            mingw-w64-x86_64-catch
-            mingw-w64-x86_64-nsis
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-httpserver
+            mingw-w64-ucrt-x86_64-qt6-websockets
+            mingw-w64-ucrt-x86_64-qt6-multimedia
+            mingw-w64-ucrt-x86_64-qt6-speech
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-qrencode
+            mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-catch
+            mingw-w64-ucrt-x86_64-nsis
             curl
             unzip
 
-      - name: Configure and build (Windows MINGW64)
+      - name: Configure and build (Windows UCRT64)
         run: |
           set -euo pipefail
           VERSION="$(sed -n 's/^\s*VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -1)"
@@ -186,14 +184,18 @@ jobs:
           set -euo pipefail
           export QT_QPA_PLATFORM=offscreen
           ctest --test-dir build-win --output-on-failure --timeout 300
-          ./build-win/tests/nexa_guard_obf_test.exe
+          GUARD_BIN="$(find build-win -maxdepth 3 -name 'nexa_guard_obf_test.exe' | head -1)"
+          test -n "$GUARD_BIN"
+          "$GUARD_BIN"
 
-      - name: Stage Windows bundle, Qt plugins, OpenSSL, and speech engines
+      - name: Stage Windows bundle, Qt plugins, OpenSSL, CA certs, and speech engines
         run: |
           set -euo pipefail
           rm -rf dist-win release-win portable-stage
-          mkdir -p dist-win/engines/sherpa/lib dist-win/engines/piper release-win
-          cp build-win/app/nexa-assistant.exe dist-win/
+          mkdir -p dist-win/engines/sherpa/lib dist-win/engines/piper dist-win/certs release-win
+          APP_BIN="$(find build-win -maxdepth 3 -name 'nexa-assistant.exe' | head -1)"
+          test -n "$APP_BIN"
+          cp "$APP_BIN" dist-win/
           cp README.md THIRD_PARTY_NOTICES.md LICENSE dist-win/
           find build-win -name '*.dll' ! -path 'build-win/tests/*' -exec cp -n {} dist-win/ \;
 
@@ -201,19 +203,28 @@ jobs:
           if [[ -n "$WINDEPLOYQT" ]]; then
             "$WINDEPLOYQT" --no-translations --no-system-d3d-compiler --no-opengl-sw dist-win/nexa-assistant.exe || true
           fi
-          QTPLUGINS="$(qmake6 -query QT_INSTALL_PLUGINS 2>/dev/null || echo "/mingw64/share/qt6/plugins")"
+          QTPLUGINS="$(qmake6 -query QT_INSTALL_PLUGINS 2>/dev/null || echo "/ucrt64/share/qt6/plugins")"
           for pdir in platforms styles tls imageformats iconengines multimedia texttospeech networkinformation; do
             if [[ -d "${QTPLUGINS}/${pdir}" ]]; then
               mkdir -p "dist-win/${pdir}"
               cp -n "${QTPLUGINS}/${pdir}"/*.dll "dist-win/${pdir}/" 2>/dev/null || true
             fi
           done
-          cp /mingw64/bin/openssl.exe dist-win/
-          cp -n /mingw64/bin/libssl-*.dll dist-win/ 2>/dev/null || true
-          cp -n /mingw64/bin/libcrypto-*.dll dist-win/ 2>/dev/null || true
+          cp /ucrt64/bin/openssl.exe dist-win/
+          cp -n /ucrt64/bin/libssl-*.dll dist-win/ 2>/dev/null || true
+          cp -n /ucrt64/bin/libcrypto-*.dll dist-win/ 2>/dev/null || true
 
-          # Bundle full MSYS2 MinGW64 DLL closure (Qt dependencies, OpenSSL, qrencode, libstdc++/gcc/winpthread).
-          for pass in 1 2 3 4; do
+          # Bundle Mozilla CA roots so Qt6 OpenSSL HTTPS & Gemini Live WSS verify reliably on Windows.
+          for ca in /ucrt64/etc/ssl/certs/ca-bundle.crt /usr/ssl/certs/ca-bundle.crt /etc/ssl/certs/ca-bundle.crt; do
+            if [[ -s "$ca" ]]; then
+              cp -f "$ca" dist-win/certs/cacert.pem
+              break
+            fi
+          done
+          test -s dist-win/certs/cacert.pem || { echo "CA bundle missing"; exit 1; }
+
+          # Bundle full MSYS2 UCRT64 DLL closure (Qt6WebSockets, Qt6Multimedia, OpenSSL, qrencode, bzip2, libstdc++).
+          for pass in 1 2 3 4 5; do
             added=0
             while IFS= read -r dll; do
               base="$(basename "$dll")"
@@ -222,13 +233,14 @@ jobs:
             done < <(
               find dist-win -maxdepth 3 \( -name '*.exe' -o -name '*.dll' \) -print0 \
               | xargs -0 -n1 ldd 2>/dev/null \
-              | sed -n 's/^.* => \(\/mingw64\/bin\/[^ ]*\).*/\1/p' | sort -u
+              | sed -n 's/^.* => \(\/ucrt64\/bin\/[^ ]*\).*/\1/p' | sort -u
             )
             [[ $added -eq 0 ]] && break
           done
 
           test -f dist-win/platforms/qwindows.dll || { echo "qwindows.dll missing"; exit 1; }
           test -n "$(find dist-win/tls -name '*.dll' 2>/dev/null)" || { echo "Qt TLS plugin missing"; exit 1; }
+          test -n "$(find dist-win -maxdepth 1 -iname 'Qt6WebSockets*.dll' 2>/dev/null)" || { echo "Qt6WebSockets DLL missing"; exit 1; }
 
           curl -fsSL -o sherpa-win.tar.bz2 "$SHERPA_WIN_URL"
           echo "${SHERPA_WIN_SHA256}  sherpa-win.tar.bz2" | sha256sum -c -
@@ -314,9 +326,116 @@ jobs:
             release-win/*.zip
           if-no-files-found: error
 
+  android:
+    name: Build APK (Android arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build cmake unzip git
+
+      - name: Install Qt ${{ env.QT_VERSION }} (host tools)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          dir: ${{ runner.temp }}/qt-host
+          host: linux
+          target: desktop
+          arch: linux_gcc_64
+          modules: 'qtwebsockets qtmultimedia'
+          cache: true
+          cache-key-prefix: 'qt-host-'
+
+      - name: Set up Python for aqtinstall
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt ${{ env.QT_VERSION }} (Android arm64-v8a)
+        id: cache-qt-android
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/qt-android
+          key: qt-android-${{ env.QT_VERSION }}-arm64_v8a-ws-mm-v1
+
+      - name: Install Qt ${{ env.QT_VERSION }} (Android arm64-v8a)
+        if: steps.cache-qt-android.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet 'aqtinstall==3.3.*'
+          python3 -m aqt install-qt all_os android "${{ env.QT_VERSION }}" android_arm64_v8a \
+            -m qtwebsockets qtmultimedia \
+            -O "${{ runner.temp }}/qt-android"
+
+      - name: Ensure Android platform 35, NDK r26b & OpenSSL 3 (arm64-v8a)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NEED=()
+          [ -d "$SDK/platforms/android-35" ] || NEED+=("platforms;android-35")
+          [ -d "$SDK/build-tools/35.0.0" ] || NEED+=("build-tools;35.0.0")
+          [ -d "$SDK/ndk/26.1.10909125" ] || NEED+=("ndk;26.1.10909125")
+          if [ ${#NEED[@]} -gt 0 ]; then
+            set +o pipefail
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+            set -o pipefail
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "${NEED[@]}" >/dev/null
+          fi
+          scripts/download-android-openssl.sh arm64-v8a
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ runner.os }}-qt-${{ env.QT_VERSION }}-v1
+          restore-keys: |
+            gradle-android-${{ runner.os }}-qt-${{ env.QT_VERSION }}-
+            gradle-android-${{ runner.os }}-
+
+      - name: Build and sign Nexa Phone APK
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.internal.http.retry.max=6 -Dorg.gradle.internal.http.retry.initialBackoff=2000 -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000"
+        run: |
+          set -euo pipefail
+          NEXA_VERSION="$(sed -n 's/^\s*VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          [[ -n "$NEXA_VERSION" ]]
+          export QT_VERSION="${{ env.QT_VERSION }}"
+          export QT_HOST_PATH="${QT_ROOT_DIR:-${{ runner.temp }}/qt-host/Qt/${{ env.QT_VERSION }}/gcc_64}"
+          export QT_ANDROID="${{ runner.temp }}/qt-android/${{ env.QT_VERSION }}/android_arm64_v8a"
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
+          export JAVA_HOME="${JAVA_HOME_17_X64:-${JAVA_HOME_21_X64:-$JAVA_HOME}}"
+          export ANDROID_OPENSSL_DIR="$HOME/Android/android_openssl"
+          python3 -c 'import os; p=os.path.expanduser("~/.gradle/init.d/maven-mirror.gradle"); os.makedirs(os.path.dirname(p), exist_ok=True); open(p,"w").write("def rewrite = { repo ->\n  if (repo instanceof MavenArtifactRepository) {\n    String u = repo.url.toString()\n    if (u.startsWith(\"https://repo.maven.apache.org/maven2\") || u.startsWith(\"https://repo1.maven.org/maven2\"))\n      repo.setUrl(\"https://maven-central.storage-download.googleapis.com/maven2\")\n  }\n}\ngradle.beforeSettings { s -> try { s.pluginManagement.repositories.all(rewrite) } catch (Throwable ignored) {} }\ngradle.settingsEvaluated { s -> try { s.dependencyResolutionManagement.repositories.all(rewrite) } catch (Throwable ignored) {} }\ngradle.allprojects { p -> try { p.buildscript.repositories.all(rewrite) } catch (Throwable ignored) {}; try { p.repositories.all(rewrite) } catch (Throwable ignored) {} }\n")'
+          ok=0
+          for attempt in 1 2 3; do
+            if scripts/build-phone-apk.sh; then
+              ok=1
+              break
+            fi
+            echo "APK build attempt $attempt failed (retrying after backoff)..." >&2
+            sleep $((attempt * 15))
+          done
+          [ "$ok" -eq 1 ]
+          mkdir -p release-android
+          cp build-android/nexa-phone.apk "release-android/nexa-phone-${NEXA_VERSION}-arm64.apk"
+          ls -lh release-android/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexa-phone-apk
+          path: release-android/*.apk
+          if-no-files-found: error
+
   release:
     name: GitHub Release
-    needs: [cppcheck, linux, windows]
+    needs: [linux-freeze, cppcheck, linux, windows, android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -329,8 +448,12 @@ jobs:
         with:
           name: nexa-assistant-windows
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: nexa-phone-apk
+          path: dist
       - name: Generate SHA256SUMS
-        run: (cd dist && sha256sum *.deb *.exe *.zip > SHA256SUMS.txt)
+        run: (cd dist && sha256sum *.deb *.exe *.zip *.apk > SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

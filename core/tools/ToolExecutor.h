@@ -41,6 +41,14 @@ public:
     ToolExecutor(ToolRegistry *registry, PolicyEngine *policy, AuditLog *audit, QObject *parent = nullptr);
 
     void setConfirmer(Confirmer confirmer) { confirmer_ = std::move(confirmer); }
+    // Priority confirmer used while Nexa Live is active (inline HUD Approve/Deny bar).
+    // When `onlyLiveSources` is true, only requests with `source.startsWith("live")` use it;
+    // otherwise all confirmation requests route to it until cleared with `{}`.
+    void setLiveConfirmer(Confirmer confirmer, bool onlyLiveSources = false) {
+        liveConfirmer_ = std::move(confirmer);
+        liveConfirmerOnlyLiveSources_ = onlyLiveSources;
+    }
+    PolicyEngine *policy() const { return policy_; }
 
     // `done` runs exactly once.
     void execute(const QString &toolName, const QJsonObject &arguments, const ToolContext &context, ITool::Done done);
@@ -81,6 +89,8 @@ private:
     PolicyEngine *policy_;
     AuditLog *audit_;
     Confirmer confirmer_;
+    Confirmer liveConfirmer_;
+    bool liveConfirmerOnlyLiveSources_{false};
     quint64 nextId_{1};
     QHash<quint64, std::shared_ptr<Action>> actions_;     // started and not yet reported
 };

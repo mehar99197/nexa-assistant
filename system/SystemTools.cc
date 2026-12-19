@@ -11,9 +11,13 @@
 #include "system/files/FileAccess.h"
 #include "system/helper/HelperClient.h"
 #include "system/input/IInputBackend.h"
+#include "system/input/MouseTakeoverGuard.h"
 #include "system/info/SystemInfo.h"
 #include "system/media/MprisController.h"
+#include "system/screen/IScreenStream.h"
 #include "system/screen/ScreenCapture.h"
+
+#include <QDateTime>
 
 #include "proto/KeyMap.h"
 
@@ -323,27 +327,50 @@ void addMediaTool(ToolRegistry &registry, MprisController *media) {
         }));
 }
 
-void addScreenTool(ToolRegistry &registry, ScreenCapture *screen) {
+void addScreenTool(ToolRegistry &registry, ScreenCapture *screen, IScreenStream *screenStream) {
     registry.add(std::make_unique<FunctionTool>(
         ToolSpec{u"take_screenshot"_s,
                  u"Take a screenshot of the PC screen and look at it. Use it whenever you need to see what is on "
                  "the screen."_s,
                  schema::object(), false},
-        [screen](const QJsonObject &, ITool::Done done) {
-            screen->capture([done](Result<ScreenCapture::Shot> shot) {
+        [screen, screenStream](const QJsonObject &, ITool::Done done) {
+            const auto describe = [](QSize imageSize, double scale, QSize realSize) {
+                return u"Screenshot of the PC screen attached: %1x%2 JPEG; 1 image pixel = %3 screen pixels "
+                       "(screen %4x%5)."_s.arg(imageSize.width())
+                    .arg(imageSize.height())
+                    .arg(scale, 0, 'f', 2)
+                    .arg(realSize.width())
+                    .arg(realSize.height());
+            };
+            // While Live Mode's continuous stream is running, serve straight from its in-RAM frame buffer
+            // (zero portal contention and < 2 ms latency).
+            if (screenStream && screenStream->isRunning()) {
+                const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                if (const std::optional<ScreenFrame> cached = screenStream->latestFrame();
+                    cached && !cached->jpeg.isEmpty() && (nowMs - cached->timestampMs) <= 2000) {
+                    done(ToolResult{describe(cached->imageSize, cached->scale, cached->realSize),
+                                    ImageAttachment{cached->jpeg, u"image/jpeg"_s}});
+                    return;
+                }
+                screenStream->requestFreshFrame([describe, done](Result<ScreenFrame> frame) {
+                    if (!frame) {
+                        done(frame.error());
+                        return;
+                    }
+                    const ScreenFrame &value = frame.value();
+                    done(ToolResult{describe(value.imageSize, value.scale, value.realSize),
+                                    ImageAttachment{value.jpeg, u"image/jpeg"_s}});
+                });
+                return;
+            }
+            screen->capture([describe, done](Result<ScreenCapture::Shot> shot) {
                 if (!shot) {
                     done(shot.error());
                     return;
                 }
                 const ScreenCapture::Shot &value = shot.value();
-                const QString description =
-                    u"Screenshot of the PC screen attached: %1x%2 JPEG; 1 image pixel = %3 screen pixels "
-                    "(screen %4x%5)."_s.arg(value.imageSize.width())
-                        .arg(value.imageSize.height())
-                        .arg(value.scale, 0, 'f', 2)
-                        .arg(value.realSize.width())
-                        .arg(value.realSize.height());
-                done(ToolResult{description, ImageAttachment{value.jpeg, u"image/jpeg"_s}});
+                done(ToolResult{describe(value.imageSize, value.scale, value.realSize),
+                                ImageAttachment{value.jpeg, u"image/jpeg"_s}});
             });
         },
         [screen] { screen->cancel(); }));
@@ -470,7 +497,8 @@ struct PointerTarget {
     QString note;
 };
 
-Result<PointerTarget> pointerTarget(const QJsonObject &arguments, ScreenCapture *capture) {
+Result<PointerTarget> pointerTarget(const QJsonObject &arguments, ScreenCapture *capture,
+                                    IScreenStream *screenStream) {
     const std::optional<int> x = intArg(arguments, u"x"_s);
     const std::optional<int> y = intArg(arguments, u"y"_s);
     if (!x || !y) return Error{ErrorCode::InvalidArgument, u"Both \"x\" and \"y\" are needed."_s};
@@ -479,7 +507,21 @@ Result<PointerTarget> pointerTarget(const QJsonObject &arguments, ScreenCapture 
     const bool imageSpace = space != u"screen"_s;
     PointerTarget target{*x, *y, screenPixelSize(), {}};
 
-    if (imageSpace && capture && capture->lastScreenSize().isValid()) {
+    if (imageSpace && screenStream && screenStream->isRunning()) {
+        if (const std::optional<ScreenFrame> frame = screenStream->latestFrame();
+            frame && frame->realSize.isValid() && frame->scale > 0.0) {
+            target.screen = frame->realSize;
+            target.x = int(std::lround(*x * frame->scale));
+            target.y = int(std::lround(*y * frame->scale));
+        } else if (capture && capture->lastScreenSize().isValid()) {
+            const double scale = capture->lastScale();
+            target.screen = capture->lastScreenSize();
+            target.x = int(std::lround(*x * scale));
+            target.y = int(std::lround(*y * scale));
+        } else {
+            target.note = u" (no screenshot to measure against, so the numbers were taken as screen pixels)"_s;
+        }
+    } else if (imageSpace && capture && capture->lastScreenSize().isValid()) {
         const double scale = capture->lastScale();
         target.screen = capture->lastScreenSize();
         target.x = int(std::lround(*x * scale));
@@ -495,7 +537,8 @@ Result<PointerTarget> pointerTarget(const QJsonObject &arguments, ScreenCapture 
     return target;
 }
 
-void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCapture *capture) {
+void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCapture *capture,
+                   IScreenStream *screenStream, MouseTakeoverGuard *takeoverGuard) {
     // Shared by every tool here: fetch the current backend or explain why there is none.
     const auto backendOr = [input](ITool::Done &done) -> IInputBackend * {
         IInputBackend *backend = input();
@@ -594,8 +637,8 @@ void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCap
     };
     moveSpec.privileged = true;
     moveSpec.risk = u"moves your mouse pointer"_s;
-    registry.add(std::make_unique<FunctionTool>(moveSpec, [backendOr, finish](const QJsonObject &arguments,
-                                                                             ITool::Done done) {
+    registry.add(std::make_unique<FunctionTool>(moveSpec, [backendOr, finish, takeoverGuard](const QJsonObject &arguments,
+                                                                                            ITool::Done done) {
         IInputBackend *backend = backendOr(done);
         if (!backend) return;
         const int dx = intArg(arguments, u"dx"_s).value_or(0);
@@ -604,7 +647,12 @@ void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCap
             done(Error{ErrorCode::InvalidArgument, u"Give dx, dy, or both."_s});
             return;
         }
-        backend->mouseMove(dx, dy, finish(u"Moved the pointer by %1, %2."_s.arg(dx).arg(dy), done));
+        if (takeoverGuard) takeoverGuard->beginSyntheticGesture();
+        backend->mouseMove(dx, dy, [takeoverGuard, summary = u"Moved the pointer by %1, %2."_s.arg(dx).arg(dy),
+                                    finish, done](Result<QString> r) {
+            if (takeoverGuard) takeoverGuard->endSyntheticGesture();
+            finish(summary, done)(std::move(r));
+        });
     }));
 
     const QJsonObject pointerArguments{
@@ -622,19 +670,27 @@ void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCap
     };
     moveAbsSpec.privileged = true;
     moveAbsSpec.risk = u"moves your mouse pointer"_s;
-    registry.add(std::make_unique<FunctionTool>(moveAbsSpec, [backendOr, finish, capture](const QJsonObject &arguments,
-                                                                                         ITool::Done done) {
+    registry.add(std::make_unique<FunctionTool>(moveAbsSpec, [backendOr, finish, capture, screenStream, takeoverGuard](
+                                                                 const QJsonObject &arguments, ITool::Done done) {
         IInputBackend *backend = backendOr(done);
         if (!backend) return;
-        const Result<PointerTarget> target = pointerTarget(arguments, capture);
+        const Result<PointerTarget> target = pointerTarget(arguments, capture, screenStream);
         if (!target) {
             done(target.error());
             return;
         }
         const PointerTarget &at = target.value();
+        if (takeoverGuard) {
+            takeoverGuard->beginSyntheticGesture();
+            takeoverGuard->noteSyntheticMove(QPoint(at.x, at.y));
+        }
         backend->mouseMoveAbs(at.x, at.y, at.screen.width(), at.screen.height(),
-                              finish(u"Pointer moved to %1, %2 on screen.%3"_s.arg(at.x).arg(at.y).arg(at.note),
-                                     done));
+                              [takeoverGuard, at, finish, done](Result<QString> r) {
+            if (takeoverGuard) {
+                takeoverGuard->endSyntheticGesture(r ? std::optional<QPoint>(QPoint(at.x, at.y)) : std::nullopt);
+            }
+            finish(u"Pointer moved to %1, %2 on screen.%3"_s.arg(at.x).arg(at.y).arg(at.note), done)(std::move(r));
+        });
     }));
 
     QJsonObject clickArguments = pointerArguments;
@@ -649,8 +705,8 @@ void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCap
     };
     clickSpec.privileged = true;
     clickSpec.risk = u"clicks for you"_s;
-    registry.add(std::make_unique<FunctionTool>(clickSpec, [backendOr, finish, capture](const QJsonObject &arguments,
-                                                                                       ITool::Done done) {
+    registry.add(std::make_unique<FunctionTool>(clickSpec, [backendOr, finish, capture, screenStream, takeoverGuard](
+                                                               const QJsonObject &arguments, ITool::Done done) {
         IInputBackend *backend = backendOr(done);
         if (!backend) return;
         const QString buttonName = arguments.value(u"button"_s).toString().trimmed().toLower();
@@ -663,21 +719,33 @@ void addInputTools(ToolRegistry &registry, const InputProvider &input, ScreenCap
             backend->mouseClick(button, count, finish(u"%1 where the pointer was."_s.arg(what), done));
             return;
         }
-        const Result<PointerTarget> target = pointerTarget(arguments, capture);
+        const Result<PointerTarget> target = pointerTarget(arguments, capture, screenStream);
         if (!target) {
             done(target.error());
             return;
         }
         const PointerTarget &at = target.value();
+        if (takeoverGuard) {
+            takeoverGuard->beginSyntheticGesture();
+            takeoverGuard->noteSyntheticMove(QPoint(at.x, at.y));
+        }
         // Move, then click once the pointer has actually arrived.
         backend->mouseMoveAbs(at.x, at.y, at.screen.width(), at.screen.height(),
-                              [backend, button, count, at, what, finish, done](Result<QString> moved) {
+                              [backend, takeoverGuard, button, count, at, what, finish, done](Result<QString> moved) {
             if (!moved) {
+                if (takeoverGuard) takeoverGuard->endSyntheticGesture();
                 done(moved.error());
                 return;
             }
+            if (takeoverGuard) takeoverGuard->noteSyntheticMove(QPoint(at.x, at.y));
             backend->mouseClick(button, count,
-                                finish(u"%1 at %2, %3.%4"_s.arg(what).arg(at.x).arg(at.y).arg(at.note), done));
+                                [takeoverGuard, at, what, finish, done](Result<QString> clicked) {
+                if (takeoverGuard) {
+                    takeoverGuard->endSyntheticGesture(clicked ? std::optional<QPoint>(QPoint(at.x, at.y))
+                                                               : std::nullopt);
+                }
+                finish(u"%1 at %2, %3.%4"_s.arg(what).arg(at.x).arg(at.y).arg(at.note), done)(std::move(clicked));
+            });
         });
     }));
 
@@ -711,9 +779,9 @@ void registerSystemTools(ToolRegistry &registry, const SystemServices &services)
     if (services.rootCommands) addRootCommandTool(registry, services.rootCommands);
     if (services.audio) addAudioTools(registry, services.audio);
     if (services.media) addMediaTool(registry, services.media);
-    if (services.screen) addScreenTool(registry, services.screen);
+    if (services.screen) addScreenTool(registry, services.screen, services.screenStream);
     if (services.files) addFileTools(registry, services.files);
-    if (services.input) addInputTools(registry, services.input, services.screen);
+    if (services.input) addInputTools(registry, services.input, services.screen, services.screenStream, services.takeoverGuard);
     addInfoTool(registry);
 }
 

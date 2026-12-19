@@ -18,6 +18,7 @@ namespace nexa {
 struct NexaAiUsage {
     bool known{false};
     bool enabled{false};
+    bool unlimited{false};
     QString plan;
     QString month;
     int used{0};
@@ -96,6 +97,7 @@ signals:
     void seatLimitReached(int seats);
     void seatRevoked();
     void featuresChanged(const Entitlements &features);
+    void tokenRefreshed();
     void signInCodeReady(const QString &userCode, const QString &verificationUrl);
     void signInFinished(bool ok, const QString &message);
     void accountChanged(const QString &email);

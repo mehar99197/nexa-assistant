@@ -5,6 +5,10 @@ qt_add_executable(nexa_assistant
     AppController.h AppController.cc
     ChatView.h ChatView.cc
     GlobalShortcuts.h GlobalShortcuts.cc
+    LiveHudBar.h LiveHudBar.cc
+    LiveModeController.h LiveModeController.cc
+    LiveOverlayWindow.h LiveOverlayWindow.cc
+    LiveSettingsPage.h LiveSettingsPage.cc
     MainWindow.h MainWindow.cc
     MicrophoneLeveler.h MicrophoneLeveler.cc
     MicButton.h MicButton.cc

@@ -93,6 +93,13 @@ void RemoteSession::onText(const QString &frame) {
     case remote::ClientMessage::Type::Answer:
         emit answered(message->id, message->allow);
         return;
+    case remote::ClientMessage::Type::LiveAction:
+        if (message->action == u"steer" && !allowRequest()) {
+            send(remote::error(u"too-fast"_s, u"That is a lot of requests at once; wait a moment."_s));
+            return;
+        }
+        emit liveActionRequested(message->action, message->arg, message->id, message->allow);
+        return;
     case remote::ClientMessage::Type::Text:
         if (!allowRequest()) {
             send(remote::error(u"too-fast"_s, u"That is a lot of requests at once; wait a moment."_s));

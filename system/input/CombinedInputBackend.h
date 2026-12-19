@@ -6,12 +6,14 @@
 
 namespace nexa {
 
-// Composite: one backend types, clicks and scrolls, another puts the pointer on a given pixel.
+// Composite: one backend handles keyboard and relative pointer steps, while the positioner owns
+// absolute pointer placement, clicks, scrolls and drags on the same compositor seat.
 //
-// Under GNOME's Wayland the root helper reaches every window but cannot place the pointer — the
-// compositor takes the clicks from its virtual absolute device and never moves the pointer — while
-// the RemoteDesktop portal places it exactly. Together they cover everything, and the portal's
-// one-time "allow remote interaction" prompt only appears once a position is actually asked for.
+// Under GNOME's Wayland the root helper reaches every window for keyboard input but cannot place
+// the pointer accurately — and splitting absolute motion (RemoteDesktop portal) from button clicks
+// (/dev/uinput) creates a cross-device race where clicks fire before target apps receive pointer
+// hover/enter events. Routing all pointer placement, clicks, scrolls and drags through the
+// RemoteDesktop portal guarantees strict in-order delivery on a single compositor pointer seat.
 class CombinedInputBackend : public IInputBackend {
     Q_OBJECT
 public:
@@ -27,6 +29,8 @@ public:
     void mouseMoveAbs(int x, int y, int screenWidth, int screenHeight, Done done) override;
     void mouseClick(int button, int count, Done done) override;
     void mouseScroll(int dx, int dy, Done done) override;
+    void mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight, int button,
+                   Done done) override;
 
 private:
     std::unique_ptr<IInputBackend> primary_;

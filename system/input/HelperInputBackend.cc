@@ -2,11 +2,20 @@
 
 #include "system/helper/HelperClient.h"
 
+#include <QPoint>
+#include <QPointer>
+#include <QTimer>
+
+#include <memory>
+
 using namespace Qt::StringLiterals;
 
 namespace nexa {
 
 namespace {
+
+constexpr int kClickHoldMs = 25;
+constexpr int kInterClickGapMs = 55;
 
 // A plain Result<void> callback that forwards to a Done with no note.
 HelperClient::Done forward(IInputBackend::Done done) {
@@ -62,22 +71,109 @@ void HelperInputBackend::mouseScroll(int dx, int dy, Done done) {
     helper_->mouseScroll(dx, dy, forward(std::move(done)));
 }
 
+void HelperInputBackend::mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight,
+                                   int button, Done done) {
+    struct DragState {
+        QList<QPoint> points;
+        int width{0};
+        int height{0};
+        int button{1};
+        Done done;
+    };
+
+    auto state = std::make_shared<DragState>();
+    state->width = screenWidth;
+    state->height = screenHeight;
+    state->button = button;
+    state->done = std::move(done);
+    constexpr int kSteps = 4;
+    const int steps = (fromX == toX && fromY == toY) ? 1 : kSteps;
+    state->points.reserve(steps);
+    for (int i = 1; i <= steps; ++i) {
+        state->points.append(QPoint(fromX + (toX - fromX) * i / steps, fromY + (toY - fromY) * i / steps));
+    }
+
+    const QPointer<HelperInputBackend> self(this);
+    auto moveNext = std::make_shared<std::function<void(qsizetype)>>();
+    const std::weak_ptr<std::function<void(qsizetype)>> weakNext(moveNext);
+    *moveNext = [self, state, weakNext](qsizetype idx) {
+        if (!self) {
+            state->done(Error{ErrorCode::Cancelled, tr("Input backend closed during drag.")});
+            return;
+        }
+        if (idx >= state->points.size()) {
+            self->helper_->mouseButton(state->button, false, forward(std::move(state->done)));
+            return;
+        }
+        const QPoint pt = state->points.at(idx);
+        auto keep = weakNext.lock();
+        self->helper_->mouseMoveAbs(pt.x(), pt.y(), state->width, state->height,
+                                    [self, state, idx, keep = std::move(keep)](Result<void> moved) {
+            if (!moved) {
+                const Error err = moved.error();
+                if (self) {
+                    self->helper_->mouseButton(state->button, false, [state, err](Result<void>) { state->done(err); });
+                } else {
+                    state->done(err);
+                }
+                return;
+            }
+            if (keep && *keep) (*keep)(idx + 1);
+        });
+    };
+
+    helper_->mouseMoveAbs(fromX, fromY, screenWidth, screenHeight, [self, state, moveNext](Result<void> positioned) {
+        if (!positioned) {
+            state->done(positioned.error());
+            return;
+        }
+        if (!self) {
+            state->done(Error{ErrorCode::Cancelled, tr("Input backend closed during drag.")});
+            return;
+        }
+        self->helper_->mouseButton(state->button, true, [state, moveNext](Result<void> pressed) {
+            if (!pressed) {
+                state->done(pressed.error());
+                return;
+            }
+            (*moveNext)(0);
+        });
+    });
+}
+
 void HelperInputBackend::mouseClick(int button, int count, Done done) {
     clickStep(button, qBound(1, count, 3), true, std::move(done));
 }
 
 void HelperInputBackend::clickStep(int button, int remaining, bool down, Done done) {
-    helper_->mouseButton(button, down, [this, button, remaining, down, done](Result<void> result) mutable {
+    const QPointer<HelperInputBackend> self(this);
+    helper_->mouseButton(button, down, [self, button, remaining, down, done = std::move(done)](Result<void> result) mutable {
         if (!result) {
             done(result.error());
             return;
         }
+        if (!self) {
+            done(Error{ErrorCode::Cancelled, tr("Input backend closed during click.")});
+            return;
+        }
         if (down) {
-            clickStep(button, remaining, false, std::move(done));    // release what was just pressed
+            QTimer::singleShot(kClickHoldMs, self, [self, button, remaining, done = std::move(done)]() mutable {
+                if (!self) {
+                    done(Error{ErrorCode::Cancelled, tr("Input backend closed during click.")});
+                    return;
+                }
+                self->clickStep(button, remaining, false, std::move(done));    // release what was just pressed
+            });
             return;
         }
         if (remaining > 1) {
-            clickStep(button, remaining - 1, true, std::move(done));
+            QTimer::singleShot(kInterClickGapMs, self, [self, button, remaining, done = std::move(done)]() mutable {
+                if (!self) {
+                    done(Error{ErrorCode::Cancelled, tr("Input backend closed during click.")});
+                    return;
+                }
+                self->clickStep(button, remaining - 1, true, std::move(done));
+            });
             return;
         }
         done(QString());

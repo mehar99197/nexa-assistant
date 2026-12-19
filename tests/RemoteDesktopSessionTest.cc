@@ -136,3 +136,32 @@ TEST_CASE("GNOME, under any of its names, is the desktop that reads pixels") {
     // Not fooled by a desktop whose name merely contains the word.
     CHECK(RemoteDesktopSession::unitsFor(u"NOTGNOME"_s) == Units::Logical);
 }
+
+TEST_CASE("planPointer splits GNOME fractional-scale edge coordinates into portal-safe absolute + relative motion") {
+    const QRect logical(0, 0, 1536, 864);
+    // Inside the logical bounds: single absolute move, zero relative offset.
+    const auto inside = RemoteDesktopSession::planPointer(QPointF(960.5, 540.5), logical, Units::Pixels, 1.25);
+    CHECK(inside.absolute.x() == Approx(960.5));
+    CHECK(inside.absolute.y() == Approx(540.5));
+    CHECK(inside.relative.isNull());
+
+    // Bottom edge (1050, 1032 physical): portal rejects y >= 864, so clamp absolute y to 863 and move the rest relatively.
+    const auto bottom = RemoteDesktopSession::planPointer(QPointF(1050.5, 1032.5), logical, Units::Pixels, 1.25);
+    CHECK(bottom.absolute.x() == Approx(1050.5));
+    CHECK(bottom.absolute.y() == Approx(863.0));
+    CHECK(bottom.relative.x() == Approx(0.0));
+    CHECK(bottom.relative.y() == Approx((1032.5 - 863.0) / 1.25));
+
+    // Bottom-right corner (1900, 1070 physical): both axes clamp inside logical bounds and finish relatively.
+    const auto corner = RemoteDesktopSession::planPointer(QPointF(1900.5, 1070.5), logical, Units::Pixels, 1.25);
+    CHECK(corner.absolute.x() == Approx(1535.0));
+    CHECK(corner.absolute.y() == Approx(863.0));
+    CHECK(corner.relative.x() == Approx((1900.5 - 1535.0) / 1.25));
+    CHECK(corner.relative.y() == Approx((1070.5 - 863.0) / 1.25));
+
+    // Logical units (non-GNOME): untouched.
+    const auto nonGnome = RemoteDesktopSession::planPointer(QPointF(1200.0, 800.0), logical, Units::Logical, 1.25);
+    CHECK(nonGnome.absolute.x() == Approx(1200.0));
+    CHECK(nonGnome.absolute.y() == Approx(800.0));
+    CHECK(nonGnome.relative.isNull());
+}

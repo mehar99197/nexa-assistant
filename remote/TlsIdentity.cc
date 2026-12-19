@@ -11,6 +11,7 @@
 #include <QProcess>
 #include <QSslCertificate>
 #include <QSslKey>
+#include <QSslSocket>
 #include "core/config/Portable.h"
 #include <QStandardPaths>
 #include <QTimer>
@@ -69,6 +70,9 @@ QString TlsIdentity::defaultDirectory() {
 }
 
 Result<QSslConfiguration> TlsIdentity::load() {
+    if (!QSslSocket::supportsSsl()) {
+        return Error{ErrorCode::NotSupported, u"Qt's OpenSSL TLS backend is unavailable"_s};
+    }
     QFile certificateFile(certificatePath(directory_));
     QFile keyFile(keyPath(directory_));
     if (!certificateFile.open(QIODevice::ReadOnly) || !keyFile.open(QIODevice::ReadOnly)) {
@@ -93,6 +97,10 @@ Result<QSslConfiguration> TlsIdentity::load() {
 }
 
 void TlsIdentity::ensure(const QStringList &addresses, Done done) {
+    if (!QSslSocket::supportsSsl()) {
+        done(Error{ErrorCode::NotSupported, u"Qt's OpenSSL TLS backend is unavailable"_s});
+        return;
+    }
     if (Result<QSslConfiguration> loaded = load(); loaded) {
         done(std::move(loaded));
         return;

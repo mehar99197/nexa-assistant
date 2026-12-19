@@ -1,5 +1,6 @@
 #include "system/android/PhoneLookup.h"
 
+#include <QHash>
 #include <QRegularExpression>
 #include <QSet>
 
@@ -76,6 +77,29 @@ const QList<Alias> &aliases() {
     return list;
 }
 
+// O(1) lookup tables over the static alias list.
+const QHash<QString, const Alias *> &aliasByName() {
+    static const QHash<QString, const Alias *> index = [] {
+        QHash<QString, const Alias *> map;
+        for (const Alias &alias : aliases()) {
+            for (const QString &name : alias.names) map.insert(name, &alias);
+        }
+        return map;
+    }();
+    return index;
+}
+
+const QHash<QString, QString> &labelByPackage() {
+    static const QHash<QString, QString> index = [] {
+        QHash<QString, QString> map;
+        for (const Alias &alias : aliases()) {
+            if (!alias.package.isEmpty()) map.insert(alias.package, alias.label);
+        }
+        return map;
+    }();
+    return index;
+}
+
 // Words that appear in half of all package names and say nothing about the app.
 const QSet<QString> &genericWords() {
     static const QSet<QString> words{u"com"_s,    u"org"_s,     u"net"_s,  u"io"_s,     u"co"_s,
@@ -86,10 +110,19 @@ const QSet<QString> &genericWords() {
 
 // "Open the YouTube app!" → "youtube".
 QString normalizedName(const QString &spoken) {
+    static const QRegularExpression nonAlnum = [] {
+        QRegularExpression re(u"[^\\p{L}\\p{N}]+"_s);
+        re.optimize();
+        return re;
+    }();
+    static const QRegularExpression filler = [] {
+        QRegularExpression re(u"^(?:the|my)\\s+|\\s+(?:app|application)$"_s);
+        re.optimize();
+        return re;
+    }();
     QString name = spoken.toLower();
-    name.replace(QRegularExpression(u"[^\\p{L}\\p{N}]+"_s), u" "_s);
+    name.replace(nonAlnum, u" "_s);
     name = name.simplified();
-    static const QRegularExpression filler(u"^(?:the|my)\\s+|\\s+(?:app|application)$"_s);
     for (QString previous; previous != name;) {
         previous = name;
         name.replace(filler, QString());
@@ -99,9 +132,14 @@ QString normalizedName(const QString &spoken) {
 }
 
 QStringList packageWords(const QString &component) {
+    static const QRegularExpression pkgSep = [] {
+        QRegularExpression re(u"[._]"_s);
+        re.optimize();
+        return re;
+    }();
     const QString package = component.section(u'/', 0, 0).toLower();
     QStringList words;
-    for (const QString &word : package.split(QRegularExpression(u"[._]"_s), Qt::SkipEmptyParts)) {
+    for (const QString &word : package.split(pkgSep, Qt::SkipEmptyParts)) {
         if (!genericWords().contains(word)) words.append(word);
     }
     return words;
@@ -144,15 +182,15 @@ std::optional<AppTarget> matchApp(const QString &spoken, const QStringList &comp
     const QString name = normalizedName(spoken);
     if (name.isEmpty()) return std::nullopt;
 
-    for (const Alias &alias : aliases()) {
-        if (!alias.names.contains(name)) continue;
+    if (const auto it = aliasByName().constFind(name); it != aliasByName().cend()) {
+        const Alias &alias = **it;
         if (!alias.package.isEmpty()) {
             for (const QString &component : components) {
                 if (packageOf(component) == alias.package) return AppTarget{component, {}, alias.label, 1.0};
             }
         }
         if (!alias.intentArguments.isEmpty()) return AppTarget{{}, alias.intentArguments, alias.label, 0.95};
-        break;      // a known app that is not installed: fall through to the words, quietly
+        // a known app that is not installed: fall through to the words, quietly
     }
 
     const QString *best = nullptr;
@@ -190,10 +228,7 @@ QStringList closestApps(const QString &spoken, const QStringList &components, in
 }
 
 QString labelForPackage(const QString &package) {
-    for (const Alias &alias : aliases()) {
-        if (!alias.package.isEmpty() && alias.package == package) return alias.label;
-    }
-    return package;
+    return labelByPackage().value(package, package);
 }
 
 std::optional<Contact> matchContact(const QString &spoken, const QList<Contact> &contacts) {

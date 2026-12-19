@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Result.h"
+#include "remote/RemoteProtocol.h"
 
 #include <QByteArray>
 #include <QList>
@@ -48,6 +49,21 @@ public:
     // The questions tasks wait on, and the phone's answer to one.
     virtual QList<RemoteApproval> approvals() const { return {}; }
     virtual void answer(quint64 id, bool allow) { (void)id, (void)allow; }
+
+    // Nexa Live Mode remote mirror & control (strictly inactive unless PC Live Mode is active).
+    virtual remote::LiveState liveState() const { return {}; }
+    virtual QByteArray liveFrameJpeg() const { return {}; }
+    virtual QString liveOverlayJson() const { return {}; }
+    virtual void handleLiveAction(const QString &action, const QString &arg, quint64 id, bool allow) {
+        (void)action;
+        (void)arg;
+        (void)id;
+        (void)allow;
+    }
+    virtual bool handleLiveVoice(const QString &transcript) {
+        (void)transcript;
+        return false;
+    }
 };
 
 } // namespace nexa

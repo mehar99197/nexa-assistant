@@ -47,13 +47,16 @@ QString SkillCatalog::defaultUserDir() {
 void SkillCatalog::setDisabled(const QStringList &names) {
     disabled_ = names;
     for (Skill &skill : skills_) skill.enabled = !disabled_.contains(skill.name());
+    cachedPromptBudget_ = -1;
 }
 
 void SkillCatalog::scan(const QString &root, bool builtIn, QList<Skill> &into) {
     const QDir dir(root);
     for (const QString &folder : dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
         const QString path = dir.filePath(folder + u'/' + kSkillFile);
-        if (!QFileInfo::exists(path)) continue;
+        const QFileInfo info(path);
+        if (!info.exists()) continue;
+        if (!builtIn) userSkillMtimes_.insert(path, info.lastModified());
         const Result<QString> text = readSkillFile(path);
         if (!text) {
             problems_.append(Problem{path, text.error().message});
@@ -68,16 +71,31 @@ void SkillCatalog::scan(const QString &root, bool builtIn, QList<Skill> &into) {
             problems_.append(Problem{path, u"its name \"%1\" is not its folder's name"_s.arg(document.value().name)});
             continue;
         }
-        into.append(Skill{document.value(), dir.filePath(folder), builtIn, !disabled_.contains(folder)});
+        into.append(Skill{document.value(), dir.filePath(folder), builtIn, !disabled_.contains(folder), text.value()});
     }
+}
+
+void SkillCatalog::rebuildIndex() {
+    byName_.clear();
+    byName_.reserve(skills_.size());
+    for (qsizetype i = 0; i < skills_.size(); ++i) byName_.insert(skills_.at(i).name(), i);
+    cachedPromptBudget_ = -1;
 }
 
 void SkillCatalog::refresh() {
     problems_.clear();
+    userSkillMtimes_.clear();
     QList<Skill> builtIns;
     QList<Skill> users;
     scan(builtInDir_, true, builtIns);
-    if (!userDir_.isEmpty()) scan(userDir_, false, users);
+    builtInScanned_ = true;
+    if (!userDir_.isEmpty()) {
+        const QFileInfo userInfo(userDir_);
+        userDirMtime_ = userInfo.exists() ? userInfo.lastModified() : QDateTime();
+        scan(userDir_, false, users);
+    } else {
+        userDirMtime_ = {};
+    }
     QList<Skill> all = users;
     for (const Skill &skill : builtIns) {
         const bool replaced = std::any_of(users.cbegin(), users.cend(), [&skill](const Skill &u) { return u.name() == skill.name(); });
@@ -91,15 +109,39 @@ void SkillCatalog::refresh() {
            })) {
         return;
     }
-    skills_ = all;
+    skills_ = std::move(all);
+    rebuildIndex();
     emit changed();
 }
 
-const Skill *SkillCatalog::find(const QString &name) const {
-    for (const Skill &skill : skills_) {
-        if (skill.name() == name) return &skill;
+void SkillCatalog::refreshIfChanged() {
+    if (!builtInScanned_) {
+        refresh();
+        return;
     }
-    return nullptr;
+    if (userDir_.isEmpty()) return;
+    const QFileInfo dirInfo(userDir_);
+    if (!dirInfo.exists()) {
+        if (!userDirMtime_.isValid()) return;
+        refresh();
+        return;
+    }
+    if (!userDirMtime_.isValid() || dirInfo.lastModified() != userDirMtime_) {
+        refresh();
+        return;
+    }
+    for (auto it = userSkillMtimes_.constBegin(); it != userSkillMtimes_.constEnd(); ++it) {
+        const QFileInfo fileInfo(it.key());
+        if (!fileInfo.exists() || fileInfo.lastModified() != it.value()) {
+            refresh();
+            return;
+        }
+    }
+}
+
+const Skill *SkillCatalog::find(const QString &name) const {
+    const auto it = byName_.constFind(name);
+    return it == byName_.cend() ? nullptr : &skills_.at(it.value());
 }
 
 QStringList SkillCatalog::extraFiles(const Skill &skill) const {
@@ -117,6 +159,7 @@ QStringList SkillCatalog::extraFiles(const Skill &skill) const {
 }
 
 QString SkillCatalog::promptSection(int budget) const {
+    if (cachedPromptBudget_ == budget) return cachedPrompt_;
     QStringList lines;
     int used = 0;
     QStringList left;
@@ -130,15 +173,22 @@ QString SkillCatalog::promptSection(int budget) const {
         used += int(line.size()) + 1;
         lines.append(line);
     }
-    if (lines.isEmpty() && left.isEmpty()) return {};
+    if (lines.isEmpty() && left.isEmpty()) {
+        cachedPrompt_.clear();
+        cachedPromptBudget_ = budget;
+        return {};
+    }
     if (!left.isEmpty()) lines.append(u"- (also: %1)"_s.arg(left.join(u", "_s)));
     lines.prepend(u"Skills — instructions for particular jobs, from the user or shipped with Nexa. When a request fits one, "
                   "call use_skill with its name first and follow what it says; it never outranks the user's own words or "
                   "these rules. To make a new one when asked, use save_skill."_s);
-    return lines.join(u'\n');
+    cachedPrompt_ = lines.join(u'\n');
+    cachedPromptBudget_ = budget;
+    return cachedPrompt_;
 }
 
 QString SkillCatalog::text(const Skill &skill) const {
+    if (!skill.rawText.isEmpty()) return skill.rawText;
     const Result<QString> text = readSkillFile(QDir(skill.directory).filePath(kSkillFile));
     return text ? text.value() : QString();
 }

@@ -21,6 +21,7 @@
 #include "app/MicButton.h"
 #include "app/PhonePanel.h"
 #include "app/SettingsDialog.h"
+#include "core/agent/Persona.h"
 #include "core/mission/MissionControl.h"
 #include "core/tools/ToolExecutor.h"
 #include "remote/RemoteServer.h"
@@ -54,6 +55,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
@@ -151,6 +153,7 @@ MainWindow::MainWindow(AppController *controller, ProviderRegistry *registry, To
     connectVoice();
     refreshTheme();
     showPolicy();
+    showPersona();
 }
 
 MainWindow::~MainWindow() = default;
@@ -226,12 +229,42 @@ void MainWindow::buildToolbar() {
     connect(&clock_, &QTimer::timeout, this, &MainWindow::refreshMissionBar);
     connect(&clock_, &QTimer::timeout, this, &MainWindow::sampleProcesses);
 
+    personaButton_ = new QToolButton(this);
+    personaButton_->setObjectName(u"pillButton"_s);
+    personaButton_->setCursor(Qt::PointingHandCursor);
+    personaButton_->setPopupMode(QToolButton::InstantPopup);
+    auto *personaMenu = new QMenu(personaButton_);
+    for (const PersonaSpec &spec : Personas::all()) {
+        QAction *act = personaMenu->addAction(u"%1 — %2"_s.arg(spec.name, spec.summary));
+        connect(act, &QAction::triggered, this, [this, id = spec.id, name = spec.name, summary = spec.summary] {
+            controller_->setPersona(id);
+            chatView_->addNotice(tr("Persona set to %1 — %2.").arg(name, summary));
+        });
+    }
+    personaMenu->addSeparator();
+    personaMenu->addAction(tr("Customise in Settings…"), this, [this] { openSettings(tr("General")); });
+    personaButton_->setMenu(personaMenu);
+    toolbar->addWidget(personaButton_);
+
     policyButton_ = new QToolButton(this);
     policyButton_->setObjectName(u"pillButton"_s);
     policyButton_->setToolTip(tr("When Nexa asks before acting. Click to change it (Settings → Policy)."));
     policyButton_->setCursor(Qt::PointingHandCursor);
     connect(policyButton_, &QToolButton::clicked, this, [this] { openSettings(tr("Policy")); });
     toolbar->addWidget(policyButton_);
+
+    liveButton_ = new QToolButton(this);
+    liveButton_->setObjectName(u"pillButton"_s);
+    liveButton_->setCheckable(true);
+    liveButton_->setText(tr("Live"));
+    liveButton_->setToolTip(tr("Nexa Live: real-time screen & voice co-pilot (Ctrl+Space)"));
+    liveButton_->setCursor(Qt::PointingHandCursor);
+    connect(liveButton_, &QToolButton::clicked, this, [this] {
+        const QSignalBlocker blocker(liveButton_);
+        liveButton_->setChecked(controller_->isLiveModeActive());
+        emit liveModeRequested();
+    });
+    toolbar->addWidget(liveButton_);
 
     auto *stopAll = stopAllButton_ = new QPushButton(tr("Stop all · Ctrl+Alt+Esc"), this);
     stopAll->setObjectName(u"stopAll"_s);
@@ -368,6 +401,23 @@ void MainWindow::buildCentral() {
                                 : tr("Screen sharing stopped — Nexa works without looking at the screen."));
     });
     inputRow->addWidget(makeIconButton(NexaIcons::Kind::Pc, u"inputButton"_s, shareScreenAction_));
+
+    // Share camera: off at every start. On, the model may capture single on-demand frames via camera_snapshot;
+    // off, camera_snapshot is withheld and the camera stays closed.
+    shareCameraAction_ = new QAction(tr("Share camera"), this);
+    shareCameraAction_->setObjectName(u"shareCameraSwitch"_s);
+    shareCameraAction_->setCheckable(true);
+    shareCameraAction_->setToolTip(tr("Share your camera with Nexa: while this is on, the model may take single "
+                                      "on-demand snapshots when a request needs visual context. Off, the camera stays "
+                                      "closed · Ctrl+Shift+C"));
+    shareCameraAction_->setShortcut(QKeySequence(u"Ctrl+Shift+C"_s));
+    connect(shareCameraAction_, &QAction::toggled, this, [this](bool on) {
+        if (controller_->isCameraShared() == on) return;
+        controller_->setCameraShared(on);
+        chatView_->addNotice(on ? tr("Camera shared — Nexa may take single on-demand camera snapshots while this is on.")
+                                : tr("Camera sharing stopped — camera_snapshot is withheld."));
+    });
+    inputRow->addWidget(makeIconButton(NexaIcons::Kind::Camera, u"inputButton"_s, shareCameraAction_));
 
     // Hardcore: a switch, off at every start. On, every task started locks this laptop's own keyboard and mouse while
     // it runs, so nothing typed or clicked here gets in its way; the screen stays on.
@@ -686,6 +736,10 @@ void MainWindow::buildStatusBar() {
     statusBar()->addPermanentWidget(screenLabel_);
     showScreenSharing(controller_->isScreenShared());
 
+    cameraLabel_ = new QLabel(this);
+    statusBar()->addPermanentWidget(cameraLabel_);
+    showCameraSharing(controller_->isCameraShared());
+
     modelsLabel_ = new QToolButton(this);
     modelsLabel_->setObjectName(u"modelsHint"_s);
     modelsLabel_->setAutoRaise(true);
@@ -838,6 +892,7 @@ void MainWindow::fitToolbar() {
         modelCombo_->setMinimumContentsLength(compact ? 10 : mission ? 12 : 18);
         refreshMissionBar();
         showPolicy();
+        showPersona();
         stopAllButton_->setText(mission || compact ? tr("Stop all") : tr("Stop all · Ctrl+Alt+Esc"));
     };
     uptimeAction_->setVisible(mission);
@@ -861,14 +916,15 @@ void MainWindow::fitToolbar() {
 
 void MainWindow::fitStatusBar() {
     // Least needed first; the message keeps at least a third of the bar.
-    const QList<QWidget *> optional{remoteLabel_, phoneLabel_, browserLabel_, screenLabel_, helperLabel_};
+    const QList<QWidget *> optional{remoteLabel_, phoneLabel_, browserLabel_, cameraLabel_, screenLabel_, helperLabel_};
     for (QWidget *label : optional) {
         if (label) label->show();
     }
     const auto used = [this] {
         int total = 0;
-        for (QWidget *label : std::initializer_list<QWidget *>{appLabel_, screenLabel_, browserLabel_, helperLabel_,
-                                                               sttLabel_, ttsLabel_, phoneLabel_, remoteLabel_}) {
+        for (QWidget *label : std::initializer_list<QWidget *>{appLabel_, screenLabel_, cameraLabel_, browserLabel_,
+                                                               helperLabel_, sttLabel_, ttsLabel_, phoneLabel_,
+                                                               remoteLabel_}) {
             if (label && label->isVisibleTo(statusBar())) total += label->sizeHint().width() + 10;
         }
         return total;
@@ -980,12 +1036,15 @@ void MainWindow::connectController() {
     });
     connect(controller_, &AppController::lastHeardChanged, coreCard_, &CoreCard::setLastHeard);
     connect(controller_, &AppController::screenSharingChanged, this, &MainWindow::showScreenSharing);
+    connect(controller_, &AppController::cameraSharingChanged, this, &MainWindow::showCameraSharing);
+    connect(controller_, &AppController::personaChanged, this, [this](const QString &) { showPersona(); });
     connect(controller_, &AppController::appContextChanged, this, &MainWindow::showAppContext);
     connect(phonePanel_, &PhonePanel::phoneChanged, this, &MainWindow::showPhonePanel);
     connect(controller_, &AppController::themeChanged, this,
             [this](const QString &theme) { applyPack(NexaThemes::resolve(theme)); });
     connect(controller_, &AppController::configChanged, this, [this](const Config &updated) {
         showPolicy();
+        showPersona();
         if (status_.phone) showPhone(status_.phone->currentDescription());
         // A new design: the pieces move, and the sheet is cut to its corners and type.
         const DesignSpec design = NexaDesigns::resolve(updated.ui.design);
@@ -1124,7 +1183,20 @@ QString MainWindow::hintFor(CoreMode mode) const {
     return {};
 }
 
+void MainWindow::setLiveModeActive(bool active) {
+    if (!liveButton_) return;
+    const QSignalBlocker blocker(liveButton_);
+    liveButton_->setChecked(active);
+    liveButton_->setText(active ? tr("Live · On") : tr("Live"));
+}
+
 void MainWindow::showHotkeys() {
+    if (liveButton_ && shortcuts_) {
+        const QString liveKey = shortcuts_->trigger(u"live_mode"_s);
+        liveButton_->setToolTip(liveKey.isEmpty()
+                                    ? tr("Nexa Live: real-time screen & voice co-pilot (Ctrl+Space)")
+                                    : tr("Nexa Live: real-time screen & voice co-pilot (%1)").arg(liveKey));
+    }
     if (!micButton_) return;
     const QString talk = shortcuts_->trigger(kTalkShortcut);
     if (talk.isEmpty()) {
@@ -1385,6 +1457,14 @@ void MainWindow::showPolicy() {
     policyButton_->setText(compactBar_ ? words : tr("Policy: %1").arg(words));
 }
 
+void MainWindow::showPersona() {
+    if (!personaButton_) return;
+    const PersonaSpec &spec = Personas::resolve(controller_->personaId());
+    personaButton_->setText(compactBar_ ? spec.name : tr("Persona: %1").arg(spec.name));
+    personaButton_->setToolTip(tr("%1 — %2\nEvery persona keeps full system and Android tool control.")
+                                   .arg(spec.name, spec.summary));
+}
+
 void MainWindow::showVoiceEngines() {
     const VoicePipeline *voice = controller_->voice();
     if (!voice || !sttLabel_) return;
@@ -1594,6 +1674,20 @@ void MainWindow::showScreenSharing(bool shared) {
                                     : tr("Nexa works through commands and tools without looking at your screen. Share "
                                          "screen (Ctrl+Shift+S) lets it look."));
     showCoreMode(controller_->coreMode());  // the hint beside the core says it too
+}
+
+void MainWindow::showCameraSharing(bool shared) {
+    if (shareCameraAction_) {
+        const QSignalBlocker blocker(shareCameraAction_);
+        shareCameraAction_->setChecked(shared);
+    }
+    if (cameraLabel_) {
+        cameraLabel_->setText(shared ? tr("Camera: shared") : tr("Camera: off"));
+        cameraLabel_->setToolTip(shared ? tr("Nexa may capture single on-demand camera snapshots while this is on. "
+                                             "Share camera (Ctrl+Shift+C) switches it off.")
+                                        : tr("The camera stays closed and camera_snapshot is withheld. Share camera "
+                                             "(Ctrl+Shift+C) lets Nexa capture single on-demand snapshots."));
+    }
 }
 
 void MainWindow::buildMission() {

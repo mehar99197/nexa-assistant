@@ -3,6 +3,8 @@
 #include "core/Result.h"
 #include "core/skills/SkillParser.h"
 
+#include <QDateTime>
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -15,6 +17,7 @@ struct Skill {
     QString directory;          // the folder holding its SKILL.md (":/nexa/skills/<name>" for Nexa's own)
     bool builtIn{false};
     bool enabled{true};
+    QString rawText;            // cached SKILL.md text for O(1) text() reads
 
     QString name() const { return document.name; }
 };
@@ -44,6 +47,8 @@ public:
     void setDisabled(const QStringList &names);
     // Reads every SKILL.md again: cheap, and it finds a skill written a moment ago.
     void refresh();
+    // O(1) stat check on the user skills directory; only rescans when something changed on disk.
+    void refreshIfChanged();
     QList<Skill> skills() const { return skills_; }                // by name
     QList<Problem> problems() const { return problems_; }          // files that are not skills, and why
     const Skill *find(const QString &name) const;
@@ -67,13 +72,20 @@ signals:
 
 private:
     void scan(const QString &root, bool builtIn, QList<Skill> &into);
+    void rebuildIndex();
     QString userFolder(const QString &name) const;
 
     QString builtInDir_;
     QString userDir_;
     QStringList disabled_;
     QList<Skill> skills_;
+    QHash<QString, qsizetype> byName_;
     QList<Problem> problems_;
+    bool builtInScanned_{false};
+    QDateTime userDirMtime_;
+    QHash<QString, QDateTime> userSkillMtimes_;
+    mutable QString cachedPrompt_;
+    mutable int cachedPromptBudget_{-1};
 };
 
 } // namespace nexa

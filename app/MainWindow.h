@@ -76,6 +76,7 @@ public:
     void wear(const QString &palette, const QString &design);
     // The Hardcore switch: on asks first (and names the ways out), unless `ask` is false (--hardcore).
     void setHardcore(bool on, bool ask = true);
+    void setLiveModeActive(bool active);
     // Checks (without prompting) whether the Linux root helper still needs this login's permission,
     // and offers the one-click bar when configured. Never called in scripted runs.
     void offerHelperAccessIfNeeded();
@@ -87,6 +88,7 @@ public:
 
 signals:
     void visualChanged();
+    void liveModeRequested();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -130,6 +132,7 @@ private:
     void showStatus(const QString &message, bool isError);
     void showMicrophoneTrouble(const QString &notice);  // the notice, with "Lower it" beside it
     void showPolicy();
+    void showPersona();
     void showVoiceEngines();
     void showHelper();
     void requestHelperAccess();
@@ -137,6 +140,7 @@ private:
     void showPhone(const QString &description);
     void showRemote();
     void showScreenSharing(bool shared);
+    void showCameraSharing(bool shared);
     void showBrowser();
     void showPhonePanel(bool connected);
     void showAppContext(const QString &name, const QString &hint);
@@ -189,10 +193,13 @@ private:
     QList<Attachment> pendingFiles_;
     QComboBox *modelCombo_{nullptr};
     QLabel *providerLabel_{nullptr};
+    QToolButton *personaButton_{nullptr};
     QToolButton *policyButton_{nullptr};
+    QToolButton *liveButton_{nullptr};
     QPushButton *stopAllButton_{nullptr};
     QAction *themeAction_{nullptr};
     QAction *shareScreenAction_{nullptr};
+    QAction *shareCameraAction_{nullptr};
     QAction *hardcoreAction_{nullptr};      // the Hardcore switch beside Share screen
     QLabel *hardcoreBanner_{nullptr};       // the countdown, the lock and its ways out, at the top of every design
     QFrame *helperAccessBar_{nullptr};      // Linux: one-click administrator access prompt at start, top of every design
@@ -211,6 +218,7 @@ private:
     QToolButton *planButton_{nullptr};      // plan badge (Free / PRO / TEAM + update indicator)
     QString pendingUpdateVersion_;
     QLabel *screenLabel_{nullptr};
+    QLabel *cameraLabel_{nullptr};
     QLabel *browserLabel_{nullptr};
     QLabel *appLabel_{nullptr};     // "In: GNOME Terminal" while Nexa knows where the user is
     QString appHint_;

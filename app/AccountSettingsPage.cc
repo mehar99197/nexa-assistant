@@ -349,6 +349,12 @@ void AccountSettingsPage::refreshUsage() {
     refreshUsageButton_->setText(tr("Refresh quota"));
     refreshUsageButton_->setEnabled(true);
     const NexaAiUsage &u = account_->aiUsage();
+    if (ent.nexaAiUnlimited || u.unlimited) {
+        usageLabel_->setText(
+            u.known ? tr("Unlimited Nexa AI · %1 used this month.").arg(u.used)
+                    : tr("Included: Unlimited Nexa AI requests."));
+        return;
+    }
     if (!u.known) {
         usageLabel_->setText(tr("Included: %1 Nexa AI requests/month.").arg(ent.nexaAiMonthlyRequests));
         return;

@@ -1,8 +1,12 @@
 #include "core/ai/ProgramLookup.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSet>
 #include <QStandardPaths>
 #include <QVersionNumber>
@@ -118,6 +122,34 @@ QStringList windowsAppSubdirs(const QString &root) {
     return out;
 }
 #endif
+
+constexpr qint64 kProgramCacheTtlMs = 15'000;
+
+struct ProgramCacheEntry {
+    QString path;
+    QString envKey;
+    QElapsedTimer age;
+};
+
+struct SearchDirsCacheEntry {
+    QStringList dirs;
+    QElapsedTimer age;
+};
+
+QMutex &lookupCacheMutex() {
+    static QMutex mutex;
+    return mutex;
+}
+
+QHash<QString, ProgramCacheEntry> &programCache() {
+    static QHash<QString, ProgramCacheEntry> cache;
+    return cache;
+}
+
+QHash<QString, SearchDirsCacheEntry> &searchDirsCache() {
+    static QHash<QString, SearchDirsCacheEntry> cache;
+    return cache;
+}
 
 } // namespace
 
@@ -252,8 +284,46 @@ QString findProgram(const QString &name, const QString &configured) {
 #endif
         return {};
     }
-    if (const QString onPath = QStandardPaths::findExecutable(name); !onPath.isEmpty()) return onPath;
-    return findProgramIn(name, programSearchDirs(QDir::homePath()));
+    const QString home = QDir::homePath();
+    const QString envKey = qEnvironmentVariable("PATH") + u'\n' + home;
+    {
+        QMutexLocker lock(&lookupCacheMutex());
+        const auto it = programCache().constFind(name);
+        if (it != programCache().cend() && it->envKey == envKey && it->age.elapsed() < kProgramCacheTtlMs) {
+            if (it->path.isEmpty() || QFileInfo::exists(it->path)) return it->path;
+        }
+    }
+    QString found = QStandardPaths::findExecutable(name);
+    if (found.isEmpty()) {
+        QStringList dirs;
+        bool dirsHit = false;
+        {
+            QMutexLocker lock(&lookupCacheMutex());
+            const auto dit = searchDirsCache().constFind(home);
+            if (dit != searchDirsCache().cend() && dit->age.elapsed() < kProgramCacheTtlMs) {
+                dirs = dit->dirs;
+                dirsHit = true;
+            }
+        }
+        if (!dirsHit) {
+            dirs = programSearchDirs(home);
+            QMutexLocker lock(&lookupCacheMutex());
+            SearchDirsCacheEntry entry;
+            entry.dirs = dirs;
+            entry.age.start();
+            searchDirsCache().insert(home, std::move(entry));
+        }
+        found = findProgramIn(name, dirs);
+    }
+    {
+        QMutexLocker lock(&lookupCacheMutex());
+        ProgramCacheEntry entry;
+        entry.path = found;
+        entry.envKey = envKey;
+        entry.age.start();
+        programCache().insert(name, std::move(entry));
+    }
+    return found;
 }
 
 QString programSearchHint() {

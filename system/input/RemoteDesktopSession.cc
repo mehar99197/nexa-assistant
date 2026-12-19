@@ -17,7 +17,9 @@
 #include <QDBusObjectPath>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusUnixFileDescriptor>
 #include <QDBusVariant>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -174,6 +176,18 @@ std::optional<RemoteDesktopSession::StreamPoint> RemoteDesktopSession::locate(QP
                                std::clamp((logical.y() - area.top()) * perLogicalY, 0.0, height - 1.0))};
 }
 
+RemoteDesktopSession::PointerPlan RemoteDesktopSession::planPointer(QPointF position, QRect streamLogical,
+                                                                  StreamUnits units, double pixelsPerLogical) {
+    if (units != StreamUnits::Pixels || streamLogical.isEmpty() || pixelsPerLogical <= 1.0) return {position, {}};
+    // The portal accepts x < width and y < height of the logical size.
+    const double maxX = std::max(0.0, double(streamLogical.width()) - 1.0);
+    const double maxY = std::max(0.0, double(streamLogical.height()) - 1.0);
+    const QPointF absolute(std::min(position.x(), maxX), std::min(position.y(), maxY));
+    const QPointF rest = position - absolute;
+    if (rest.isNull()) return {position, {}};
+    return {absolute, QPointF(rest.x() / pixelsPerLogical, rest.y() / pixelsPerLogical)};
+}
+
 #ifdef Q_OS_UNIX
 bool RemoteDesktopSession::isAvailable() {
     // Asked once: the answer does not change while the session lasts, and the check is a blocking
@@ -199,7 +213,24 @@ void RemoteDesktopSession::pointerTo(QPoint physical, QSize physicalDesktop, Don
             done(Error{ErrorCode::NotSupported, tr("The shared screen has no size, so the pointer cannot be placed.")});
             return;
         }
-        notify(u"NotifyPointerMotionAbsolute"_s, {target->nodeId, target->position.x(), target->position.y()}, done);
+        QRect bounds;
+        QRect streamLogical;
+        for (const Stream &stream : streams_) {
+            bounds = bounds.united(stream.logical);
+            if (stream.nodeId == target->nodeId) streamLogical = stream.logical;
+        }
+        const double pixelsPerLogical =
+            bounds.width() > 0 ? double(physicalDesktop.width()) / double(bounds.width()) : 1.0;
+        const PointerPlan plan = planPointer(target->position, streamLogical, units_, pixelsPerLogical);
+        const uint node = target->nodeId;
+        notify(u"NotifyPointerMotionAbsolute"_s, {node, plan.absolute.x(), plan.absolute.y()},
+               [this, plan, done](Result<void> moved) {
+                   if (!moved || plan.relative.isNull()) {
+                       done(moved);
+                       return;
+                   }
+                   notify(u"NotifyPointerMotion"_s, {plan.relative.x(), plan.relative.y()}, done);
+               });
     }, done);
 }
 
@@ -238,6 +269,55 @@ void RemoteDesktopSession::keyboardKey(int key, bool down, Done done) {
     whenReady([this, key, down, done] {
         notify(u"NotifyKeyboardKeycode"_s, {key, uint(down ? 1 : 0)}, done);
     }, done);
+}
+
+void RemoteDesktopSession::setKeepAlive(bool keepAlive) {
+    keepAlive_ = keepAlive;
+    if (keepAlive_) {
+        idle_.stop();
+    } else if (state_ == State::Ready) {
+        idle_.start();
+    }
+}
+
+void RemoteDesktopSession::openPipeWireStream(std::function<void(Result<PipeWireTarget>)> done) {
+    if (!done) return;
+    whenReady(
+        [this, done] {
+            if (streams_.isEmpty() || sessionPath_.isEmpty()) {
+                done(Error{ErrorCode::NotSupported, tr("No ScreenCast stream is active on this session.")});
+                return;
+            }
+            const Stream primary = streams_.constFirst();
+            QDBusMessage call = QDBusMessage::createMethodCall(kPortal, kPortalPath, kScreenCast,
+                                                               u"OpenPipeWireRemote"_s);
+            call << QVariant::fromValue(QDBusObjectPath(sessionPath_)) << QVariantMap{};
+            auto *watcher = new QDBusPendingCallWatcher(bus_.asyncCall(call, kNotifyTimeoutMs), this);
+            connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                    [primary, done](QDBusPendingCallWatcher *reply) {
+                        reply->deleteLater();
+                        const QDBusPendingReply<QDBusUnixFileDescriptor> fdReply = *reply;
+                        if (fdReply.isError()) {
+                            done(Error{ErrorCode::Io,
+                                       tr("OpenPipeWireRemote failed: %1").arg(fdReply.error().message())});
+                            return;
+                        }
+                        const int rawFd = fdReply.value().fileDescriptor();
+                        if (rawFd < 0) {
+                            done(Error{ErrorCode::Io, tr("The portal returned an invalid PipeWire file descriptor.")});
+                            return;
+                        }
+                        const int dupFd = ::dup(rawFd);
+                        if (dupFd < 0) {
+                            done(Error{ErrorCode::Io, tr("Could not duplicate PipeWire file descriptor.")});
+                            return;
+                        }
+                        done(PipeWireTarget{dupFd, primary.nodeId, primary.logical.size()});
+                    });
+        },
+        [done](Result<void> readyResult) {
+            if (!readyResult) done(readyResult.error());
+        });
 }
 
 void RemoteDesktopSession::whenReady(std::function<void()> action, Done done) {
@@ -394,6 +474,7 @@ void RemoteDesktopSession::onClosed(const QVariantMap &) {
 
 void RemoteDesktopSession::close() {
     idle_.stop();
+    const bool wasActive = (state_ == State::Ready || !sessionPath_.isEmpty());
     if (!sessionPath_.isEmpty() && bus_.isConnected()) {
         bus_.disconnect(kPortal, sessionPath_, kSessionInterface, u"Closed"_s, this, SLOT(onClosed(QVariantMap)));
         bus_.call(QDBusMessage::createMethodCall(kPortal, sessionPath_, kSessionInterface, u"Close"_s), QDBus::NoBlock);
@@ -402,6 +483,7 @@ void RemoteDesktopSession::close() {
     sessionPath_.clear();
     streams_.clear();
     state_ = State::Idle;
+    if (wasActive) emit sessionClosed();
 }
 
 void RemoteDesktopSession::notify(const QString &method, QList<QVariant> arguments, Done done) {
@@ -441,7 +523,7 @@ void RemoteDesktopSession::unsubscribe() {
 }
 
 void RemoteDesktopSession::touch() {
-    idle_.start();
+    if (!keepAlive_) idle_.start();
 }
 
 void RemoteDesktopSession::loadToken() {
@@ -488,6 +570,10 @@ void RemoteDesktopSession::pointerScroll(int, int, Done done) {
 }
 void RemoteDesktopSession::keyboardKey(int, bool, Done done) {
     done(Error{ErrorCode::NotSupported, tr("Desktop remote-control portal is only used on Linux.")});
+}
+void RemoteDesktopSession::setKeepAlive(bool keepAlive) { keepAlive_ = keepAlive; }
+void RemoteDesktopSession::openPipeWireStream(std::function<void(Result<PipeWireTarget>)> done) {
+    if (done) done(Error{ErrorCode::NotSupported, tr("PipeWire ScreenCast portal is only used on Linux.")});
 }
 void RemoteDesktopSession::close() {}
 void RemoteDesktopSession::onResponse(uint, const QVariantMap &) {}

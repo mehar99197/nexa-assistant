@@ -12,6 +12,7 @@
 #include "voice/stt/ISpeechRecognizer.h"
 #include "voice/wake/IWakeSpotter.h"
 #include "voice/tts/ITextToSpeech.h"
+#include "voice/tts/SynthesizedSpeech.h"
 
 #include "QtStringMakers.h"
 #include "VoiceTestAudio.h"
@@ -972,4 +973,333 @@ TEST_CASE("An utterance dropped by the owner-voice gate surfaces a visible, non-
     rig.microphone.play(testaudio::speech(900) + testaudio::quiet(1200));
     REQUIRE(QTest::qWaitFor([&rig] { return rig.local->pending(); }, 2000));
     CHECK(notices.size() == 2);
+}
+
+TEST_CASE("Spotter alone: the wake word works without a local recogniser, the request goes to the cloud one") {
+    Rig rig;        // a cloud request recogniser only — no whisper loaded
+    rig.pipeline.setListeningFront(spottingFront(u"HEY_NEXA"_s, 2 * kSecond));
+    rig.pipeline.setSettings({.wakeWord = true});
+    CHECK(rig.pipeline.wakeWordActive());
+    CHECK(rig.microphone.active);
+    rig.microphone.play(testaudio::quiet(1000) + talking(2000));
+    CHECK(rig.pipeline.state() == VoiceState::Listening);
+    rig.microphone.play(talking(1000) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"Hey Nexa, open YouTube"_s);
+    CHECK(rig.requests == QStringList{u"open YouTube"_s});
+
+    Rig none;       // no spotter and no local recogniser: no wake word
+    none.pipeline.setSettings({.wakeWord = true});
+    CHECK_FALSE(none.pipeline.wakeWordActive());
+    CHECK_FALSE(none.microphone.active);
+}
+
+TEST_CASE("A conversation listens on with no time limit until \"that's all\"") {
+    Rig rig;
+    rig.pipeline.setSettings({.followUpMs = 300, .conversation = true});
+    askAndHear(rig);
+    QTest::qWait(250);
+    REQUIRE(rig.pipeline.state() == VoiceState::Listening);
+    QTest::qWait(800);                                          // well past followUpMs
+    CHECK(rig.pipeline.state() == VoiceState::Listening);
+    CHECK(rig.microphone.active);
+
+    rig.microphone.play(testaudio::quiet(500) + testaudio::speech(800) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"And tomorrow?"_s);
+    rig.reply({u"Rain tomorrow."_s});
+    rig.voice->finishSpeaking();
+    QTest::qWait(250);
+    CHECK(rig.pipeline.state() == VoiceState::Listening);       // still in the conversation after the second reply
+
+    rig.pipeline.endConversation();                             // "that's all"
+    CHECK(rig.pipeline.state() == VoiceState::Idle);
+    QTest::qWait(400);
+    CHECK(rig.pipeline.state() == VoiceState::Idle);
+    CHECK_FALSE(rig.microphone.active);
+    CHECK(rig.requests == QStringList{u"What's the weather?"_s, u"And tomorrow?"_s});
+}
+
+TEST_CASE("In a conversation, something not caught or much quieter keeps it listening") {
+    Rig rig;
+    rig.pipeline.setSettings({.followUpMs = 300, .conversation = true});
+    askAndHear(rig);
+    QTest::qWait(250);
+    REQUIRE(rig.pipeline.state() == VoiceState::Listening);
+    rig.microphone.play(testaudio::quiet(500) + testaudio::speech(800) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"[BLANK_AUDIO]"_s);                // nothing understood
+    CHECK(rig.pipeline.state() == VoiceState::Idle);
+    QTest::qWait(250);
+    CHECK(rig.pipeline.state() == VoiceState::Listening);       // …and back to listening
+
+    const QByteArray softly = testaudio::make(700, 0.08, 0.006);   // a TV across the room
+    rig.microphone.play(testaudio::quiet(300) + softly + testaudio::quiet(1600));
+    QTest::qWait(500);
+    CHECK(rig.pipeline.state() == VoiceState::Listening);
+    CHECK(rig.recognizer->requests == 2);
+}
+
+TEST_CASE("Cancel ends a conversation; a recording from elsewhere opens none") {
+    Rig rig;
+    rig.pipeline.setSettings({.conversation = true});
+    askAndHear(rig);
+    QTest::qWait(250);
+    REQUIRE(rig.pipeline.state() == VoiceState::Listening);
+    rig.pipeline.cancel();
+    QTest::qWait(250);
+    CHECK(rig.pipeline.state() == VoiceState::Idle);
+
+    Rig phone;
+    phone.pipeline.setSettings({.followUpMs = 300, .conversation = true});
+    phone.pipeline.submitRecording(testaudio::speech(800));
+    REQUIRE(phone.recognizer->pending());
+    phone.recognizer->answer(u"What's the time?"_s);
+    phone.reply({u"Ten past nine."_s});
+    phone.voice->finishSpeaking();
+    QTest::qWait(250);
+    CHECK(phone.pipeline.state() == VoiceState::Listening);    // the ordinary follow-up window…
+    QTest::qWait(400);
+    CHECK(phone.pipeline.state() == VoiceState::Idle);         // …which times out: not a conversation
+}
+
+TEST_CASE("Bare wake name in conversation mode waits with no command timeout until a request or \"that's all\"") {
+    Rig rig;
+    rig.pipeline.setListeningFront(spottingFront(u"HEY_NEXA"_s, 2 * kSecond));
+    rig.pipeline.setSettings({.wakeWord = true, .commandTimeoutMs = 300, .conversation = true});
+    rig.microphone.play(testaudio::quiet(1000) + talking(2000) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"Hey Nexa."_s);                   // bare wake name alone → awaitRequest()
+    REQUIRE(rig.pipeline.state() == VoiceState::Listening);
+
+    QTest::qWait(500);                                         // past commandTimeoutMs
+    CHECK(rig.pipeline.state() == VoiceState::Listening);
+    CHECK(rig.microphone.active);
+
+    rig.microphone.play(testaudio::quiet(300) + testaudio::speech(800) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"What time is it?"_s);
+    CHECK(rig.requests == QStringList{u"What time is it?"_s});
+    rig.reply({u"Nine o'clock."_s});
+    rig.voice->finishSpeaking();
+    QTest::qWait(250);
+    CHECK(rig.pipeline.state() == VoiceState::Listening);
+
+    rig.pipeline.endConversation();
+    CHECK(rig.pipeline.state() == VoiceState::Idle);
+    CHECK(rig.microphone.active);                              // still open for the wake word
+    rig.microphone.play(testaudio::quiet(400) + testaudio::speech(800) + testaudio::quiet(1600));
+    CHECK(rig.pipeline.state() == VoiceState::Idle);           // plain speech without the name does nothing now
+    CHECK(rig.recognizer->requests == 2);
+}
+
+TEST_CASE("Live hands-free mode listens without a wake word, speaks live-voice replies, and closes cleanly on exit") {
+    Rig rig;
+    rig.pipeline.setSettings({.speak = VoicePipeline::SpeakMode::VoiceRequests, .wakeWord = false});
+    CHECK_FALSE(rig.microphone.active);
+
+    rig.pipeline.setLiveHandsFree(true);
+    CHECK(rig.pipeline.isLiveHandsFree());
+    CHECK(rig.microphone.active);
+
+    // Speech arrives directly without any wake word.
+    rig.microphone.play(testaudio::quiet(400) + testaudio::speech(800) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"Click the settings button"_s);
+    CHECK(rig.requests == QStringList{u"Click the settings button"_s});
+
+    // Live voice reply is spoken even in VoiceRequests mode (source == "live-voice").
+    rig.pipeline.onReplyStarted(u"live-voice"_s);
+    rig.pipeline.onReplyDelta(u"Opening settings now."_s);
+    rig.pipeline.onReplyFinished(FinishReason::Stop, false);
+    REQUIRE(rig.voice->spoken == QStringList{u"Opening settings now."_s});
+    rig.voice->finishSpeaking();
+
+    // Turning Live hands-free off immediately closes the mic when wakeWord is false.
+    rig.pipeline.setLiveHandsFree(false);
+    CHECK_FALSE(rig.pipeline.isLiveHandsFree());
+    CHECK_FALSE(rig.microphone.active);
+}
+
+TEST_CASE("Live hands-free mode suppresses TTS speaker echo and short clicks, then accepts fresh speech") {
+    Rig rig;
+    rig.pipeline.setSettings({.speak = VoicePipeline::SpeakMode::VoiceRequests, .wakeWord = false, .followUps = true});
+    rig.pipeline.setLiveHandsFree(true);
+    REQUIRE(rig.microphone.active);
+
+    // Nexa starts speaking a Live reply while the laptop mic stays open.
+    rig.pipeline.onReplyStarted(u"live-voice"_s);
+    rig.pipeline.onReplyDelta(u"Opening Chrome now."_s);
+    rig.pipeline.onReplyFinished(FinishReason::Stop, false);
+    REQUIRE(rig.pipeline.state() == VoiceState::Speaking);
+
+    // Speaker playback enters the mic during TTS, followed by a 250 ms room reverb tail after TTS stops,
+    // and then 1.6 s of silence (so VAD's speechEnded fires long after finishSpeaking()).
+    rig.microphone.play(testaudio::speech(900));
+    rig.voice->finishSpeaking();
+    CHECK(rig.pipeline.state() == VoiceState::Idle);
+    rig.microphone.play(testaudio::speech(250) + testaudio::quiet(1600));
+    CHECK(rig.recognizer->requests == 0);
+
+    // Faint room noise (-50 dBFS, below kMinLiveLevelDb = -42 dBFS) and tiny 80 ms clicks are ignored.
+    rig.microphone.play(testaudio::make(700, 0.004, 0.002) + testaudio::quiet(1600));
+    rig.microphone.play(testaudio::speech(80) + testaudio::quiet(1600));
+    CHECK(rig.recognizer->requests == 0);
+
+    // Real user speech after the post-TTS guard window is captured and transcribed cleanly.
+    rig.microphone.play(testaudio::quiet(700) + testaudio::speech(700) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->requests == 1);
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"Open WhatsApp"_s);
+    CHECK(rig.requests == QStringList{u"Open WhatsApp"_s});
+
+    rig.pipeline.setLiveHandsFree(false);
+}
+
+TEST_CASE("Live hands-free mode avoids Whisper command prompts, buffers mid-STT speech, and supports suspension",
+          "[live][voice]") {
+    // Prompt never contains executable commands like "Ammi ko call karo".
+    CHECK_FALSE(VoicePipeline::requestPrompt(u"Nexa"_s).contains(u"Ammi ko"_s, Qt::CaseInsensitive));
+
+    Rig rig;
+    rig.pipeline.setSettings({.speak = VoicePipeline::SpeakMode::VoiceRequests, .wakeWord = true});
+    rig.pipeline.setLiveHandsFree(true);
+    REQUIRE(rig.microphone.active);
+
+    // First utterance starts transcribing; liveHandsFree_ sends an empty STT prompt.
+    rig.microphone.play(testaudio::quiet(400) + testaudio::speech(700) + testaudio::quiet(1600));
+    REQUIRE(rig.recognizer->pending());
+    CHECK(rig.recognizer->lastPrompt.isEmpty());
+
+    // While STT #1 is still in flight, user speaks a second utterance ("ruko") — buffered instead of dropped!
+    rig.microphone.play(testaudio::speech(700) + testaudio::quiet(1600));
+    rig.recognizer->answer(u"Open terminal"_s);
+    CHECK(rig.requests == QStringList{u"Open terminal"_s});
+
+    // Buffered utterance immediately begins transcribing next.
+    REQUIRE(rig.recognizer->pending());
+    rig.recognizer->answer(u"Ruko, chrome kholo"_s);
+    CHECK(rig.requests == QStringList{u"Open terminal"_s, u"Ruko, chrome kholo"_s});
+
+    // Suspending the pipeline (e.g. Gemini Live owning liveMic) closes the microphone even with wakeWord=true.
+    rig.pipeline.setSuspended(true);
+    CHECK_FALSE(rig.microphone.active);
+    rig.pipeline.setSuspended(false);
+    CHECK(rig.microphone.active);
+
+    rig.pipeline.setLiveHandsFree(false);
+}
+
+TEST_CASE("SynthesizedSpeech cools down a 502 cloud TTS link across sentences and rebuilds", "[live][voice]") {
+    class CountingSynth : public ISpeechSynthesizer {
+    public:
+        CountingSynth(QString label, bool failWith502) : label_(std::move(label)), fail_(failWith502) {}
+        QString name() const override { return label_; }
+        void synthesize(const QString &text, Done done) override {
+            Q_UNUSED(text)
+            ++calls;
+            if (fail_) {
+                done(Error{ErrorCode::Http, u"HTTP 502: bad gateway"_s});
+            } else {
+                done(PcmAudio{.samples = QByteArray(320, '\0'), .sampleRate = 16000, .channels = 1});
+            }
+        }
+        void cancel() override {}
+        int calls{0};
+
+    private:
+        QString label_;
+        bool fail_{false};
+    };
+
+    SynthesizedSpeech::clearCooldownsForTesting();
+    int cloud1Calls = 0;
+    int piper1Calls = 0;
+    {
+        auto cloud = std::make_unique<CountingSynth>(u"TestCloudTTS"_s, true);
+        auto piper = std::make_unique<CountingSynth>(u"TestPiper"_s, false);
+        auto *cloudPtr = cloud.get();
+        auto *piperPtr = piper.get();
+        std::vector<std::unique_ptr<ISpeechSynthesizer>> chain;
+        chain.push_back(std::move(cloud));
+        chain.push_back(std::move(piper));
+        SynthesizedSpeech speech(std::move(chain));
+
+        speech.speak(u"First sentence."_s);
+        speech.speak(u"Second sentence."_s);
+        QTest::qWait(40);
+        cloud1Calls = cloudPtr->calls;
+        piper1Calls = piperPtr->calls;
+        speech.stop();
+    }
+    // Sentence 1 hit cloud once -> 502 cooldown armed; sentence 2 skipped cloud completely!
+    CHECK(cloud1Calls == 1);
+    CHECK(piper1Calls == 2);
+
+    // Even after rebuilding SynthesizedSpeech (e.g. settings/account refresh), cloud stays in cooldown.
+    auto cloud2 = std::make_unique<CountingSynth>(u"TestCloudTTS"_s, true);
+    auto piper2 = std::make_unique<CountingSynth>(u"TestPiper"_s, false);
+    auto *cloud2Ptr = cloud2.get();
+    auto *piper2Ptr = piper2.get();
+    std::vector<std::unique_ptr<ISpeechSynthesizer>> chain2;
+    chain2.push_back(std::move(cloud2));
+    chain2.push_back(std::move(piper2));
+    SynthesizedSpeech speech2(std::move(chain2));
+    speech2.speak(u"Third sentence."_s);
+    QTest::qWait(20);
+    CHECK(cloud2Ptr->calls == 0);
+    CHECK(piper2Ptr->calls == 1);
+    speech2.stop();
+    SynthesizedSpeech::clearCooldownsForTesting();
+}
+
+TEST_CASE("SynthesizedSpeech routes Urdu script directly to Urdu synthesizer without hitting English cloud TTS",
+          "[live][voice]") {
+    class ScriptAwareSynth : public ISpeechSynthesizer {
+    public:
+        ScriptAwareSynth(QString label, bool failOnUrdu) : label_(std::move(label)), failOnUrdu_(failOnUrdu) {}
+        QString name() const override { return label_; }
+        void synthesize(const QString &text, Done done) override {
+            seen.append(text);
+            if (failOnUrdu_ && SynthesizedSpeech::isUrduText(text)) {
+                done(Error{ErrorCode::Http, u"HTTP 502: english-only voice"_s});
+                return;
+            }
+            done(PcmAudio{.samples = QByteArray(320, '\0'), .sampleRate = 22050, .channels = 1});
+        }
+        void cancel() override {}
+        QStringList seen;
+
+    private:
+        QString label_;
+        bool failOnUrdu_{false};
+    };
+
+    CHECK(SynthesizedSpeech::isUrduText(u"السلام علیکم، میں نیکسہ ہوں۔"_s));
+    CHECK(SynthesizedSpeech::isUrduText(u"میں نے Canva پر Gmail delete کر دیا ہے۔"_s));
+    CHECK_FALSE(SynthesizedSpeech::isUrduText(u"Done, I clicked the Save button."_s));
+
+    SynthesizedSpeech::clearCooldownsForTesting();
+    auto englishCloud = std::make_unique<ScriptAwareSynth>(u"EnglishCloudTTS"_s, true);
+    auto urduPiper = std::make_unique<ScriptAwareSynth>(u"Piper (ur_PK-fasih-medium)"_s, false);
+    auto *englishPtr = englishCloud.get();
+    auto *urduPtr = urduPiper.get();
+
+    std::vector<std::unique_ptr<ISpeechSynthesizer>> chain;
+    chain.push_back(std::move(englishCloud));
+    SynthesizedSpeech speech(std::move(chain));
+    speech.setUrduSynthesizer(std::move(urduPiper));
+
+    CHECK(speech.name() == u"EnglishCloudTTS + Piper (ur_PK-fasih-medium)"_s);
+
+    speech.speak(u"Done, I opened Canva."_s);
+    speech.speak(u"میں نے Canva پر Gmail delete کر دیا ہے۔"_s);
+    speech.speak(u"Next step is ready."_s);
+    QTest::qWait(40);
+    speech.stop();
+
+    CHECK(englishPtr->seen == QStringList{u"Done, I opened Canva."_s, u"Next step is ready."_s});
+    CHECK(urduPtr->seen == QStringList{u"میں نے Canva پر Gmail delete کر دیا ہے۔"_s});
+    CHECK_FALSE(SynthesizedSpeech::isSynthesizerCoolingDown(u"EnglishCloudTTS"_s));
+    SynthesizedSpeech::clearCooldownsForTesting();
 }

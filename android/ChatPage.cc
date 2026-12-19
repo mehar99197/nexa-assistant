@@ -1,6 +1,7 @@
 #include "ChatPage.h"
 
 #include "MessageDelegate.h"
+#include "core/agent/Persona.h"
 #include "remote/RemoteProtocol.h"
 #include "ui/ElidedLabel.h"
 #include "ui/NexaCoreWidget.h"
@@ -63,11 +64,39 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     status_ = new ElidedLabel(this);
     status_->setObjectName(u"statusPill"_s);
     header->addWidget(status_);
+    liveButton_ = new QPushButton(tr("Live"), this);
+    liveButton_->setObjectName(u"liveButton"_s);
+    liveButton_->setCheckable(true);
+    liveButton_->setToolTip(tr("Open Nexa Live Mode"));
+    connect(liveButton_, &QPushButton::clicked, this, &ChatPage::liveRequested);
+    header->addWidget(liveButton_);
     more_ = new QToolButton(this);
     more_->setObjectName(u"moreButton"_s);
     more_->setPopupMode(QToolButton::InstantPopup);
     more_->setToolTip(tr("More"));
     auto *menu = new QMenu(more_);
+    menu->addAction(tr("Nexa Live (PC Act mode)"), this, &ChatPage::liveRequested);
+    menu->addAction(tr("Nexa Live (PC Guide mode)"), this, &ChatPage::liveGuideRequested);
+    menu->addAction(tr("Nexa Live (Direct on phone)"), this, &ChatPage::directLiveRequested);
+    menu->addSeparator();
+    auto *handsFreeAction = menu->addAction(tr("Hands-free voice follow-up"));
+    handsFreeAction->setObjectName(u"handsFreeAction"_s);
+    handsFreeAction->setCheckable(true);
+    connect(handsFreeAction, &QAction::toggled, this, &ChatPage::setHandsFree);
+    menu->addSeparator();
+    auto *personaMenu = menu->addMenu(tr("Persona"));
+    for (const PersonaSpec &spec : Personas::all()) {
+        personaMenu->addAction(spec.name, this, [this, id = spec.id] {
+            emit askRequested(u"switch persona to "_s + id);
+        });
+    }
+    menu->addAction(tr("Share PC screen"), this, [this] { emit askRequested(u"share my screen"_s); });
+    menu->addAction(tr("Stop sharing PC screen"), this, [this] { emit askRequested(u"stop sharing my screen"_s); });
+    menu->addAction(tr("Share PC camera"), this, [this] { emit askRequested(u"share my camera"_s); });
+    menu->addAction(tr("Stop sharing PC camera"), this, [this] { emit askRequested(u"stop sharing my camera"_s); });
+    menu->addAction(tr("What are you doing?"), this, [this] { emit askRequested(u"what are you doing?"_s); });
+    menu->addAction(tr("Stop everything"), this, [this] { emit askRequested(u"stop everything"_s); });
+    menu->addSeparator();
     menu->addAction(tr("Forget this PC"), this, &ChatPage::forgetRequested);
     more_->setMenu(menu);
     header->addWidget(more_);
@@ -245,11 +274,13 @@ void ChatPage::applyRemoteTheme(const remote::ThemeStyle &style) {
         "QLineEdit#phoneInput { background-color: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 6px 10px; }"
         "QToolButton#send { background-color: %7; color: %8; border-radius: %6px; border: none; }"
         "QToolButton#attach, QToolButton#attachmentChip { background-color: %4; color: %2; border: 1px solid %5; border-radius: %6px; padding: 4px 8px; }"
+        "QPushButton#liveButton { background-color: %4; color: %2; border: 1px solid %5; border-radius: 10px; padding: 4px 12px; min-height: 34px; font-weight: 700; }"
+        "QPushButton#liveButton:checked { background-color: %10; color: %8; border-color: %10; }"
         "QLabel#stateHint, QLabel#talkHint { color: %9; }"_s
             .arg(tokens_.ground.name(), tokens_.text.name(), NexaDesigns::fontFamily(face), tokens_.panel.name(),
                  tokens_.line.name())
             .arg(radius)
-            .arg(tokens_.idle.name(), tokens_.onAccent.name(), tokens_.muted.name()));
+            .arg(tokens_.idle.name(), tokens_.onAccent.name(), tokens_.muted.name(), tokens_.act.name()));
 
     for (NexaCoreWidget *c : {brandCore_, core_, static_cast<NexaCoreWidget *>(talk_)}) {
         if (!c) continue;
@@ -417,7 +448,29 @@ void ChatPage::setVoiceAvailable(bool available) {
 }
 
 void ChatPage::setRecording(bool recording) {
-    talkHint_->setText(recording ? tr("Listening… let go, or tap, to send") : tr("Tap to talk. Hold for push-to-talk."));
+    recording_ = recording;
+    talkHint_->setText(recording    ? tr("Listening… let go, or tap, to send")
+                       : handsFree_ ? tr("Hands-free on · listens after each spoken reply.")
+                                    : tr("Tap to talk. Hold for push-to-talk."));
+}
+
+void ChatPage::setHandsFree(bool enabled) {
+    if (handsFree_ == enabled) return;
+    handsFree_ = enabled;
+    if (auto *action = more_->menu() ? more_->menu()->findChild<QAction *>(u"handsFreeAction"_s) : nullptr) {
+        if (action->isChecked() != enabled) action->setChecked(enabled);
+    }
+    setRecording(recording_);
+    emit handsFreeChanged(enabled);
+}
+
+void ChatPage::setLiveActive(bool active) {
+    liveActive_ = active;
+    if (liveButton_) {
+        const QSignalBlocker b(liveButton_);
+        liveButton_->setChecked(active);
+        liveButton_->setText(active ? tr("● Live") : tr("Live"));
+    }
 }
 
 void ChatPage::clear() {

@@ -226,12 +226,19 @@ RemoteConfig RemoteConfig::fromJson(const QJsonObject &json) {
 }
 
 QJsonObject AgentConfig::toJson() const {
-    return QJsonObject{{u"maxToolRounds"_s, maxToolRounds}};
+    return QJsonObject{
+        {u"maxToolRounds"_s, maxToolRounds},
+        {u"autoContinue"_s, autoContinue},
+        {u"maxContinuations"_s, maxContinuations},
+    };
 }
 
 AgentConfig AgentConfig::fromJson(const QJsonObject &json) {
     AgentConfig config;
     config.maxToolRounds = std::clamp(json.value(u"maxToolRounds"_s).toInt(config.maxToolRounds), 1, kMaxToolRounds);
+    config.autoContinue = json.value(u"autoContinue"_s).toBool(config.autoContinue);
+    config.maxContinuations =
+        std::clamp(json.value(u"maxContinuations"_s).toInt(config.maxContinuations), 0, kMaxContinuations);
     return config;
 }
 
@@ -287,18 +294,23 @@ McpConfig McpConfig::fromJson(const QJsonObject &json) {
 }
 
 QJsonObject UiConfig::toJson() const {
-    return QJsonObject{{u"theme"_s, theme}, {u"design"_s, design}};
+    QJsonObject json{{u"theme"_s, theme}, {u"design"_s, design}, {u"persona"_s, persona}};
+    if (!personaNote.isEmpty()) json.insert(u"personaNote"_s, personaNote);
+    return json;
 }
 
 UiConfig UiConfig::fromJson(const QJsonObject &json) {
     UiConfig config;
-    // A theme pack's id ("neon-cyan"; system, dark, light and the old "ocean-dark" too), and a design's id
-    // ("console"); the catalogues decide what they mean.
+    // A theme pack's id ("neon-cyan"; system, dark, light and the old "ocean-dark" too), a design's id
+    // ("console"), and a persona's id ("operator", "companion", …); the catalogues decide what they mean.
     static const QRegularExpression id(u"^[a-z0-9-]{1,40}$"_s);
     const QString theme = json.value(u"theme"_s).toString(config.theme);
     if (id.match(theme).hasMatch()) config.theme = theme;
     const QString design = json.value(u"design"_s).toString(config.design);
     if (id.match(design).hasMatch()) config.design = design;
+    const QString persona = json.value(u"persona"_s).toString(config.persona);
+    if (id.match(persona).hasMatch()) config.persona = persona;
+    config.personaNote = json.value(u"personaNote"_s).toString().trimmed().left(600);
     return config;
 }
 
@@ -377,6 +389,47 @@ HelperConfig HelperConfig::fromJson(const QJsonObject &json) {
     return config;
 }
 
+QJsonObject LiveConfig::toJson() const {
+    return QJsonObject{
+        {u"engine"_s, engine},
+        {u"geminiModel"_s, geminiModel},
+        {u"geminiVoice"_s, geminiVoice},
+        {u"useNexaVoice"_s, useNexaVoice},
+        {u"smartSafeguards"_s, smartSafeguards},
+        {u"mouseTakeover"_s, mouseTakeover},
+        {u"mouseTakeoverPx"_s, mouseTakeoverPx},
+        {u"watchBorderGlow"_s, watchBorderGlow},
+        {u"maxFps"_s, maxFps},
+        {u"defaultMode"_s, defaultMode},
+        {u"actionSpeed"_s, actionSpeed},
+        {u"parkUserCursor"_s, parkUserCursor},
+    };
+}
+
+LiveConfig LiveConfig::fromJson(const QJsonObject &json) {
+    const LiveConfig defaults;
+    LiveConfig config;
+    const QString engine = json.value(u"engine"_s).toString();
+    if (QStringList{u"auto"_s, u"gemini-live"_s, u"active-provider"_s}.contains(engine)) config.engine = engine;
+    const QString model = json.value(u"geminiModel"_s).toString().trimmed();
+    config.geminiModel = model.isEmpty() ? defaults.geminiModel : model;
+    static const QRegularExpression voiceId(u"^[A-Za-z][A-Za-z0-9_-]{0,31}$"_s);
+    const QString voice = json.value(u"geminiVoice"_s).toString().trimmed();
+    config.geminiVoice = voiceId.match(voice).hasMatch() ? voice : defaults.geminiVoice;
+    config.useNexaVoice = json.value(u"useNexaVoice"_s).toBool(defaults.useNexaVoice);
+    config.smartSafeguards = json.value(u"smartSafeguards"_s).toBool(defaults.smartSafeguards);
+    config.mouseTakeover = json.value(u"mouseTakeover"_s).toBool(defaults.mouseTakeover);
+    config.mouseTakeoverPx = std::clamp(json.value(u"mouseTakeoverPx"_s).toInt(defaults.mouseTakeoverPx), 8, 500);
+    config.watchBorderGlow = json.value(u"watchBorderGlow"_s).toBool(defaults.watchBorderGlow);
+    config.maxFps = std::clamp(json.value(u"maxFps"_s).toInt(defaults.maxFps), 1, 5);
+    const QString mode = json.value(u"defaultMode"_s).toString();
+    if (mode == u"act"_s || mode == u"guide"_s) config.defaultMode = mode;
+    const QString speed = json.value(u"actionSpeed"_s).toString();
+    if (speed == u"deliberate"_s || speed == u"balanced"_s || speed == u"fast"_s) config.actionSpeed = speed;
+    config.parkUserCursor = json.value(u"parkUserCursor"_s).toBool(defaults.parkUserCursor);
+    return config;
+}
+
 QJsonObject ModelChoice::toJson() const {
     QJsonObject json{{u"provider"_s, provider}};
     if (!model.isEmpty()) json.insert(u"model"_s, model);
@@ -428,6 +481,7 @@ QJsonObject Config::toJson() const {
     json.insert(u"mission"_s, mission.toJson());
     json.insert(u"localApi"_s, localApi.toJson());
     json.insert(u"helper"_s, helper.toJson());
+    json.insert(u"live"_s, live.toJson());
     return json;
 }
 
@@ -456,12 +510,13 @@ Config Config::fromJson(const QJsonObject &json) {
     config.mission = MissionConfig::fromJson(json.value(u"mission"_s).toObject());
     config.localApi = LocalApiConfig::fromJson(json.value(u"localApi"_s).toObject());
     config.helper = HelperConfig::fromJson(json.value(u"helper"_s).toObject());
+    config.live = LiveConfig::fromJson(json.value(u"live"_s).toObject());
 
     config.extra = json;
     for (const QString &key :
          {u"version"_s, u"providers"_s, u"activeProvider"_s, u"systemPrompt"_s, u"policy"_s, u"voice"_s, u"android"_s,
           u"remote"_s, u"agent"_s, u"ui"_s, u"mcp"_s, u"browser"_s, u"memory"_s, u"skills"_s, u"mission"_s, u"localApi"_s,
-          u"helper"_s}) {
+          u"helper"_s, u"live"_s}) {
         config.extra.remove(key);
     }
     return config;

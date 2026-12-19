@@ -8,6 +8,7 @@
 #include <QMainWindow>
 #include <QString>
 
+#include <memory>
 #include <optional>
 
 class QStackedWidget;
@@ -15,7 +16,9 @@ class QStackedWidget;
 namespace nexa {
 
 class ChatPage;
+class LivePage;
 class PairPage;
+class PhoneLiveController;
 class PhoneSettings;
 class Recorder;
 class SpeechPlayer;
@@ -32,15 +35,23 @@ public:
 
     PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder *recorder, SpeechPlayer *player,
                 QWidget *parent = nullptr);
+    ~PhoneWindow() override;
 
     void setScheme(ThemeScheme scheme);
     // Paired: connect. Otherwise the pairing page.
     void start();
     // The PC handed over where it is and the code (over adb): pair as if they had been typed.
     void pairWith(const QString &address, const QString &code, const QString &name);
+    PhoneLiveController *phoneLiveController() const { return phoneLive_.get(); }
 
 private:
     void showPairPage(const QString &reason = {});
+    void openPcLive(const QString &initialMode = {});
+    void openPhoneLive(bool autoStart = true);
+    void showPhoneLiveSetup();
+    void syncPhoneLiveView();
+    void fetchPcLiveFrameNow();
+    void applyLiveThemeFromRemote(const remote::ThemeStyle &style);
     void onPairRequested(const QString &address, const QString &code, const QString &name);
     void pairAfterTrust(const RemoteEndpoint &endpoint, const QString &code, const QString &name);
     void pairNow(const RemoteEndpoint &endpoint, const QString &code, const QString &name);
@@ -56,6 +67,7 @@ private:
     void onAskWithFiles(const QString &text, const QStringList &filePaths);
     void onTalkPressed();
     void onTalkReleased();
+    void startHandsFreeFollowUp();
     void beginRecording();
     void onRecorded(const QByteArray &pcm);
     void onRecordingStopped();
@@ -70,9 +82,15 @@ private:
     QStackedWidget *pages_{nullptr};
     PairPage *pair_{nullptr};
     ChatPage *chat_{nullptr};
+    LivePage *live_{nullptr};
+    std::unique_ptr<PhoneLiveController> phoneLive_;
+    remote::LiveState pcLiveState_;
+    QString lastOverlayJson_;
+    bool frameFetchInFlight_{false};
     QString device_;
     bool wantTalk_{false};
     bool tapRecording_{false};          // a tap started it: it ends at the pause, or at the next tap
+    bool voiceAvailable_{false};
     QElapsedTimer pressClock_;
     CoreMode pcMode_{CoreMode::Idle};
     CoreNodes pcNodes_{NoNode};

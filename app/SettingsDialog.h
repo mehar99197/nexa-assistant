@@ -38,6 +38,7 @@ class ITextToSpeech;
 // (system prompt). Edits a copy of the config; the caller applies config() after accept().
 class AccountSettingsPage;
 class BrowserSettingsPage;
+class LiveSettingsPage;
 class MemorySettingsPage;
 class MissionSettingsPage;
 class ProviderSignInBlock;
@@ -251,6 +252,8 @@ private:
     QString themeCategory_;                     // the chip pressed
     QString themeChoice_;                       // the pack chosen, kept while a chip hides its tile
     QListWidget *designGallery_{nullptr};
+    QComboBox *personaCombo_{nullptr};
+    QLineEdit *personaNoteEdit_{nullptr};
     QPlainTextEdit *systemPromptEdit_{nullptr};
     QListWidget *mcpList_{nullptr};
     QWidget *mcpForm_{nullptr};
@@ -269,6 +272,7 @@ private:
 
     AccountSettingsPage *accountPage_{nullptr};
     BrowserSettingsPage *browserPage_{nullptr};
+    LiveSettingsPage *livePage_{nullptr};
     MemorySettingsPage *memoryPage_{nullptr};
     MissionSettingsPage *missionPage_{nullptr};
     SkillsSettingsPage *skillsPage_{nullptr};

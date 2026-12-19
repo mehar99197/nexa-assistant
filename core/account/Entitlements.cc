@@ -23,6 +23,10 @@ Entitlements Entitlements::forPlan(const QString &plan) {
 Entitlements Entitlements::fromClaims(const QString &plan, const QJsonObject &features) {
     Entitlements out = forPlan(plan);
     if (features.contains(u"nexaAi"_s)) out.nexaAi = features.value(u"nexaAi"_s).toBool(out.nexaAi);
+    if (features.contains(u"nexaAiUnlimited"_s)) {
+        out.nexaAiUnlimited = features.value(u"nexaAiUnlimited"_s).toBool(false);
+        if (out.nexaAiUnlimited) out.nexaAi = true;
+    }
     if (features.contains(u"nexaAiMonthlyRequests"_s)) {
         out.nexaAiMonthlyRequests = std::max(0, features.value(u"nexaAiMonthlyRequests"_s).toInt(out.nexaAiMonthlyRequests));
     }

@@ -43,7 +43,7 @@ private:
 
 } // namespace
 
-TEST_CASE("Only placing the pointer goes to the positioner") {
+TEST_CASE("Keyboard and relative moves go to primary; pointer placement, clicks, scrolls and drags share the positioner seat") {
     QStringList log;
     CombinedInputBackend combined(std::make_unique<RecordingBackend>(u"helper"_s, &log),
                                   std::make_unique<RecordingBackend>(u"portal"_s, &log));
@@ -61,9 +61,9 @@ TEST_CASE("Only placing the pointer goes to the positioner") {
                      u"helper: keys 2"_s,
                      u"helper: move 5,-5"_s,
                      u"portal: to 400,300 of 1920x1080"_s,
-                     // The click comes from the helper, and lands where the portal put the pointer.
-                     u"helper: click 1x2"_s,
-                     u"helper: scroll 0,-3"_s,
+                     // Click and scroll serialize on the same compositor seat as mouseMoveAbs.
+                     u"portal: click 1x2"_s,
+                     u"portal: scroll 0,-3"_s,
                  });
 }
 

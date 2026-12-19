@@ -2,6 +2,7 @@
 
 #include "app/MicrophoneLeveler.h"
 #include "core/account/AccountManager.h"
+#include "core/agent/Persona.h"
 #include "core/agent/VoicePrompt.h"
 #include "core/Logging.h"
 #include "core/agent/Agent.h"
@@ -9,6 +10,7 @@
 #include "core/ai/ProviderRegistry.h"
 #include "core/config/ConfigStore.h"
 #include "core/intent/IntentRouter.h"
+#include "core/live/LiveVoiceControl.h"
 #include "core/memory/MemoryStore.h"
 #include "core/mission/TaskTarget.h"
 #include "core/policy/PanicController.h"
@@ -23,8 +25,12 @@
 #include "voice/tts/ITextToSpeech.h"
 #include "voice/wake/SherpaRuntime.h"
 
+#include <QCryptographicHash>
 #include <QElapsedTimer>
+#include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 
@@ -38,14 +44,57 @@ namespace {
 
 const QLatin1StringView kScreenshotTool{"take_screenshot"};
 const QLatin1StringView kBrowserScreenshotTool{"browser_take_screenshot"};
-// The screen as text (M27): the same consent as a picture of it.
-const QLatin1StringView kScreenTools[] = {"screen_snapshot"_L1, "screen_read"_L1, "screen_click"_L1, "screen_type"_L1,
-                                          "screen_wait_for"_L1};
+const QLatin1StringView kCameraSnapshotTool{"camera_snapshot"};
+// The screen as text (M27) + Nexa Live fast-action/overlay tools: the same consent as a picture of it.
+const QLatin1StringView kScreenTools[] = {"screen_snapshot"_L1, "screen_read"_L1, "screen_click"_L1,
+                                          "screen_type"_L1,     "screen_wait_for"_L1, "screen_act"_L1,
+                                          "overlay_annotate"_L1, "overlay_clear"_L1};
+// Desktop input tools strictly withheld while Nexa Live is in Guide mode.
+const QLatin1StringView kDesktopInputTools[] = {"type_text"_L1,     "press_keys"_L1,  "mouse_move"_L1,
+                                                "mouse_move_abs"_L1, "mouse_click"_L1, "mouse_scroll"_L1,
+                                                "screen_click"_L1,   "screen_type"_L1, "screen_act"_L1};
 
-// A gateway's auto/* routing combos are slow, so never pick one as the default.
+bool isDesktopInputToolName(QLatin1StringView name) {
+    for (const QLatin1StringView candidate : kDesktopInputTools) {
+        if (candidate == name) return true;
+    }
+    return false;
+}
+
+bool isScreenGatedToolName(QLatin1StringView name) {
+    for (const QLatin1StringView candidate : kScreenTools) {
+        if (candidate == name) return true;
+    }
+    return false;
+}
+
+// Skip non-chat/non-tool models and slow gateway auto/* combos; prefer fast tool-capable models when listed.
 QString pickDefaultModel(const QStringList &models) {
+    auto unusable = [](const QString &model) {
+        const QString lower = model.toLower();
+        return lower.startsWith(u"auto"_s) || lower.contains(u"whisper"_s) || lower.contains(u"tts"_s)
+               || lower.contains(u"orpheus"_s) || lower.contains(u"prompt-guard"_s) || lower.contains(u"safeguard"_s)
+               || lower.contains(u"embedding"_s) || lower.contains(u"moderation"_s) || lower.contains(u"rerank"_s)
+               || lower == u"allam-2-7b"_s;
+    };
+    static const QStringList kPreferredFast{
+        u"qwen/qwen3.8-27b"_s,
+        u"qwen/qwen3-32b"_s,
+        u"llama-3.3-70b-versatile"_s,
+        u"openai/gpt-oss-20b"_s,
+        u"openai/gpt-oss-120b"_s,
+        u"llama-3.1-8b-instant"_s,
+        u"gemini-4-hydrogen-low"_s,
+        u"gemini-4-neon-low"_s,
+        u"gemini-4-carbon-low"_s,
+        u"gemini-3-flash"_s,
+        u"gemini-2.5-flash"_s,
+    };
+    for (const QString &wanted : kPreferredFast) {
+        if (models.contains(wanted)) return wanted;
+    }
     for (const QString &model : models) {
-        if (!model.startsWith(u"auto"_s, Qt::CaseInsensitive)) return model;
+        if (!unusable(model)) return model;
     }
     return models.first();
 }
@@ -60,6 +109,58 @@ bool isOffline(const Error &error) {
            || error.code == ErrorCode::Timeout;
 }
 
+QString extractExplicitUrl(const QString &text) {
+    static const QRegularExpression fullUrl = [] {
+        QRegularExpression re(u"\\bhttps?://[^\\s<>\"'\\)]+"_s, QRegularExpression::CaseInsensitiveOption);
+        re.optimize();
+        return re;
+    }();
+    if (const QRegularExpressionMatch m = fullUrl.match(text); m.hasMatch()) {
+        QString url = m.captured(0);
+        while (!url.isEmpty() && QStringView(u".,;:!?").contains(url.back())) url.chop(1);
+        return url;
+    }
+    static const QRegularExpression bareDomain = [] {
+        QRegularExpression re(
+            u"\\b([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:/[^\\s<>\"'\\)]*)?)"_s,
+            QRegularExpression::CaseInsensitiveOption);
+        re.optimize();
+        return re;
+    }();
+    if (const QRegularExpressionMatch m = bareDomain.match(text); m.hasMatch()) {
+        const QString host = m.captured(1);
+        static const QSet<QString> webTlds{u"com"_s, u"org"_s, u"net"_s, u"edu"_s, u"gov"_s, u"io"_s,
+                                           u"ai"_s,  u"dev"_s, u"app"_s, u"co"_s,  u"pk"_s,  u"uk"_s};
+        const QString domain = host.section(u'/', 0, 0);
+        const QString tld = domain.section(u'.', -1).toLower();
+        if (webTlds.contains(tld)) return u"https://"_s + host;
+    }
+    return {};
+}
+
+bool isKnownChromiumQuery(const QString &appQuery) {
+    const QString q = appQuery.trimmed().toLower();
+    if (q.isEmpty() || q.contains(u"firefox"_s)) return false;
+    static const QSet<QString> known{
+        u"chrome"_s, u"google chrome"_s, u"google-chrome"_s, u"google-chrome-stable"_s, u"googlechrome"_s,
+        u"edge"_s, u"microsoft edge"_s, u"microsoft-edge"_s, u"microsoft-edge-stable"_s, u"msedge"_s,
+        u"chromium"_s, u"chromium-browser"_s, u"brave"_s, u"brave-browser"_s,
+        u"browser"_s, u"web browser"_s,
+    };
+    return known.contains(q);
+}
+
+bool wantsVisualCapture(const QString &text) {
+    static const QRegularExpression visualRe = [] {
+        QRegularExpression re(
+            u"\\b(?:screenshots?|screen\\s+shots?|pictures?|photos?|visual(?:ly|s)?|capture\\s+(?:image|screen))\\b"_s,
+            QRegularExpression::CaseInsensitiveOption);
+        re.optimize();
+        return re;
+    }();
+    return visualRe.match(text).hasMatch();
+}
+
 } // namespace
 
 AppController::AppController(AppServices services, Config config, QString environment, QObject *parent)
@@ -68,6 +169,7 @@ AppController::AppController(AppServices services, Config config, QString enviro
       config_(std::move(config)),
       environment_(std::move(environment)) {
     applyScreenSharing();   // off until asked: the model works without looking
+    applyCameraSharing();   // off until asked: the camera is never opened unprompted
     contextExpiry_.setSingleShot(true);
     connect(&contextExpiry_, &QTimer::timeout, this, &AppController::refreshAppContext);
     services_.policy->setMode(PolicyEngine::modeFromString(config_.policyMode));
@@ -96,6 +198,12 @@ AppController::AppController(AppServices services, Config config, QString enviro
         if (shown_ == id) emit replyDelta(delta);
     });
     connect(mission_.get(), &MissionControl::taskReplyNotice, this, [this](quint64 id, const QString &message) {
+        if (message.contains(u"cannot see images"_s, Qt::CaseInsensitive)) {
+            if (const Task *task = mission_->task(id)) {
+                const QString m = modelFor(task->model).trimmed();
+                if (!m.isEmpty()) blindModels_.insert(m);
+            }
+        }
         if (shown_ == id) emit replyNotice(message);
         emit statusChanged(message, true);
     });
@@ -131,6 +239,7 @@ AppController::AppController(AppServices services, Config config, QString enviro
             }
             return;
         }
+        if (liveModeActive_) return; // LiveModeController::showCurrentApproval() speaks approval prompts directly
         if (config_.voice.announceTasks == u"off"_s) return;
         if (config_.voice.announceTasks == u"voice"_s && !task->source.contains(u"voice"_s)) return;
         for (const Approval &approval : mission_->approvals()) {
@@ -181,6 +290,7 @@ AppController::AppController(AppServices services, Config config, QString enviro
             lastHeard_ = text;
             emit lastHeardChanged(text);
             mission_->noteVoice(u"heard › “%1”"_s.arg(text));
+            if (voiceInterceptor_ && voiceInterceptor_(text)) return;
             submitVoice(text, voice->lastRequestFromOwner());
         });
         // Speaking over a reply stops the voice (the pipeline does), never the task: with the mission board a new
@@ -194,6 +304,10 @@ AppController::AppController(AppServices services, Config config, QString enviro
             activity_.transcribing = state == VoiceState::Transcribing;
             activity_.speaking = state == VoiceState::Speaking;
             refreshCoreMode();
+            if (pendingVoiceTokenRefresh_ && state == VoiceState::Idle) {
+                pendingVoiceTokenRefresh_ = false;
+                refreshVoiceCredentials();
+            }
         });
         connect(voice, &VoicePipeline::settingsChanged, this, [this] {
             activity_.wakeWord = services_.voice->wakeWordActive();
@@ -205,13 +319,33 @@ AppController::AppController(AppServices services, Config config, QString enviro
     if (AccountManager *account = services_.account) {
         const auto onAccountUpdated = [this] {
             applyVoiceConfig();
-            const ProviderConfig *active = config_.active();
-            if (provider_ && active && ProviderRegistry::isNexaManaged(*active) && !isBusy()) {
+            const bool usesNexaAi = std::any_of(config_.providers.cbegin(), config_.providers.cend(),
+                                                &ProviderRegistry::isNexaManaged);
+            if (!usesNexaAi) return;
+            spare_.reset();
+            if (provider_ && !isBusy()) {
                 reloadProviders();
+            } else if (provider_) {
+                rebuildProvider();
             }
         };
         connect(account, &AccountManager::entitlementChanged, this, onAccountUpdated);
         connect(account, &AccountManager::featuresChanged, this, onAccountUpdated);
+        connect(account, &AccountManager::tokenRefreshed, this, [this] {
+            const bool usesNexaAi = std::any_of(config_.providers.cbegin(), config_.providers.cend(),
+                                                &ProviderRegistry::isNexaManaged);
+            if (!usesNexaAi) return;
+            // Drop cached spare chain so the next turn builds with the fresh 15-min token, and
+            // silently refresh provider_ without clearing models_ in the UI.
+            spare_.reset();
+            if (provider_) {
+                if (Result<std::unique_ptr<IAiProvider>> created = services_.providers->createChain(runtimeConfig());
+                    created) {
+                    provider_ = std::move(created).value();
+                }
+            }
+            refreshVoiceCredentials();
+        });
     }
 }
 
@@ -252,11 +386,13 @@ void AppController::updateConfig(const Config &config) {
     // Running tasks go on with the providers they have; the next ones are made from the new settings.
     config_ = config;
     services_.policy->setMode(PolicyEngine::modeFromString(config_.policyMode));
+    services_.policy->setLiveSafeguards(liveModeActive_ && config_.live.smartSafeguards);
     mission_->setConfig(config_.mission);
     refreshAppContext();    // a new policy may change whether commands are typed
     persist();
     emit configChanged(config_);
     emit themeChanged(config_.ui.theme);
+    emit personaChanged(personaId());
     start();    // rebuilds the provider and the voice backends
 }
 
@@ -270,6 +406,19 @@ void AppController::setTheme(const QString &theme) {
     config_.ui.theme = theme;
     persist();
     emit themeChanged(theme);
+}
+
+QString AppController::personaId() const {
+    return Personas::resolve(config_.ui.persona).id;
+}
+
+void AppController::setPersona(const QString &personaId) {
+    const QString resolved = Personas::resolve(personaId).id;
+    if (config_.ui.persona == resolved) return;
+    config_.ui.persona = resolved;
+    persist();
+    emit personaChanged(resolved);
+    emit configChanged(config_);
 }
 
 QString AppController::providerName() const {
@@ -326,11 +475,103 @@ void AppController::refreshModels() {
     });
 }
 
+quint64 AppController::submitLive(const QString &text, const QString &source,
+                                  const QList<ImageAttachment> &liveFrames, const QString &frameContext) {
+    const QString prompt = text.trimmed();
+    if (prompt.isEmpty()) return 0;
+    refreshAppContext();
+
+    QString why;
+    bool needsAccount = false;
+    if (!canUseModel(false, &why, &needsAccount)) {
+        emit userMessageAccepted(prompt, source, {});
+        acknowledge(why, source, true);
+        if (needsAccount) emit accountRequired(why);
+        return 0;
+    }
+
+    TaskRequest request;
+    request.text = prompt;
+    request.source = source.isEmpty() ? u"live-text"_s : source;
+    request.images = liveFrames;
+    if (!frameContext.isEmpty()) {
+        request.modelText = prompt + u"\n\n"_s + frameContext;
+    }
+    request.role = AgentRole::Screen;
+    request.liveSession = true;
+    request.hardcore = hardcore_ && hardcore_->isSwitchOn();
+
+    // If the currently selected model is known text-only/blind (e.g. nexa-max-cyber), automatically
+    // route Live turns to a vision-capable model on the same provider (e.g. nexa-fast) when available.
+    if (const ProviderConfig *active = config_.active()) {
+        const QString cur = currentModel();
+        const bool knownBlind = blindModels_.contains(cur) || cur == u"nexa-max-cyber"_s;
+        if (knownBlind) {
+            QString fallbackVision;
+            if (provider_) {
+                for (const QString &m : provider_->imageModels()) {
+                    if (!blindModels_.contains(m) && m != cur) {
+                        fallbackVision = m;
+                        break;
+                    }
+                }
+            }
+            if (fallbackVision.isEmpty() && ProviderRegistry::isNexaManaged(*active)
+                && !blindModels_.contains(u"nexa-fast"_s)
+                && (models_.isEmpty() || models_.contains(u"nexa-fast"_s))) {
+                fallbackVision = u"nexa-fast"_s;
+            }
+            if (!fallbackVision.isEmpty()) {
+                request.model = ModelChoice{active->id, fallbackVision};
+                emit replyNotice(tr("Using %1 for Live Mode (%2 cannot see images).").arg(fallbackVision, cur));
+            }
+        }
+    }
+
+    const QString channel = u"live"_s;
+    if (const auto head = heads_.constFind(channel); head != heads_.cend() && mission_->task(*head)) {
+        request.continues = *head;
+    }
+    const quint64 id = mission_->add(request);
+    heads_.insert(channel, id);
+    return id;
+}
+
+void AppController::resetLiveConversation() {
+    heads_.remove(u"live"_s);
+}
+
 quint64 AppController::submit(const QString &text, const QString &source, const QList<PreparedAttachment> &attachments) {
     QString prompt = text.trimmed();
     if (prompt.isEmpty() && attachments.isEmpty()) return 0;
     if (prompt.isEmpty()) prompt = tr("Look at what I attached.");
     refreshAppContext();
+
+    // Compound voice/text preemption ("ruko, chrome kholo", "stop and minimize terminal", "no, open X instead"):
+    // stop the currently active task + speech immediately and dispatch the replacement command cleanly.
+    if (attachments.isEmpty()) {
+        if (const VoiceControlResult vc = LiveVoiceControl::parse(prompt);
+            vc.kind == VoiceControlKind::PreemptAndRun && !vc.newCommand.isEmpty()) {
+            const IntentMatch stopMatch{.control = Control::StopTask};
+            if (hardcoreHolds() && endsHardcoreWork(stopMatch) && !mayEndHardcore(source)) {
+                emit userMessageAccepted(prompt, source, {});
+                qCInfo(lcApp).noquote() << "hardcore: refused to preempt the work from" << source;
+                acknowledge(ownerVoiceReady()
+                                ? tr("While hardcore mode works, only Nexa Phone, the web remote or your own voice can end it.")
+                                : tr("While hardcore mode works, only Nexa Phone or the web remote can end it (or your own "
+                                     "voice, once it is enrolled in Settings → Voice → My voice)."),
+                            source);
+                return 0;
+            }
+            if (services_.voice) services_.voice->stopSpeaking();
+            if (shown_ && isRunning(*shown_)) {
+                mission_->stop(*shown_);
+            } else if (const auto newest = mission_->newestRunning(); newest.has_value()) {
+                mission_->stop(*newest);
+            }
+            return submit(vc.newCommand, source);
+        }
+    }
 
     // Files go to the model: the fast path's phrases are about the PC, not about what was attached.
     const std::optional<IntentMatch> match = attachments.isEmpty() ? services_.router->route(prompt) : std::nullopt;
@@ -368,24 +609,168 @@ quint64 AppController::submit(const QString &text, const QString &source, const 
     if (const auto head = heads_.constFind(channelOf(source)); head != heads_.cend() && mission_->task(*head)) {
         request.continues = *head;
     }
+    const auto dispatchRequest = [this, prompt, source](TaskRequest req) -> quint64 {
+        if (!req.continues) {
+            if (const auto head = heads_.constFind(channelOf(source)); head != heads_.cend() && mission_->task(*head)) {
+                req.continues = *head;
+            }
+        }
+        const quint64 id = mission_->add(req);
+        heads_.insert(channelOf(source), id);
+        // Asked from the phone: whoever is at the PC hears that it arrived (Settings → Remote).
+        if (source.startsWith(u"phone"_s) && config_.remote.announceMessages) {
+            emit phoneMessageReceived(prompt);
+            const QString sentence = tr("Message received from your phone: %1.").arg(titleFor(prompt));
+            if (config_.voice.speakReplies == u"never"_s) {
+                emit announced(sentence);       // said nowhere but the chat and the tray
+            } else {
+                announce(sentence);
+            }
+        }
+        return id;
+    };
+
+    const auto isBrowserOpen = [this](const IntentMatch &step) {
+        if (step.toolName != u"open_app"_s) return false;
+        QString appQuery = step.arguments.value(u"name"_s).toString().trimmed();
+        if (appQuery.isEmpty()) appQuery = step.arguments.value(u"app"_s).toString().trimmed();
+        if (services_.claimsBrowserApp) return services_.claimsBrowserApp(appQuery);
+        return services_.tools
+               && (services_.tools->find(u"browser_open"_s) != nullptr || services_.tools->contains(u"browser_snapshot"_s))
+               && isKnownChromiumQuery(appQuery);
+    };
+    const auto hasBrowserTools = [this]() {
+        return services_.tools
+               && (services_.tools->find(u"browser_open"_s) != nullptr || services_.tools->contains(u"browser_snapshot"_s)
+                   || services_.tools->contains(u"browser_navigate"_s));
+    };
+    const auto makeBrowserStep = [this](const IntentMatch &openAppStep, const QString &url) -> PipelineStep {
+        if (services_.tools && services_.tools->find(u"browser_open"_s) != nullptr) {
+            QJsonObject args;
+            if (!url.isEmpty()) args.insert(u"url"_s, url);
+            return PipelineStep{.primary = IntentMatch{.toolName = u"browser_open"_s, .arguments = args},
+                                .fallback = openAppStep};
+        }
+        if (!url.isEmpty() && services_.tools && services_.tools->contains(u"browser_navigate"_s)) {
+            return PipelineStep{.primary = IntentMatch{.toolName = u"browser_navigate"_s, .arguments = {{u"url"_s, url}}},
+                                .fallback = openAppStep};
+        }
+        if (services_.tools && services_.tools->contains(u"browser_snapshot"_s)) {
+            return PipelineStep{.primary = IntentMatch{.toolName = u"browser_snapshot"_s}, .fallback = openAppStep};
+        }
+        return PipelineStep{.primary = openAppStep};
+    };
+
     if (match && match->shareScreen) {
         setScreenShared(*match->shareScreen);
         request.answer = screenShared_ ? tr("Your screen is shared: I will look at it when a request needs that.")
                                        : tr("Screen sharing is off: I will work through commands and tools without "
                                             "looking at your screen.");
+    } else if (match && match->shareCamera) {
+        setCameraShared(*match->shareCamera);
+        request.answer = cameraShared_ ? tr("Your camera is shared: I may take single on-demand snapshots when a "
+                                            "request needs visual context.")
+                                       : tr("Camera sharing is off: camera_snapshot is withheld and the camera stays closed.");
     } else if (match) {
-        request.fastPath = match;
-        // A command asked for while the user is in a terminal Nexa opened is typed into that terminal, where they can
-        // see it run, instead of running out of sight.
-        if (services_.context) {
-            const QString command = match->arguments.value(u"command"_s).toString();
-            const bool destructive = !PolicyEngine::destructiveReason(command).isEmpty();
-            if (const std::optional<IntentMatch> typed =
-                    services_.context->redirect(*match, situation(source), destructive)) {
-                services_.context->touch();
-                request.fastPath = typed;
-                request.shownFirst = tr("Into %1: `%2`").arg(services_.context->app().name, command.trimmed());
+        if (isBrowserOpen(*match)) {
+            if (hasBrowserTools()) {
+                emit statusChanged(tr("Opening Chrome & capturing page via Playwright…"), false);
+                request.pipeline = {makeBrowserStep(*match, {})};
+            } else if (services_.ensureBrowserReady) {
+                emit statusChanged(tr("Connecting Playwright for Chrome…"), false);
+                const QPointer<AppController> self(this);
+                auto syncId = std::make_shared<quint64>(0);
+                const IntentMatch fallbackMatch = *match;
+                services_.ensureBrowserReady(
+                    [self, request, fallbackMatch, hasBrowserTools, makeBrowserStep, dispatchRequest, syncId](bool ready) mutable {
+                        if (!self) return;
+                        if (ready && hasBrowserTools()) {
+                            emit self->statusChanged(tr("Opening Chrome & capturing page via Playwright…"), false);
+                            request.pipeline = {makeBrowserStep(fallbackMatch, {})};
+                        } else {
+                            request.fastPath = fallbackMatch;
+                        }
+                        *syncId = dispatchRequest(std::move(request));
+                    });
+                return *syncId;
+            } else {
+                request.fastPath = match;
             }
+        } else {
+            request.fastPath = match;
+            // A command asked for while the user is in a terminal Nexa opened is typed into that terminal, where they can
+            // see it run, instead of running out of sight.
+            if (services_.context) {
+                const QString command = match->arguments.value(u"command"_s).toString();
+                const bool destructive = !PolicyEngine::destructiveReason(command).isEmpty();
+                if (const std::optional<IntentMatch> typed =
+                        services_.context->redirect(*match, situation(source), destructive)) {
+                    services_.context->touch();
+                    request.fastPath = typed;
+                    request.shownFirst = tr("Into %1: `%2`").arg(services_.context->app().name, command.trimmed());
+                }
+            }
+        }
+    } else if (const std::optional<CompoundIntent> compound =
+                   attachments.isEmpty() ? services_.router->routeCompound(prompt) : std::nullopt) {
+        if (compound->agentTail.isEmpty()) {
+            // Pure multi-step fast-path (0 LLM calls).
+            for (const IntentMatch &step : compound->steps) {
+                if (isBrowserOpen(step) && hasBrowserTools()) {
+                    request.pipeline.append(makeBrowserStep(step, {}));
+                } else {
+                    request.pipeline.append(PipelineStep{.primary = step});
+                }
+            }
+        } else {
+            QString why;
+            bool needsAccount = false;
+            if (!canUseModel(false, &why, &needsAccount)) {
+                emit userMessageAccepted(prompt, source, request.attachments);
+                acknowledge(why, source, true);
+                if (needsAccount) emit accountRequired(why);
+                return 0;
+            }
+            const bool hasBrowserOpen = std::any_of(compound->steps.cbegin(), compound->steps.cend(), isBrowserOpen);
+            const auto buildSteps = [this, compound, isBrowserOpen, makeBrowserStep](bool usePlaywright) {
+                QList<PipelineStep> built;
+                const QString url = extractExplicitUrl(compound->agentTail);
+                bool addedBrowserStep = false;
+                for (const IntentMatch &step : compound->steps) {
+                    if (usePlaywright && isBrowserOpen(step) && !addedBrowserStep) {
+                        addedBrowserStep = true;
+                        built.append(makeBrowserStep(step, url));
+                    } else {
+                        built.append(PipelineStep{.primary = step});
+                    }
+                }
+                if (usePlaywright && addedBrowserStep && services_.tools
+                    && services_.tools->find(u"browser_take_screenshot"_s) != nullptr
+                    && wantsVisualCapture(compound->agentTail)) {
+                    built.append(PipelineStep{.primary = IntentMatch{.toolName = u"browser_take_screenshot"_s}});
+                }
+                return built;
+            };
+            const bool browserToolsReady = hasBrowserTools();
+            request.pipelineAgentTail = compound->agentTail;
+            if (hasBrowserOpen && !browserToolsReady && services_.ensureBrowserReady) {
+                emit statusChanged(tr("Connecting Playwright for Chrome…"), false);
+                const QPointer<AppController> self(this);
+                auto syncId = std::make_shared<quint64>(0);
+                services_.ensureBrowserReady(
+                    [self, request, buildSteps, hasBrowserTools, dispatchRequest, syncId](bool ready) mutable {
+                        if (!self) return;
+                        const bool hasTools = ready && hasBrowserTools();
+                        if (hasTools) emit self->statusChanged(tr("Opening Chrome & capturing page via Playwright…"), false);
+                        request.pipeline = buildSteps(hasTools);
+                        *syncId = dispatchRequest(std::move(request));
+                    });
+                return *syncId;
+            }
+            if (hasBrowserOpen && browserToolsReady) {
+                emit statusChanged(tr("Opening Chrome & capturing page via Playwright…"), false);
+            }
+            request.pipeline = buildSteps(hasBrowserOpen && browserToolsReady);
         }
     } else {
         QString why;
@@ -398,19 +783,7 @@ quint64 AppController::submit(const QString &text, const QString &source, const 
             return 0;
         }
     }
-    const quint64 id = mission_->add(request);
-    heads_.insert(channelOf(source), id);
-    // Asked from the phone: whoever is at the PC hears that it arrived (Settings → Remote).
-    if (source.startsWith(u"phone"_s) && config_.remote.announceMessages) {
-        emit phoneMessageReceived(prompt);
-        const QString sentence = tr("Message received from your phone: %1.").arg(titleFor(prompt));
-        if (config_.voice.speakReplies == u"never"_s) {
-            emit announced(sentence);       // said nowhere but the chat and the tray
-        } else {
-            announce(sentence);
-        }
-    }
-    return id;
+    return dispatchRequest(std::move(request));
 }
 
 quint64 AppController::submitVoice(const QString &text, bool fromOwner) {
@@ -479,7 +852,8 @@ QList<quint64> AppController::addTasks(const QStringList &lines, const std::opti
         request.hardcore = hardcore || (hardcore_ && hardcore_->isSwitchOn());
         if (!model) {
             if (const std::optional<IntentMatch> match = services_.router->route(text); match && !match->panic
-                                                                                      && !match->shareScreen) {
+                                                                                      && !match->shareScreen
+                                                                                      && !match->shareCamera) {
                 request.fastPath = match;
             }
         }
@@ -491,6 +865,8 @@ QList<quint64> AppController::addTasks(const QStringList &lines, const std::opti
 bool AppController::handlesControl(const IntentMatch &match) const {
     // A "yes" or a "no" with no question waiting is ordinary talk: the model's to read.
     if (match.control == Control::Approve || match.control == Control::Deny) return !mission_->approvals().isEmpty();
+    // "do it for me" switches Guide → Act only while Nexa Live is active; outside Live Mode it is ordinary chat.
+    if (match.control == Control::LiveActMode && match.target == u"act-guided"_s) return liveModeActive_;
     return match.control != Control::None;
 }
 
@@ -506,10 +882,16 @@ void AppController::carryOut(const IntentMatch &match, const QString &source) {
     case Control::StopSpeaking:
         if (services_.voice) services_.voice->stopSpeaking();
         return;
-    case Control::StopTask:
-        if (!target) return acknowledge(tr("Nothing is running."), source);
+    case Control::StopTask: {
+        const bool wasSpeaking = services_.voice && services_.voice->state() == VoiceState::Speaking;
+        if (services_.voice) services_.voice->stopSpeaking();
+        if (!target) {
+            if (wasSpeaking) return;
+            return acknowledge(tr("Nothing is running."), source);
+        }
         mission->stop(*target);
         return acknowledge(tr("Stopped %1.").arg(agentOf(*target)), source);
+    }
     case Control::PauseTask:
         if (!target) return acknowledge(tr("Nothing is running."), source);
         mission->pause(*target);
@@ -566,7 +948,95 @@ void AppController::carryOut(const IntentMatch &match, const QString &source) {
                                .arg(hardcoreWaysOut()),
                            source);
     }
+    case Control::SwitchPersona: {
+        const std::optional<PersonaSpec> chosen = Personas::find(match.target);
+        if (!chosen) {
+            QStringList names;
+            for (const PersonaSpec &spec : Personas::all()) names.append(spec.name);
+            return acknowledge(tr("Unknown persona “%1”. Available personas: %2.")
+                                   .arg(match.target, names.join(u", "_s)),
+                               source, true);
+        }
+        setPersona(chosen->id);
+        return acknowledge(tr("Persona switched to %1 — %2.").arg(chosen->name, chosen->summary), source);
     }
+    case Control::LiveModeOn:
+        emit liveModeRequested(true);
+        return acknowledge(tr("Entering Nexa Live."), source);
+    case Control::LiveModeOff:
+        emit liveModeRequested(false);
+        return acknowledge(tr("Exiting Nexa Live."), source);
+    case Control::LiveGuideMode:
+        emit liveActionModeRequested(u"guide"_s, false);
+        return acknowledge(tr("Switched to Guide mode."), source);
+    case Control::LiveActMode: {
+        const bool actGuided = match.target == u"act-guided"_s;
+        emit liveActionModeRequested(u"act"_s, actGuided);
+        return acknowledge(actGuided ? tr("Switching to Act mode.") : tr("Switched to Act mode."), source);
+    }
+    }
+}
+
+void AppController::setLiveModeActive(bool active) {
+    if (liveModeActive_ == active) return;
+    liveModeActive_ = active;
+    if (services_.policy) services_.policy->setLiveSafeguards(active && config_.live.smartSafeguards);
+    if (mission_) mission_->setLiveDesktopActive(active);
+    emit liveModeActiveChanged(active);
+}
+
+void AppController::setLiveSafeguards(bool on) {
+    if (services_.policy) services_.policy->setLiveSafeguards(on);
+}
+
+void AppController::withholdDesktopInputTools(bool withhold) {
+    guideInputWithheld_ = withhold;
+    if (!services_.tools) return;
+    const QString guideReason =
+        u"Nexa Live is in Guide mode (visual overlay annotations and speech only; desktop input tools are disabled). "
+        "Say \"act mode\" or \"do it for me\" to let Nexa act."_s;
+    for (const QLatin1StringView tool : kDesktopInputTools) {
+        if (withhold) {
+            services_.tools->withhold(tool, guideReason);
+        } else if (isScreenGatedToolName(tool) && !screenShared_) {
+            services_.tools->withhold(tool, u"the user is not sharing the screen. Work through the other tools (in the "
+                                            "browser, browser_snapshot reads the page as text); if the request cannot be "
+                                            "done without the screen, ask the user to switch Share screen on."_s);
+        } else {
+            services_.tools->offer(tool);
+        }
+    }
+}
+
+void AppController::steerActiveTask(const QString &text, const QString &source,
+                                    const QList<ImageAttachment> &liveFrames, const QString &frameContext) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return;
+    const QString payload = frameContext.isEmpty() ? trimmed : (trimmed + u"\n\n"_s + frameContext);
+    if (mission_) {
+        std::optional<TaskId> target;
+        if (liveModeActive_) {
+            if (const auto head = heads_.constFind(u"live"_s); head != heads_.cend() && isRunning(*head)) {
+                target = *head;
+            }
+        }
+        if (!target && shown_ && isRunning(*shown_)) {
+            target = shown_;
+        } else if (!target) {
+            target = mission_->newestRunning();
+        }
+        if (target && mission_->steer(*target, payload, source, liveFrames)) return;
+        // If the live task is Queued or in a fast-path step (not yet in Agent::run), stop it cleanly
+        // before launching the replacement Live turn instead of spawning a parallel non-Live task.
+        if (liveModeActive_ && target) {
+            mission_->stop(*target);
+        }
+    }
+    if (liveModeActive_) {
+        submitLive(trimmed, source, liveFrames, frameContext);
+        return;
+    }
+    submit(trimmed, source);
 }
 
 void AppController::unlockHardcore(const QString &source) {
@@ -621,7 +1091,11 @@ void AppController::sayNextAnnouncement() {
 void AppController::acknowledge(const QString &text, const QString &source, bool error) {
     emit replyNotice(text);
     emit statusChanged(text, error);
-    if (services_.voice && (source == u"voice"_s || source == u"phone-voice"_s)) services_.voice->speak(text);
+    if (services_.voice
+        && (source == u"voice"_s || source == u"phone-voice"_s || source == u"live-voice"_s
+            || source == u"live-guide-handoff"_s)) {
+        services_.voice->speak(text);
+    }
 }
 
 QString AppController::channelOf(const QString &source) {
@@ -637,7 +1111,7 @@ void AppController::onTaskAdded(quint64 id) {
         const Task *previous = mission_->task(*shown_);
         emit replyNotice(tr("%1 goes on in the background; its answer comes here when it is done.")
                              .arg(previous ? previous->agentId : tr("The task")));
-        emit replyFinished(FinishReason::Other, false);
+        emit replyFinished(FinishReason::Cancelled, false);
         detached_.insert(*shown_);
     }
     shown_ = id;
@@ -739,6 +1213,14 @@ void AppController::setScreenShared(bool shared) {
     emit screenSharingChanged(shared);
 }
 
+void AppController::setCameraShared(bool shared) {
+    if (cameraShared_ == shared) return;
+    cameraShared_ = shared;
+    applyCameraSharing();
+    qCInfo(lcApp) << "camera sharing" << (shared ? "on" : "off");
+    emit cameraSharingChanged(shared);
+}
+
 QString AppController::appContextName() const {
     return services_.context && services_.context->isActive() ? services_.context->app().name : QString();
 }
@@ -783,18 +1265,36 @@ void AppController::refreshAppContext() {
 }
 
 void AppController::applyScreenSharing() {
+    if (!services_.tools) return;
     // A picture of a page in the browser shows the screen as much as a screenshot does, and the screen read as text
     // (the screen_* tools) is the same contents in words; the browser's own text snapshot is always there.
     QList<QLatin1StringView> gated{kScreenshotTool, kBrowserScreenshotTool};
     for (const QLatin1StringView tool : kScreenTools) gated.append(tool);
     for (const QLatin1StringView tool : gated) {
         if (screenShared_) {
-            services_.tools->offer(tool);
+            if (guideInputWithheld_ && isDesktopInputToolName(tool)) {
+                services_.tools->withhold(
+                    tool, u"Nexa Live is in Guide mode (visual overlay annotations and speech only; desktop input tools "
+                          "are disabled). Say \"act mode\" or \"do it for me\" to let Nexa act."_s);
+            } else {
+                services_.tools->offer(tool);
+            }
         } else {
             services_.tools->withhold(tool, u"the user is not sharing the screen. Work through the other tools (in the "
                                             "browser, browser_snapshot reads the page as text); if the request cannot be "
                                             "done without the screen, ask the user to switch Share screen on."_s);
         }
+    }
+}
+
+void AppController::applyCameraSharing() {
+    if (!services_.tools) return;
+    if (cameraShared_) {
+        services_.tools->offer(kCameraSnapshotTool);
+    } else {
+        services_.tools->withhold(kCameraSnapshotTool,
+                                  u"the user is not sharing the camera. Ask the user to switch Share camera on "
+                                  "(beside Share screen, or say \"share my camera\") before capturing a camera frame."_s);
     }
 }
 
@@ -876,14 +1376,62 @@ void AppController::setConfirmer(ToolExecutor::Confirmer confirmer) {
 
 void AppController::reloadVoice() {
     if (services_.sherpa) services_.sherpa->load();
-    applyVoiceConfig();
+    applyVoiceConfig(true);
 }
 
-void AppController::applyVoiceConfig() {
+void AppController::refreshVoiceCredentials() {
+    VoicePipeline *voice = services_.voice;
+    if (!voice) return;
+    if (voice->state() != VoiceState::Idle) {
+        pendingVoiceTokenRefresh_ = true;
+        return;
+    }
+    pendingVoiceTokenRefresh_ = false;
+    const Config effective = runtimeConfig();
+    if (Result<std::unique_ptr<ISpeechRecognizer>> recognizer = VoiceBackends::createRecognizer(effective, services_.http);
+        recognizer) {
+        voice->setRecognizer(std::move(recognizer).value());
+    }
+    if (Result<std::unique_ptr<ITextToSpeech>> speech =
+            VoiceBackends::createTextToSpeech(effective, services_.http, services_.sherpa);
+        speech) {
+        voice->setTextToSpeech(std::move(speech).value());
+    }
+    // Keep lastVoiceKey_ synchronized so a subsequent no-op applyVoiceConfig() skips full rebuild.
+    QCryptographicHash keyHash(QCryptographicHash::Sha256);
+    keyHash.addData(QJsonDocument(effective.voice.toJson()).toJson(QJsonDocument::Compact));
+    keyHash.addData(wakeForced_ ? "1" : "0");
+    keyHash.addData(effective.activeProvider.toUtf8());
+    for (const ProviderConfig &p : effective.providers) {
+        keyHash.addData(u"\x1f%1|%2|%3|%4|%5|%6|%7"_s
+                            .arg(p.id, p.kind, p.baseUrl, p.apiKey, p.sttModel, p.ttsModel, p.ttsVoice)
+                            .toUtf8());
+    }
+    lastVoiceKey_ = keyHash.result();
+}
+
+void AppController::applyVoiceConfig(bool force) {
     VoicePipeline *voice = services_.voice;
     if (!voice) return;
     const Config effective = runtimeConfig();
     const VoiceConfig &settings = effective.voice;
+
+    // Skip rebuilding voice backends when nothing affecting recognition/TTS/wake actually changed
+    // (e.g. startup entitlement double-fire or 5-minute heartbeat), so active speech/Live sessions
+    // are never torn down mid-sentence.
+    QCryptographicHash keyHash(QCryptographicHash::Sha256);
+    keyHash.addData(QJsonDocument(settings.toJson()).toJson(QJsonDocument::Compact));
+    keyHash.addData(wakeForced_ ? "1" : "0");
+    keyHash.addData(effective.activeProvider.toUtf8());
+    for (const ProviderConfig &p : effective.providers) {
+        keyHash.addData(u"\x1f%1|%2|%3|%4|%5|%6|%7"_s
+                            .arg(p.id, p.kind, p.baseUrl, p.apiKey, p.sttModel, p.ttsModel, p.ttsVoice)
+                            .toUtf8());
+    }
+    const QByteArray voiceKey = keyHash.result();
+    if (!force && !lastVoiceKey_.isEmpty() && lastVoiceKey_ == voiceKey) return;
+    lastVoiceKey_ = voiceKey;
+
     QStringList problems;
 
     // The PC's voice, the phone app and the web remote all build from the same choice (Settings → Voice).
@@ -895,15 +1443,23 @@ void AppController::applyVoiceConfig() {
         problems.append(recognizer.error().message);
     }
 
-    // The wake word listens all the time, so it only ever uses the local recogniser.
+    // What hears speech and the name: Silero, noise reduction and the spotter when sherpa-onnx is installed.
     const bool wakeWord = settings.wakeWord || wakeForced_;
+    VoiceBackends::FrontBuild front = VoiceBackends::createListeningFront(settings, services_.sherpa, wakeWord);
+    const bool spotter = front.front && front.front->hasSpotter();
+
+    // The wake word listens all the time, so the room is only ever heard on this machine: by the spotter, and by a
+    // local recogniser (the second net) that finds the name anywhere in what is said. The second net is loaded
+    // whatever recognises the requests: the spotter's English model misses names it cannot spot ("Huzaifa"), and
+    // with recognition in the cloud nothing else would hear them. Without a local recogniser the spotter listens alone.
     std::unique_ptr<ISpeechRecognizer> wake;
     if (wakeWord) {
         Result<std::unique_ptr<ISpeechRecognizer>> local = VoiceBackends::createLocalRecognizer(settings);
         if (local) {
             wake = std::move(local).value();
-        } else {
-            problems.append(tr("The wake word needs local speech recognition: %1.").arg(local.error().message));
+        } else if (!spotter) {
+            problems.append(tr("The wake word needs the name spotter (sherpa-onnx) or local speech recognition: %1.")
+                                .arg(local.error().message));
         }
     }
     voice->setWakeRecognizer(std::move(wake));
@@ -916,8 +1472,6 @@ void AppController::applyVoiceConfig() {
         problems.append(speech.error().message);
     }
 
-    // What hears speech and the name: Silero, noise reduction and the spotter when sherpa-onnx is installed.
-    VoiceBackends::FrontBuild front = VoiceBackends::createListeningFront(settings, services_.sherpa, wakeWord);
     voice->setListeningFront(std::move(front.front));
     problems += front.problems;
 
@@ -927,9 +1481,10 @@ void AppController::applyVoiceConfig() {
                                                .bargeIn = VoicePipeline::bargeInFromString(settings.bargeIn),
                                                .wakeName = settings.wakeName,
                                                .endPauseMs = endPauseMs,
-                                               // A conversation keeps the window open longer, after every reply.
                                                .followUps = settings.followUps || settings.conversation,
-                                               .followUpMs = settings.conversation ? 20'000 : 8'000});
+                                               .followUpMs = 8'000,
+                                               // A conversation listens on, with no time limit, until "that's all".
+                                               .conversation = settings.conversation});
     if (services_.router) services_.router->setAssistantName(settings.wakeName);
     if (SpeakerGate *gate = services_.speakerGate) {
         const Result<VoiceProfile> profile = VoiceProfile::load();
@@ -1026,9 +1581,20 @@ QList<ProviderFacts> AppController::providerFacts() {
 QString AppController::systemPrompt(const QString &source, AgentRole role) {
     // The prompt names the app the user is in, whether Nexa's window has the keyboard and where the request came from,
     // which change between requests — and the skills, one of which the model may have written a moment ago.
-    if (services_.skills && config_.skills.enabled) services_.skills->refresh();
+    if (services_.skills && config_.skills.enabled) services_.skills->refreshIfChanged();
     QString prompt = basePrompt(source);
     if (role != AgentRole::General) prompt += u"\n\n"_s + roleBrief(role);
+    if (role == AgentRole::Web && services_.skills && config_.skills.enabled) {
+        for (const QString &skillName : {u"web-browsing"_s, u"browser-controller"_s}) {
+            if (const Skill *webSkill = services_.skills->find(skillName); webSkill && webSkill->enabled) {
+                if (const QString body = services_.skills->text(*webSkill); !body.isEmpty()) {
+                    prompt += u"\n\nPreloaded skill (%1 — already loaded, do not call use_skill for it):\n"_s
+                                  .arg(skillName)
+                              + body;
+                }
+            }
+        }
+    }
     prompt += u"\n\nOther tasks may be running at the same time; work on this one. For a part that another of Nexa's "
               "agents does better (the web, code, the screen, the phone), use delegate_task."_s;
     return prompt;
@@ -1036,6 +1602,14 @@ QString AppController::systemPrompt(const QString &source, AgentRole role) {
 
 int AppController::maxSteps() {
     return config_.agent.maxToolRounds;
+}
+
+bool AppController::autoContinue() {
+    return config_.agent.autoContinue;
+}
+
+int AppController::maxContinuations() {
+    return config_.agent.maxContinuations;
 }
 
 void AppController::setWakeWordForced(bool on) {
@@ -1090,6 +1664,11 @@ ProviderConfig AppController::runtimeProvider(const ProviderConfig &provider) co
         if (copy.baseUrl.isEmpty() || copy.baseUrl == u"https://nexadownloadmanager.com/api/assistant/v1"_s) {
             copy.baseUrl = services_.account->nexaAiBaseUrl();
         }
+        // Backfill managed Nexa AI voice aliases when older/edited provider entries left them blank
+        // so cloud STT & TTS never silently go dark after editing Providers.
+        if (copy.sttModel.trimmed().isEmpty()) copy.sttModel = u"nexa-transcribe"_s;
+        if (copy.ttsModel.trimmed().isEmpty()) copy.ttsModel = u"nexa-tts"_s;
+        if (copy.ttsModel == u"nexa-tts"_s && copy.ttsVoice.trimmed().isEmpty()) copy.ttsVoice = u"troy"_s;
     }
     return copy;
 }
@@ -1121,20 +1700,63 @@ ProviderConfig *AppController::activeProviderConfig() {
 }
 
 QString AppController::basePrompt(const QString &source) const {
+    const bool hasUrduVoice = !VoiceBackends::urduPiperVoice().isEmpty();
     QString prompt = config_.systemPrompt;
-    if (services_.voice) prompt += u"\n\n"_s + voicePromptParagraph(config_.voice.wakeName);
-    if (!screenShared_) {
-        prompt += u"\n\nThe user is not sharing their screen, so you cannot see it: take_screenshot and the screen_* tools "
-                  "are not available. Do what was asked through run_command, open_app and the other tools; only when a "
-                  "request truly cannot be done without the screen, say that Share screen (the button beside the input "
-                  "box) has to be switched on."_s;
-    } else {
-        prompt += u"\n\nThe user is sharing their screen with you. Call screen_snapshot to read the window in front as "
-                  "text — every element has a ref for screen_click, screen_type and screen_read, and it works whether or "
-                  "not you can see images — and take_screenshot when only a picture will do (drawings, photos, a game, or "
-                  "a window that exposes nothing)."_s;
+    prompt += u"\n\n"_s + Personas::promptSection(config_.ui.persona, config_.ui.personaNote);
+    if (services_.voice) prompt += u"\n\n"_s + voicePromptParagraph(config_.voice.wakeName, hasUrduVoice);
+    if (!liveModeActive_) {
+        if (!screenShared_) {
+            prompt += u"\n\nThe user is not sharing their screen, so you cannot see it: take_screenshot and the screen_* tools "
+                      "are not available. Do what was asked through run_command, open_app and the other tools; only when a "
+                      "request truly cannot be done without the screen, say that Share screen (the button beside the input "
+                      "box) has to be switched on."_s;
+        } else {
+            prompt += u"\n\nThe user is sharing their screen with you. Call screen_snapshot to read the window in front as "
+                      "text — every element has a ref (or can be targeted by its visible label) for screen_click, "
+                      "screen_type and screen_read, and it works whether or not you can see images — and take_screenshot "
+                      "when only a picture will do (drawings, photos, a game, or a window that exposes nothing)."_s;
+        }
     }
-    if (const QString browser = browserParagraph(); !browser.isEmpty()) prompt += u"\n\n"_s + browser;
+    if (cameraShared_) {
+        prompt += u"\n\nThe user is sharing their camera with you: camera_snapshot captures one on-demand still frame "
+                  "and closes the camera immediately. Call it only when the user's request benefits from seeing what is "
+                  "in front of the camera, and describe only objective visual details visible in the frame."_s;
+    }
+    if (liveModeActive_) {
+        const QString liveSpeechRule = hasUrduVoice
+            ? u"reply in 1-2 crisp spoken sentences in the user's language. When replying in Urdu (even if the user "
+              "speaks or writes Roman Urdu), ALWAYS write natural Urdu script (اردو) — never Roman Urdu or Hindi "
+              "Devanagari — keeping app/tech names like Chrome, Canva, or Gmail in English so the Pakistani Urdu voice "
+              "speaks clearly."_s
+            : u"reply in 1-2 crisp spoken sentences in the user's language (English or Urdu/Roman Urdu)."_s;
+        if (guideInputWithheld_) {
+            prompt += u"\n\n[Nexa Live — GUIDE Mode]\n"
+                      "A live image of the user's screen is already attached to every turn. Visually highlight the exact "
+                      "UI targets with overlay_annotate (box, arrow, callout, circle, path) using pixel coordinates from "
+                      "the attached image, and "_s + liveSpeechRule
+                      + u" NEVER click, type, or run "
+                        "shell commands to control apps; if the user says \"do it for me\", Nexa switches to Act mode automatically."_s;
+        } else {
+            prompt += u"\n\n[Nexa Live — Real-Time Desktop Control (ACT Mode)]\n"
+                      "A live image of the user's current screen is ALREADY attached to every turn, and every screen_act "
+                      "call automatically returns a fresh post-action screen image.\n"
+                      "SPEED & ACCURACY RULES:\n"
+                      "1. Act visually first with batched screen_act: combine consecutive visible steps (e.g. click chat -> "
+                      "click message input -> type/paste text -> key Return) into ONE screen_act call. For clicking multiple "
+                      "buttons/checkboxes/tabs rapidly, use op=\"multi_click\" with targets=[{x,y,label},...] (shows "
+                      "simultaneous AI cursors). For Urdu/Unicode or long messages, use "
+                      "op=\"paste\" (or op=\"type\", which auto-pastes Unicode cleanly).\n"
+                      "2. No slow detours: NEVER waste 15-20s on screen_wait_for or run pkill/which/cat/swaymsg/adb when "
+                      "the target app is already visible on the attached screen or can be opened once with open_app.\n"
+                      "3. Exact coordinates: read x, y pixel coordinates carefully off the attached image (screen_act uses "
+                      "image coordinates by default).\n"
+                      "4. Short live speech: "_s + liveSpeechRule
+                      + u" Use overlay_annotate whenever highlighting a target helps the user follow along."_s;
+        }
+    }
+    if (!liveModeActive_) {
+        if (const QString browser = browserParagraph(); !browser.isEmpty()) prompt += u"\n\n"_s + browser;
+    }
     if (services_.context) {
         const QString app = services_.context->promptSentence(situation(source));
         if (!app.isEmpty()) prompt += u"\n\n"_s + app;

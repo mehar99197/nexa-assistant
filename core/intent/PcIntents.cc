@@ -1,5 +1,8 @@
 #include "core/intent/PcIntents.h"
 
+#include "core/live/LiveVoiceControl.h"
+
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -11,10 +14,17 @@ namespace nexa {
 namespace {
 
 QRegularExpressionMatch matchWhole(const QString &pattern, const QString &text, bool caseInsensitive = false) {
-    const QRegularExpression expression(u"^(?:"_s + pattern + u")$"_s,
-                                        caseInsensitive ? QRegularExpression::CaseInsensitiveOption
-                                                        : QRegularExpression::NoPatternOption);
-    return expression.match(text);
+    thread_local QHash<QString, QRegularExpression> cache;
+    const QString key = (caseInsensitive ? u"i:"_s : u"s:"_s) + pattern;
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        QRegularExpression re(u"^(?:"_s + pattern + u")$"_s,
+                              caseInsensitive ? QRegularExpression::CaseInsensitiveOption
+                                              : QRegularExpression::NoPatternOption);
+        re.optimize();
+        it = cache.insert(key, std::move(re));
+    }
+    return it.value().match(text);
 }
 
 IntentMatch toolMatch(const QString &tool, const QJsonObject &arguments) {
@@ -36,6 +46,65 @@ std::optional<IntentMatch> ControlIntent::match(const IntentInput &input) const 
     if (everything.match(input.normalized).hasMatch()) return IntentMatch{.panic = true};
     if (talking.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::StopSpeaking};
     if (task.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::StopTask};
+
+    // Bilingual (English + Roman Urdu + Urdu Nastaliq) stop/quiet controls.
+    // Note: Pause/Resume stay with LiveModeController (in Live Mode) and MediaIntent/TaskIntent (outside Live Mode).
+    const VoiceControlResult vc = LiveVoiceControl::parse(input.raw);
+    switch (vc.kind) {
+    case VoiceControlKind::StopEverything: return IntentMatch{.panic = true};
+    case VoiceControlKind::StopSpeaking: return IntentMatch{.control = Control::StopSpeaking};
+    case VoiceControlKind::StopTask: return IntentMatch{.control = Control::StopTask};
+    case VoiceControlKind::Pause:
+    case VoiceControlKind::Resume:
+    case VoiceControlKind::PreemptAndRun:
+    case VoiceControlKind::None: break;
+    }
+
+    static const QRegularExpression personaSwitch(
+        u"^(?:(?:switch|change|set)\\s+(?:your\\s+)?(?:persona|character|personality)\\s+(?:to\\s+)?(.+)"
+        "|(?:persona|character)\\s+mode\\s+(.+)"
+        "|(?:use|activate)\\s+(?:the\\s+)?(.+?)\\s+(?:persona|character))$"_s);
+    if (const QRegularExpressionMatch m = personaSwitch.match(input.normalized); m.hasMatch()) {
+        QString target = m.captured(1);
+        if (target.isEmpty()) target = m.captured(2);
+        if (target.isEmpty()) target = m.captured(3);
+        return IntentMatch{.control = Control::SwitchPersona, .target = target.trimmed()};
+    }
+
+    // Nexa Live (Live Mode): whole-utterance control switches only so ordinary chat is never swallowed.
+    static const QRegularExpression liveOn(
+        u"^(?:(?:start|open|enter|launch|enable|activate)\\s+)?(?:nexa\\s+)?live\\s+mode(?:\\s+on)?$"
+        "|^(?:turn|switch)\\s+(?:on\\s+(?:nexa\\s+)?live\\s+mode|(?:nexa\\s+)?live\\s+mode\\s+on)$"
+        "|^(?:(?:start|open|enter|launch)\\s+)?nexa\\s+live$"_s);
+    if (liveOn.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::LiveModeOn};
+
+    static const QRegularExpression liveOff(
+        u"^(?:exit|stop|close|leave|end|quit|disable)\\s+(?:(?:nexa\\s+)?live\\s+mode|nexa\\s+live)$"
+        "|^(?:turn|switch)\\s+(?:off\\s+(?:nexa\\s+)?live\\s+mode|(?:nexa\\s+)?live\\s+mode\\s+off)$"
+        "|^(?:nexa\\s+)?live\\s+mode\\s+off$"_s);
+    if (liveOff.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::LiveModeOff};
+
+    static const QRegularExpression guideMode(
+        u"^(?:(?:switch\\s+to|enter|start|enable|use|turn\\s+on)\\s+)?(?:guide|show\\s+me)\\s+mode$"
+        "|^(?:guide|show\\s+me)\\s+mode\\s+on$"_s);
+    if (guideMode.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::LiveGuideMode};
+
+    static const QRegularExpression actMode(
+        u"^(?:(?:switch\\s+to|enter|start|enable|use|turn\\s+on)\\s+)?act\\s+mode$"
+        "|^act\\s+mode\\s+on$"_s);
+    if (actMode.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::LiveActMode};
+
+    // Match "do it for me" against `input.raw` (before IntentRouter's trailingFiller strips "for me"
+    // into bare "do it", which TaskIntent reserves for Approve).
+    QString rawNorm = input.raw.toLower().simplified();
+    while (!rawNorm.isEmpty() && QStringView(u".!?").contains(rawNorm.back())) rawNorm.chop(1);
+    rawNorm = rawNorm.trimmed();
+    static const QRegularExpression doItForMe(
+        u"^(?:(?:just|go\\s+ahead\\s+and|ok(?:ay)?,?\\s+)?do\\s+it\\s+for\\s+me)(?:\\s+(?:please|pls|now))?$"_s);
+    if (doItForMe.match(rawNorm).hasMatch()) {
+        return IntentMatch{.control = Control::LiveActMode, .target = u"act-guided"_s};
+    }
+
     return std::nullopt;
 }
 
@@ -121,6 +190,33 @@ std::optional<IntentMatch> ScreenIntent::match(const IntentInput &input) const {
     const QString &text = input.normalized;
     if (shareOn.match(text).hasMatch()) return IntentMatch{.shareScreen = true};
     if (shareOff.match(text).hasMatch()) return IntentMatch{.shareScreen = false};
+
+    static const QRegularExpression cameraOn(
+        u"^(?:(?:start|begin)\\s+)?shar(?:e|ing)\\s+(?:my|the)\\s+(?:camera|webcam)(?:\\s+with\\s+you)?$"
+        "|^(?:turn|switch)\\s+(?:on\\s+(?:camera|webcam)\\s+shar(?:e|ing)|(?:camera|webcam)\\s+shar(?:e|ing)\\s+on)$"
+        "|^(?:camera|webcam)\\s+shar(?:e|ing)\\s+on$|^share\\s+(?:camera|webcam)$"_s);
+    static const QRegularExpression cameraOff(
+        u"^(?:stop|end|quit)\\s+sharing\\s+(?:my|the)\\s+(?:camera|webcam)$|^unshare\\s+(?:my|the)\\s+(?:camera|webcam)$"
+        "|^(?:turn|switch)\\s+(?:off\\s+(?:camera|webcam)\\s+shar(?:e|ing)|(?:camera|webcam)\\s+shar(?:e|ing)\\s+off)$"
+        "|^(?:camera|webcam)\\s+shar(?:e|ing)\\s+off$|^stop\\s+(?:camera|webcam)\\s+shar(?:e|ing)$"_s);
+    static const QRegularExpression cameraDescribe(
+        u"^(?:(?:take|grab|capture)\\s+(?:a\\s+)?(?:camera|webcam)\\s+(?:photo|picture|snapshot|shot)"
+        "|(?:see|look)\\s+through\\s+(?:my|the)\\s+(?:camera|webcam)"
+        "|(?:check|describe)\\s+(?:my|the)\\s+(?:camera|webcam)(?:\\s+view)?)$"_s);
+    static const QRegularExpression cameraQuestion(
+        u"^(?:what\\s+do\\s+you\\s+see\\s+(?:on|in|through)\\s+(?:my|the)\\s+(?:camera|webcam)"
+        "|what(?:'s| is)\\s+in\\s+front\\s+of\\s+(?:my|the)\\s+(?:camera|webcam))$"_s);
+
+    if (cameraOn.match(text).hasMatch()) return IntentMatch{.shareCamera = true};
+    if (cameraOff.match(text).hasMatch()) return IntentMatch{.shareCamera = false};
+    if (cameraQuestion.match(text).hasMatch()) {
+        return IntentMatch{.toolName = u"camera_snapshot"_s, .forwardToAgent = true, .agentPrompt = input.text};
+    }
+    if (cameraDescribe.match(text).hasMatch()) {
+        return IntentMatch{.toolName = u"camera_snapshot"_s, .forwardToAgent = true,
+                           .agentPrompt = u"Describe objectively what is visible in front of my camera."_s};
+    }
+
     if (question.match(text).hasMatch()) {
         return IntentMatch{.toolName = u"take_screenshot"_s, .forwardToAgent = true, .agentPrompt = input.text,
                            .textToolName = u"screen_snapshot"_s};
@@ -147,6 +243,26 @@ std::optional<IntentMatch> AppIntent::match(const IntentInput &input) const {
         m.hasMatch()) {
         const QString name = m.captured(1);
         if (catalog_->score(name) >= kMinScore) return toolMatch(u"close_app"_s, {{u"name"_s, name}});
+    }
+    // Glued verb+app without a space ("openchrome", "launchfirefox", "closechrome"): require a strong
+    // exact/alias catalog hit (>= 0.90) so ordinary English words ("openly", "startup", "closely") never match.
+    static const QRegularExpression gluedOpen = [] {
+        QRegularExpression re(u"^(?:open|launch|start)([a-z0-9][a-z0-9._-]{2,30})$"_s);
+        re.optimize();
+        return re;
+    }();
+    if (const QRegularExpressionMatch m = gluedOpen.match(input.normalized); m.hasMatch()) {
+        const QString name = m.captured(1);
+        if (catalog_->score(name) >= 0.90) return toolMatch(u"open_app"_s, {{u"name"_s, name}});
+    }
+    static const QRegularExpression gluedClose = [] {
+        QRegularExpression re(u"^(?:close|quit)([a-z0-9][a-z0-9._-]{2,30})$"_s);
+        re.optimize();
+        return re;
+    }();
+    if (const QRegularExpressionMatch m = gluedClose.match(input.normalized); m.hasMatch()) {
+        const QString name = m.captured(1);
+        if (catalog_->score(name) >= 0.90) return toolMatch(u"close_app"_s, {{u"name"_s, name}});
     }
     return std::nullopt;
 }
@@ -219,8 +335,8 @@ std::optional<IntentMatch> InputIntent::match(const IntentInput &input) const {
     }
     if (QRegularExpressionMatch m = matchWhole(u"(?:press|hit)\\s+(?:the\\s+)?(.+?)(?:\\s+keys?)?"_s, input.normalized);
         m.hasMatch()) {
-        const QStringList keys = m.captured(1).split(QRegularExpression(u"\\s*\\+\\s*|\\s+"_s),
-                                                     Qt::SkipEmptyParts);
+        static const QRegularExpression keySep(u"\\s*\\+\\s*|\\s+"_s);
+        const QStringList keys = m.captured(1).split(keySep, Qt::SkipEmptyParts);
         if (keys.isEmpty() || keys.size() > 5) return std::nullopt;
         // One chord, written the way press_keys takes it.
         IntentMatch match = toolMatch(u"press_keys"_s, {{u"keys"_s, keys.join(u'+')}});

@@ -100,13 +100,17 @@ TEST_CASE("Recognition without any usable provider says what is missing") {
 TEST_CASE("A model's voices, and which models hear or speak") {
     CHECK(CloudVoices::voicesFor(u"canopylabs/orpheus-v1-english"_s)
           == QStringList{u"autumn"_s, u"diana"_s, u"hannah"_s, u"austin"_s, u"daniel"_s, u"troy"_s});
+    CHECK(CloudVoices::voicesFor(u"nexa-tts"_s)
+          == QStringList{u"autumn"_s, u"diana"_s, u"hannah"_s, u"austin"_s, u"daniel"_s, u"troy"_s});
     CHECK(CloudVoices::voicesFor(u"tts-1"_s).size() == 10);
     CHECK(CloudVoices::voicesFor(u"tts-1"_s).contains(u"alloy"_s));
     CHECK(CloudVoices::voicesFor(u"qwen/qwen3.8-27b"_s).isEmpty());
     CHECK(CloudVoices::isRecognitionModel(u"whisper-large-v3"_s));
     CHECK(CloudVoices::isRecognitionModel(u"gpt-4o-mini-transcribe"_s));
+    CHECK(CloudVoices::isRecognitionModel(u"nexa-transcribe"_s));
     CHECK_FALSE(CloudVoices::isRecognitionModel(u"qwen/qwen3.8-27b"_s));
     CHECK(CloudVoices::isSpeechModel(u"canopylabs/orpheus-v1-english"_s));
+    CHECK(CloudVoices::isSpeechModel(u"nexa-tts"_s));
     CHECK(CloudVoices::isSpeechModel(u"tts-1-hd"_s));
     CHECK_FALSE(CloudVoices::isSpeechModel(u"whisper-large-v3"_s));
 }

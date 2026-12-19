@@ -4,6 +4,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 
 #include <functional>
@@ -36,6 +37,38 @@ public:
     // button: 1 left, 2 right, 3 middle. count 2 is a double click.
     virtual void mouseClick(int button, int count, Done done) = 0;
     virtual void mouseScroll(int dx, int dy, Done done) = 0;
+    // Drags the pointer from (fromX, fromY) to (toX, toY) in the same pixel space as mouseMoveAbs
+    // while holding `button` (1 left, 2 right, 3 middle). Concrete backends override with native
+    // press → move → release; minimal test fakes inherit a move-and-click fallback.
+    virtual void mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight, int button,
+                           Done done) {
+        const QPointer<IInputBackend> self(this);
+        mouseMoveAbs(fromX, fromY, screenWidth, screenHeight,
+                     [self, toX, toY, screenWidth, screenHeight, button,
+                      done = std::move(done)](Result<QString> moved) mutable {
+                         if (!moved) {
+                             done(moved.error());
+                             return;
+                         }
+                         if (!self) {
+                             done(Error{ErrorCode::Cancelled, QStringLiteral("Input backend closed during drag.")});
+                             return;
+                         }
+                         self->mouseMoveAbs(toX, toY, screenWidth, screenHeight,
+                                            [self, button, done = std::move(done)](Result<QString> arrived) mutable {
+                                                if (!arrived) {
+                                                    done(arrived.error());
+                                                    return;
+                                                }
+                                                if (!self) {
+                                                    done(Error{ErrorCode::Cancelled,
+                                                               QStringLiteral("Input backend closed during drag.")});
+                                                    return;
+                                                }
+                                                self->mouseClick(button, 1, std::move(done));
+                                            });
+                     });
+    }
 };
 
 } // namespace nexa

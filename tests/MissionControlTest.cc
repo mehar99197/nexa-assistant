@@ -290,3 +290,43 @@ TEST_CASE("A switch flipped is answered as a task of its own, with no tool and n
     CHECK(board.env.created.size() == 1);       // no provider made for it
     board.mission->stop(busy);
 }
+
+TEST_CASE("MissionControl desktop exclusivity queues competing Screen tasks while Live Mode owns the desktop") {
+    Board board(4);
+    board.env.scripts = {{}, {}, {Reply{u"screen ran after live"_s, {}, {}}}};
+
+    board.mission->setLiveDesktopActive(true);
+    CHECK(board.mission->isLiveDesktopActive());
+
+    // Live-sourced Screen task runs immediately.
+    TaskRequest liveReq;
+    liveReq.text = u"click the submit button on my screen"_s;
+    liveReq.source = u"live-voice"_s;
+    liveReq.role = AgentRole::Screen;
+    const TaskId liveTask = board.mission->add(liveReq);
+    CHECK(board.state(liveTask) == TaskState::Running);
+
+    // Non-GUI background task (Code) runs concurrently without waiting.
+    TaskRequest codeReq;
+    codeReq.text = u"refactor the parser code"_s;
+    codeReq.source = u"gui"_s;
+    codeReq.role = AgentRole::Code;
+    const TaskId codeTask = board.mission->add(codeReq);
+    CHECK(board.state(codeTask) == TaskState::Running);
+
+    // Competing non-live Screen task stays queued while Live Mode owns the desktop.
+    TaskRequest otherScreen;
+    otherScreen.text = u"take a screenshot of my screen"_s;
+    otherScreen.source = u"phone"_s;
+    otherScreen.role = AgentRole::Screen;
+    const TaskId blocked = board.mission->add(otherScreen);
+    CHECK(board.state(blocked) == TaskState::Queued);
+    CHECK(board.mission->queue().contains(blocked));
+
+    // Yielding Live desktop immediately drains and runs the queued Screen task.
+    board.mission->setLiveDesktopActive(false);
+    REQUIRE(board.waitFor(blocked, TaskState::Done));
+    CHECK(board.mission->transcript(blocked)->lastReply() == u"screen ran after live"_s);
+
+    board.mission->stopAll();
+}

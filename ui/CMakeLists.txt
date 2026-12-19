@@ -13,6 +13,8 @@ qt_add_library(nexa_ui STATIC
     NexaIcons.h NexaIcons.cc
     NexaTheme.h NexaTheme.cc
     NexaThemes.h NexaThemes.cc
+    OverlayPainter.h OverlayPainter.cc
+    OverlayScene.h OverlayScene.cc
     Sparkline.h Sparkline.cc
 )
 

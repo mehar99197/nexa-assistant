@@ -686,3 +686,105 @@ TEST_CASE("Tool result summaries skip leading markdown headers in both error and
     REQUIRE(errMsg != messages.cend());
     CHECK(errMsg->text.contains(u"### Error\nTypeError:"_s));
 }
+
+TEST_CASE("Agent auto-recovers when a smaller model stops mid-task or writes broken tool markup") {
+    Fixture f;
+    f.provider.nativeTools = false;
+    f.provider.script = {
+        // Step 1: smaller model announces an action and stops without calling any tool.
+        {u"Let me check the echo tool now:"_s, {}, {}},
+        // Step 2: after auto-continuation, smaller model emits malformed <tool_call> JSON.
+        {u"<tool_call>{\"name\": \"echo\", \"arguments\": {\"msg\": \"broken\"</tool_call>"_s, {}, {}},
+        // Step 3: repaired tool call succeeds.
+        {u"<tool_call>{\"name\": \"echo\", \"arguments\": {\"msg\": \"recovered\"}}</tool_call>"_s, {}, {}},
+        // Step 4: genuine completion summary.
+        {u"Done: echoed recovered."_s, {}, {}},
+    };
+    QStringList shown;
+    QObject::connect(&f.agent, &Agent::textDelta, [&shown](const QString &delta) { shown.append(delta); });
+    f.agent.run(&f.provider, &f.conversation, u"small-model"_s, u"gui"_s);
+    REQUIRE(f.waitDone());
+    CHECK(f.finish == FinishReason::Stop);
+    CHECK(f.toolRuns == QStringList{u"echo:ok"_s});
+    const QString visible = shown.join(QString());
+    CHECK_FALSE(visible.contains(u"<tool_call>"_s));
+    CHECK(visible.contains(u"Done: echoed recovered."_s));
+}
+
+TEST_CASE("Agent::steer injects live user guidance before the next model step without cancelling") {
+    Fixture f;
+    f.provider.script = {
+        {{}, {call(u"c1"_s, u"slow"_s, u"{}"_s)}, {}},
+        {u"Adjusted to dark mode as requested."_s, {}, {}},
+    };
+    f.agent.run(&f.provider, &f.conversation, u"m"_s, u"live-text"_s);
+    REQUIRE(QTest::qWaitFor([&f] { return bool(f.pendingSlow); }, kWaitMs));
+
+    CHECK_FALSE(f.agent.hasPendingSteering());
+    f.agent.steer(u"Use dark mode instead"_s, u"live-voice"_s);
+    CHECK(f.agent.hasPendingSteering());
+    CHECK(f.agent.isRunning());
+
+    std::exchange(f.pendingSlow, nullptr)(ToolResult{u"slow ok"_s, {}});
+    REQUIRE(f.waitDone());
+    CHECK(f.finish == FinishReason::Stop);
+    CHECK_FALSE(f.agent.hasPendingSteering());
+    REQUIRE(f.provider.requests.size() == 2);
+    const ChatMessage &injected = f.provider.requests[1].messages.last();
+    CHECK(injected.role == Role::User);
+    CHECK(injected.text.contains(u"Use dark mode instead"_s));
+}
+
+TEST_CASE("Agent::steer cancels an in-flight model stream immediately and replans with fresh frame", "[live][agent]") {
+    Fixture f;
+    // Step 1 hangs indefinitely (empty script entry) until interrupted by live steering.
+    f.provider.script = {};
+    f.agent.run(&f.provider, &f.conversation, u"m"_s, u"live-voice"_s);
+    REQUIRE(QTest::qWaitFor([&f] { return f.provider.lastStream != nullptr; }, kWaitMs));
+    auto firstStream = f.provider.streams.first();
+
+    // Queue the reply for the replanned step, then steer mid-stream with a fresh screen frame.
+    f.provider.script = {
+        {u"Switched immediately to Chrome."_s, {}, {}},
+    };
+    const QList<ImageAttachment> freshFrame{{QByteArray("jpeg2"), u"image/jpeg"_s}};
+    f.agent.steer(u"Actually open Chrome"_s, u"live-voice"_s, freshFrame);
+
+    CHECK(firstStream->aborted);
+    REQUIRE(f.waitDone());
+    CHECK(f.finish == FinishReason::Stop);
+    REQUIRE(f.provider.requests.size() == 2);
+    const ChatMessage &steeredMsg = f.provider.requests[1].messages.last();
+    CHECK(steeredMsg.role == Role::User);
+    CHECK(steeredMsg.text.contains(u"Actually open Chrome"_s));
+    REQUIRE(steeredMsg.images.size() == 1);
+    CHECK(steeredMsg.images.first().data == QByteArray("jpeg2"));
+}
+
+TEST_CASE("Agent::steer skips remaining queued tool calls mid-batch and replans immediately", "[live][agent]") {
+    Fixture f;
+    f.provider.script = {
+        // LLM planned two tools in one batch: slow, then echo.
+        {{}, {call(u"c1"_s, u"slow"_s, u"{}"_s), call(u"c2"_s, u"echo"_s, u"{\"text\":\"stale\"}"_s)}, {}},
+        {u"Skipped stale step and pivoted."_s, {}, {}},
+    };
+    f.agent.run(&f.provider, &f.conversation, u"m"_s, u"live-voice"_s);
+    REQUIRE(QTest::qWaitFor([&f] { return bool(f.pendingSlow); }, kWaitMs));
+
+    // User interrupts while `slow` is still running: `echo` must NOT execute.
+    f.agent.steer(u"Minimize terminal instead"_s, u"live-voice"_s);
+    std::exchange(f.pendingSlow, nullptr)(ToolResult{u"slow finished"_s, {}});
+
+    REQUIRE(f.waitDone());
+    CHECK(f.finish == FinishReason::Stop);
+    CHECK_FALSE(f.toolRuns.contains(u"echo:stale"_s));
+    REQUIRE(f.provider.requests.size() == 2);
+    // Ensure skipped call c2 received a paired tool result so API message invariants hold.
+    bool foundSkippedResult = false;
+    for (const ChatMessage &msg : f.provider.requests[1].messages) {
+        if (msg.role == Role::Tool && msg.toolCallId == u"c2"_s && msg.text.contains(u"Skipped"_s)) {
+            foundSkippedResult = true;
+        }
+    }
+    CHECK(foundSkippedResult);
+}

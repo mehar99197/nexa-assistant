@@ -30,7 +30,10 @@ bool isFinished(TaskState state) {
 }
 
 QString markedForModel(const QString &text, const QString &source) {
-    return source == u"voice"_s || source == u"phone-voice"_s ? u"[voice] "_s + text : text;
+    return (source == u"voice"_s || source == u"phone-voice"_s || source == u"live-voice"_s
+            || source == u"live-guide-handoff"_s)
+               ? u"[voice] "_s + text
+               : text;
 }
 
 QString titleFor(const QString &text) {

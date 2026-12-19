@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.22)
 #   on the same machine (`./build/android/nexa-phone`);
 # - on its own with the Qt for Android kit, for the APK (README → "The phone app"):
 #     cmake -S android -B build-android -DCMAKE_TOOLCHAIN_FILE=…/android_arm64_v8a/lib/cmake/Qt6/qt.toolchain.cmake …
-project(NexaPhone VERSION 1.0.2 LANGUAGES CXX)
+project(NexaPhone VERSION 1.7.0 LANGUAGES CXX)
 
 set(NEXA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(NEXA_PHONE_STANDALONE OFF)
@@ -22,8 +22,10 @@ endif()
 add_library(nexa_phone_ui STATIC
     ChatPage.h ChatPage.cc
     LaunchIntent.h LaunchIntent.cc
+    LivePage.h LivePage.cc
     MessageDelegate.h MessageDelegate.cc
     PairPage.h PairPage.cc
+    PhoneLiveController.h PhoneLiveController.cc
     PhoneSettings.h PhoneSettings.cc
     PhoneWindow.h PhoneWindow.cc
     Recorder.h Recorder.cc
@@ -35,15 +37,24 @@ target_link_libraries(nexa_phone_ui PUBLIC
 )
 if(NEXA_PHONE_STANDALONE)
     # Shared with the PC side, so the two ends cannot drift: the wire format and the client, Nexa's
-    # WAV decoder for the spoken reply, its audio converter for the microphone, and the look — the
-    # Nexa core, the theme and the icons (ui/), which depend on Qt Widgets alone.
+    # WAV decoder for the spoken reply, its audio converter for the microphone, the shared Nexa Live
+    # Gemini WebSocket + 24 kHz streaming player + bilingual voice controls, and the look (ui/).
     target_sources(nexa_phone_ui PRIVATE
         "${NEXA_ROOT}/core/Logging.h" "${NEXA_ROOT}/core/Logging.cc"
+        "${NEXA_ROOT}/core/agent/Persona.h" "${NEXA_ROOT}/core/agent/Persona.cc"
+        "${NEXA_ROOT}/core/ai/ChatRequest.h" "${NEXA_ROOT}/core/ai/ChatRequest.cc"
+        "${NEXA_ROOT}/core/ai/GeminiLiveProtocol.h" "${NEXA_ROOT}/core/ai/GeminiLiveProtocol.cc"
+        "${NEXA_ROOT}/core/ai/GeminiLiveSession.h" "${NEXA_ROOT}/core/ai/GeminiLiveSession.cc"
+        "${NEXA_ROOT}/core/ai/ILiveSession.h"
+        "${NEXA_ROOT}/core/live/LiveSessionState.h" "${NEXA_ROOT}/core/live/LiveSessionState.cc"
+        "${NEXA_ROOT}/core/live/LiveVoiceControl.h" "${NEXA_ROOT}/core/live/LiveVoiceControl.cc"
+        "${NEXA_ROOT}/core/tools/ToolSpec.h" "${NEXA_ROOT}/core/tools/ToolSpec.cc"
         "${NEXA_ROOT}/remote/RemoteClient.h" "${NEXA_ROOT}/remote/RemoteClient.cc"
         "${NEXA_ROOT}/remote/RemoteProtocol.h" "${NEXA_ROOT}/remote/RemoteProtocol.cc"
         "${NEXA_ROOT}/remote/RemoteRoutes.h" "${NEXA_ROOT}/remote/RemoteRoutes.cc"
         "${NEXA_ROOT}/voice/Wav.h" "${NEXA_ROOT}/voice/Wav.cc"
         "${NEXA_ROOT}/voice/capture/AudioConverter.h" "${NEXA_ROOT}/voice/capture/AudioConverter.cc"
+        "${NEXA_ROOT}/voice/tts/LiveAudioPlayer.h" "${NEXA_ROOT}/voice/tts/LiveAudioPlayer.cc"
         "${NEXA_ROOT}/ui/ElidedLabel.h" "${NEXA_ROOT}/ui/ElidedLabel.cc"
         "${NEXA_ROOT}/ui/NexaCorePainter.h" "${NEXA_ROOT}/ui/NexaCorePainter.cc"
         "${NEXA_ROOT}/ui/NexaCoreSpec.h" "${NEXA_ROOT}/ui/NexaCoreSpec.cc"
@@ -72,20 +83,28 @@ if(NOT NEXA_PHONE_STANDALONE)
 endif()
 
 if(ANDROID)
+    # Qt 6.10+ Android templates pull androidx.core 1.17 which requires API 36; Qt 6.8 builds cleanly on API 35.
+    if(Qt6_VERSION VERSION_GREATER_EQUAL "6.10.0")
+        set(_nexa_android_target_sdk 36)
+    else()
+        set(_nexa_android_target_sdk 35)
+    endif()
     set_target_properties(nexa-phone PROPERTIES
         QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/manifest"
         QT_ANDROID_PACKAGE_NAME "org.nexa.phone"
         QT_ANDROID_APP_NAME "Nexa"
         QT_ANDROID_APP_ICON "@drawable/icon"
         QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
-        QT_ANDROID_VERSION_CODE 4
+        QT_ANDROID_VERSION_CODE 170
         QT_ANDROID_MIN_SDK_VERSION 28
-        # Qt 6.11's Android template brings androidx.core 1.17, which needs API 36 to compile against.
-        QT_ANDROID_TARGET_SDK_VERSION 36
+        QT_ANDROID_TARGET_SDK_VERSION ${_nexa_android_target_sdk}
     )
-    # Only what it does: reach Nexa, and hear the user while Talk is held.
-    qt_add_android_permission(nexa-phone NAME android.permission.INTERNET)
-    qt_add_android_permission(nexa-phone NAME android.permission.RECORD_AUDIO)
+    # Only what it does: reach Nexa, hear the user, and optional live camera vision in Direct Phone Live.
+    if(COMMAND qt_add_android_permission)
+        qt_add_android_permission(nexa-phone NAME android.permission.INTERNET)
+        qt_add_android_permission(nexa-phone NAME android.permission.RECORD_AUDIO)
+        qt_add_android_permission(nexa-phone NAME android.permission.CAMERA)
+    endif()
 
     # TLS. Qt for Android ships its OpenSSL plugin but not OpenSSL: the APK has to carry libcrypto_3.so
     # and libssl_3.so for the ABI, which the plugin loads by exactly those names. Without them the app

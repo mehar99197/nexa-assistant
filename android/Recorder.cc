@@ -44,6 +44,14 @@ Recorder::~Recorder() {
 }
 
 void Recorder::start() {
+    startInternal(false);
+}
+
+void Recorder::startStreaming() {
+    startInternal(true);
+}
+
+void Recorder::startInternal(bool stream) {
     if (source_) return;
     const QAudioDevice input = QMediaDevices::defaultAudioInput();
     if (input.isNull()) {
@@ -58,6 +66,7 @@ void Recorder::start() {
     converter_ = std::make_unique<AudioConverter>(format);
     source_ = std::make_unique<QAudioSource>(input, format);
     pcm_.clear();
+    streaming_ = stream;
     stopOnSilence_ = false;
     heardSpeech_ = false;
     lastSpeechMs_ = 0;
@@ -66,6 +75,7 @@ void Recorder::start() {
     if (!device_ || source_->error() != QAudio::NoError) {
         source_.reset();
         converter_.reset();
+        streaming_ = false;
         emit failed(tr("The microphone could not be opened."));
         return;
     }
@@ -87,9 +97,14 @@ void Recorder::setStopOnSilence(bool stop) {
 void Recorder::readMore() {
     if (!device_) return;
     const QByteArray chunk = converter_->convert(device_->readAll());
-    pcm_.append(chunk);
+    if (chunk.isEmpty()) return;
     const double rms = rmsOf(chunk);
     emit level(std::min(1.0, rms * 6));
+    if (streaming_) {
+        emit audioChunk(chunk);
+        return;
+    }
+    pcm_.append(chunk);
     if (rms > kSpeechRms) {
         heardSpeech_ = true;
         lastSpeechMs_ = clock_.elapsed();
@@ -109,10 +124,12 @@ void Recorder::readMore() {
 
 void Recorder::finish(bool keep) {
     if (!source_) return;
+    const bool wasStreaming = streaming_;
+    streaming_ = false;
     source_->stop();
     if (device_) {
         disconnect(device_, nullptr, this, nullptr);
-        pcm_.append(converter_->convert(device_->readAll()));
+        if (!wasStreaming) pcm_.append(converter_->convert(device_->readAll()));
         device_ = nullptr;
     }
     source_.reset();
@@ -120,7 +137,7 @@ void Recorder::finish(bool keep) {
     QByteArray pcm;
     pcm.swap(pcm_);
     if (pcm.size() > kMaxBytes) pcm.truncate(kMaxBytes);
-    const bool speech = pcm.size() >= kMinMs * AudioConverter::kOutputRate * 2 / 1000;
+    const bool speech = !wasStreaming && pcm.size() >= kMinMs * AudioConverter::kOutputRate * 2 / 1000;
     emit level(0.0);
     if (keep && speech) emit recorded(pcm);
     emit stopped();

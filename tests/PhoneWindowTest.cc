@@ -3,11 +3,14 @@
 // and trust on first use over TLS with the fingerprint dialog.
 
 #include "ChatPage.h"
+#include "LivePage.h"
 #include "PairPage.h"
+#include "PhoneLiveController.h"
 #include "PhoneSettings.h"
 #include "PhoneWindow.h"
 #include "Recorder.h"
 #include "SpeechPlayer.h"
+#include "core/ai/ILiveSession.h"
 #include "remote/IRemoteHost.h"
 #include "remote/PairingManager.h"
 #include "remote/RemoteClient.h"
@@ -22,9 +25,11 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QBuffer>
 #include <QFrame>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -66,12 +71,60 @@ public:
     void unlock() override { ++unlocks; }
     void answer(quint64 id, bool allow) override { answers.append(u"%1:%2"_s.arg(id).arg(allow ? u"yes"_s : u"no"_s)); }
 
+    remote::LiveState liveState() const override { return live; }
+    QByteArray liveFrameJpeg() const override { return live.active ? frameJpeg : QByteArray(); }
+    QString liveOverlayJson() const override { return live.active ? overlayJson : QString(); }
+    void handleLiveAction(const QString &action, const QString &arg, quint64 id, bool allow) override {
+        liveActions.append(u"%1|%2|%3|%4"_s.arg(action, arg).arg(id).arg(allow ? 1 : 0));
+    }
+
     QStringList submitted;
     QString uploadDir;
     QStringList uploadedPaths;
     int cancels{0};
     int unlocks{0};
     QStringList answers;
+    remote::LiveState live;
+    QByteArray frameJpeg;
+    QString overlayJson;
+    QStringList liveActions;
+};
+
+class ScriptedPhoneLiveSession : public ILiveSession {
+public:
+    explicit ScriptedPhoneLiveSession(QObject *parent = nullptr) : ILiveSession(parent) {}
+
+    void connectSession(const LiveSessionConfig &config) override {
+        lastConfig = config;
+        status_ = LiveSessionStatus::Ready;
+        emit statusChanged(status_);
+        emit connected();
+    }
+    void disconnectSession() override {
+        status_ = LiveSessionStatus::Disconnected;
+        emit statusChanged(status_);
+        emit disconnected();
+    }
+    LiveSessionStatus status() const override { return status_; }
+    QString providerName() const override { return u"FakeGeminiLive"_s; }
+    void sendAudioPcm16k(const QByteArray &pcm) override { audioSent.append(pcm); }
+    void sendVideoFrameJpeg(const QByteArray &jpeg) override { videoSent.append(jpeg); }
+    void sendUserText(const QString &text, bool endOfTurn) override {
+        textsSent.append(u"%1:%2"_s.arg(text).arg(endOfTurn ? 1 : 0));
+    }
+    void sendToolResponse(const QString &, const QString &, const QString &, bool,
+                          const std::optional<ImageAttachment> &) override {}
+    void interrupt() override {
+        ++interrupts;
+        emit interrupted();
+    }
+
+    LiveSessionConfig lastConfig;
+    LiveSessionStatus status_{LiveSessionStatus::Disconnected};
+    QList<QByteArray> audioSent;
+    QList<QByteArray> videoSent;
+    QStringList textsSent;
+    int interrupts{0};
 };
 
 int freePortPair() {
@@ -557,4 +610,189 @@ TEST_CASE("PhoneWindow syncs PC theme/design tokens and uploads file attachments
     f.server.onUserMessageFrom(u"read my report"_s, u"phone"_s, u"report.txt (20 B)"_s);
     REQUIRE(QTest::qWaitFor([&f] { return !f.shown().isEmpty(); }, 5'000));
     CHECK(f.shown().last().contains(u"report.txt (20 B)"_s));
+
+    // Hands-free voice follow-up switch updates ChatPage state and hint.
+    f.chat->setVoiceAvailable(true);
+    CHECK_FALSE(f.chat->isHandsFree());
+    f.chat->setHandsFree(true);
+    CHECK(f.chat->isHandsFree());
+    const auto *talkHint = f.chat->findChild<QLabel *>(u"talkHint"_s);
+    REQUIRE(talkHint != nullptr);
+    CHECK(talkHint->text().contains(u"Hands-free on"_s));
+}
+
+TEST_CASE("PhoneWindow runs paired PC Nexa Live with live screen mirror, overlays, steering, approvals, and takeover",
+          "[live][android]") {
+    if (!haveOpenssl()) SKIP("openssl is needed to make the certificate");
+    Fixture f;
+    REQUIRE(f.wired());
+    REQUIRE(f.start());
+
+    // Prepare a real tiny JPEG frame for /api/live/frame.
+    QImage sampleImg(160, 90, QImage::Format_RGB888);
+    sampleImg.fill(QColor(0x18, 0x24, 0x36));
+    QBuffer buf(&f.host.frameJpeg);
+    buf.open(QIODevice::WriteOnly);
+    REQUIRE(sampleImg.save(&buf, "JPEG", 80));
+
+    f.window.show();
+    f.window.start();
+    f.address->setText(u"127.0.0.1:%1"_s.arg(f.port + 1));
+    f.pairing.startPairing();
+    f.code->setText(f.pairing.code());
+    f.clickPair();
+    REQUIRE(QTest::qWaitFor([&f] { return f.onChat(); }, 10'000));
+
+    // Privacy gate: while PC Live Mode is OFF, /api/live/frame must fail (404).
+    bool privacyChecked = false;
+    bool privacyBlocked = false;
+    f.client.fetchLiveFrame([&](Result<QByteArray> res) {
+        privacyChecked = true;
+        privacyBlocked = !res.isOk();
+    });
+    REQUIRE(QTest::qWaitFor([&] { return privacyChecked; }, 5'000));
+    CHECK(privacyBlocked);
+
+    // Tapping Live in ChatPage header switches to LivePage and asks PC to enter Live Mode.
+    auto *liveBtn = f.chat->findChild<QPushButton *>(u"liveButton"_s);
+    auto *livePage = f.window.findChild<LivePage *>();
+    REQUIRE(liveBtn != nullptr);
+    REQUIRE(livePage != nullptr);
+    QTest::mouseClick(liveBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&f] { return !f.host.liveActions.isEmpty(); }, 5'000));
+    CHECK(f.pages->currentWidget() == livePage);
+    CHECK(f.host.liveActions.first().startsWith(u"enter|"_s));
+
+    // Simulate PC entering Live Mode in Guide mode with a guided target, overlay JSON, and frame.
+    remote::LiveState st;
+    st.active = true;
+    st.phase = u"guiding"_s;
+    st.mode = u"guide"_s;
+    st.engine = u"gemini-live"_s;
+    st.engineLabel = u"Gemini Live"_s;
+    st.inputMode = u"voice"_s;
+    st.ticker = u"Look at the Settings icon"_s;
+    st.guidedAvailable = true;
+    st.guidedLabel = u"Settings"_s;
+    st.geminiAvailable = true;
+    f.host.live = st;
+    f.host.overlayJson =
+        uR"({"watchBorder":true,"watchBadge":"LIVE · GUIDE","canvasW":160,"canvasH":90,"items":[{"kind":"box","x":20,"y":15,"w":50,"h":30,"label":"Settings","opacity":1.0}]})"_s;
+    f.server.onLiveStateChanged(st);
+    f.server.onLiveOverlayChanged(f.host.overlayJson);
+    f.server.onLiveFrameReady(1, 160, 90, 1920, 1080);
+
+    REQUIRE(QTest::qWaitFor([&] { return livePage->phaseKey() == u"guiding"_s && livePage->isDoItVisible(); }, 5'000));
+    CHECK(livePage->tickerText() == u"Look at the Settings icon"_s);
+    snapshot(f.window, u"phone-live-guide"_s);
+
+    // Click "Do it for me" → sends do_it live_action.
+    auto *doItBtn = livePage->findChild<QPushButton *>(u"liveDoItButton"_s);
+    REQUIRE(doItBtn != nullptr);
+    QTest::mouseClick(doItBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&] { return f.host.liveActions.contains(u"do_it||0|0"_s); }, 5'000));
+
+    // Mid-task text steering from Android LivePage.
+    auto *steerInput = livePage->findChild<QLineEdit *>(u"liveSteerInput"_s);
+    auto *steerSend = livePage->findChild<QToolButton *>(u"liveSteerSend"_s);
+    REQUIRE(steerInput != nullptr);
+    REQUIRE(steerSend != nullptr);
+    steerInput->setText(u"actually open Firefox instead"_s);
+    QTest::mouseClick(steerSend, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor(
+        [&] { return f.host.liveActions.contains(u"steer|actually open Firefox instead|0|0"_s); }, 5'000));
+
+    // Inline Smart Live Safeguards approval card synced to Android and approved from Android.
+    st.phase = u"approval"_s;
+    st.mode = u"act"_s;
+    st.guidedAvailable = false;
+    st.approvalId = 77;
+    st.approvalTool = u"run_command"_s;
+    st.approvalSummary = u"rm -rf /tmp/demo"_s;
+    st.approvalRisk = u"deletes files"_s;
+    f.host.live = st;
+    f.server.onLiveStateChanged(st);
+    REQUIRE(QTest::qWaitFor([&] { return livePage->isApprovalVisible(); }, 5'000));
+    snapshot(f.window, u"phone-live-approval"_s);
+    auto *approveBtn = livePage->findChild<QPushButton *>(u"liveApproveButton"_s);
+    REQUIRE(approveBtn != nullptr);
+    QTest::mouseClick(approveBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&] { return f.host.liveActions.contains(u"answer||77|1"_s); }, 5'000));
+
+    // Mouse takeover paused state synced to Android and resumed from Android.
+    st.approvalId = 0;
+    st.phase = u"paused"_s;
+    st.paused = true;
+    st.pauseReason = u"You took over the mouse"_s;
+    f.host.live = st;
+    f.server.onLiveStateChanged(st);
+    REQUIRE(QTest::qWaitFor([&] { return livePage->isPausedVisible(); }, 5'000));
+    auto *resumeBtn = livePage->findChild<QPushButton *>(u"liveResumeButton"_s);
+    REQUIRE(resumeBtn != nullptr);
+    QTest::mouseClick(resumeBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&] { return f.host.liveActions.contains(u"resume||0|0"_s); }, 5'000));
+
+    // Exit Live from Android returns to ChatPage and notifies PC.
+    auto *exitBtn = livePage->findChild<QPushButton *>(u"liveExitButton"_s);
+    REQUIRE(exitBtn != nullptr);
+    QTest::mouseClick(exitBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&] { return f.host.liveActions.contains(u"exit||0|0"_s); }, 5'000));
+    CHECK(f.pages->currentWidget() == f.chat);
+}
+
+TEST_CASE("PhoneWindow runs direct on-device Gemini Live session on Android without a PC", "[live][android]") {
+    Fixture f;
+    REQUIRE(f.wired());
+    f.settings.setGeminiApiKey(u"test-gemini-secret-key"_s);
+    f.settings.setGeminiModel(u"gemini-2.5-flash-native-audio-preview-12-2025"_s);
+    f.settings.setGeminiVoice(u"Aoede"_s);
+
+    ScriptedPhoneLiveSession *fakeSess = nullptr;
+    f.window.phoneLiveController()->setSessionFactory([&]() -> std::unique_ptr<ILiveSession> {
+        auto s = std::make_unique<ScriptedPhoneLiveSession>();
+        fakeSess = s.get();
+        return s;
+    });
+
+    f.window.show();
+    f.window.start();
+    CHECK(f.pages->currentWidget() == f.pair);
+
+    auto *directBtn = f.pair->findChild<QPushButton *>(u"directLiveButton"_s);
+    auto *livePage = f.window.findChild<LivePage *>();
+    REQUIRE(directBtn != nullptr);
+    REQUIRE(livePage != nullptr);
+
+    QTest::mouseClick(directBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&] { return fakeSess != nullptr && f.window.phoneLiveController()->isActive(); }, 5'000));
+    CHECK(f.pages->currentWidget() == livePage);
+    CHECK(livePage->target() == LivePage::Target::PhoneLive);
+    CHECK(fakeSess->lastConfig.voiceName == u"Aoede"_s);
+
+    // Text steering reaches Gemini Live session directly.
+    auto *steerInput = livePage->findChild<QLineEdit *>(u"liveSteerInput"_s);
+    auto *steerSend = livePage->findChild<QToolButton *>(u"liveSteerSend"_s);
+    REQUIRE(steerInput != nullptr);
+    REQUIRE(steerSend != nullptr);
+    steerInput->setText(u"What is on my desk?"_s);
+    QTest::mouseClick(steerSend, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&] { return fakeSess->textsSent == QStringList{u"What is on my desk?:1"_s}; }, 5'000));
+
+    // Output transcript updates ticker.
+    emit fakeSess->outputTranscriptDelta(u"I see a laptop and notebook."_s);
+    CHECK(livePage->tickerText() == u"I see a laptop and notebook."_s);
+
+    // Bilingual voice pause/resume controls work identically on Android.
+    emit fakeSess->inputTranscriptReceived(u"zara ruko"_s);
+    CHECK(f.window.phoneLiveController()->isPaused());
+    CHECK(livePage->isPausedVisible());
+    f.window.phoneLiveController()->resume();
+    CHECK_FALSE(f.window.phoneLiveController()->isPaused());
+
+    // Exiting Direct Phone Live cleans up session and returns to PairPage.
+    auto *exitBtn = livePage->findChild<QPushButton *>(u"liveExitButton"_s);
+    REQUIRE(exitBtn != nullptr);
+    QTest::mouseClick(exitBtn, Qt::LeftButton);
+    CHECK_FALSE(f.window.phoneLiveController()->isActive());
+    CHECK(f.pages->currentWidget() == f.pair);
 }

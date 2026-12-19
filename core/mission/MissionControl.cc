@@ -81,9 +81,20 @@ TaskId MissionControl::add(const TaskRequest &request) {
     task.text = request.text.trimmed();
     task.title = titleFor(task.text);
     task.source = request.source;
-    task.role = request.role               ? *request.role
-                : request.fastPath ? RoleClassifier::forTool(request.fastPath->toolName)
-                                   : RoleClassifier::classify(task.text);
+    const bool hasPipeline = !request.pipeline.isEmpty();
+    const bool purePipeline = hasPipeline && request.pipelineAgentTail.isEmpty();
+    const bool browserPipeline = std::any_of(request.pipeline.cbegin(), request.pipeline.cend(), [](const PipelineStep &s) {
+        return s.primary.toolName.startsWith(u"browser_"_s);
+    });
+    task.role = request.role
+                    ? *request.role
+                    : request.fastPath
+                          ? RoleClassifier::forTool(request.fastPath->toolName)
+                          : purePipeline
+                                ? RoleClassifier::forTool(request.pipeline.first().primary.toolName)
+                                : browserPipeline
+                                      ? AgentRole::Web
+                                      : RoleClassifier::classify(task.text);
     task.agentId = agentIdFor(task.role, int(id));
     task.hardcore = request.hardcore;
     if (request.parent) {
@@ -95,18 +106,26 @@ TaskId MissionControl::add(const TaskRequest &request) {
     }
     task.model = request.model ? *request.model : ModelFit::resolve(task.role, config_, environment_->providerFacts());
     task.providerName = environment_->describeChoice(task.model);
-    task.fastPath = request.fastPath.has_value();
+    task.fastPath = request.fastPath.has_value() || purePipeline;
     task.created = QDateTime::currentDateTime();
     task.activity = QList<int>(kActivityBuckets, 0);
     Task &added = tasks_.insert(id, task).value();
     transcripts_[id].append({TranscriptEvent::Kind::User, added.text, request.attachments});
     TaskRunner *runner = makeRunner(added);
+    if (request.liveSession || added.source.startsWith(u"live"_s)) {
+        runner->conversation().setHistoryBudget(18'000);
+        runner->conversation().setMaxMessages(16);
+    }
 
     // The conversation it carries on is copied in; the earlier task's provider is handed over while idle, so a
     // program's warm session goes on rather than starting again.
     if (request.continues) {
         if (const auto previous = runners_.find(*request.continues); previous != runners_.end()) {
             runner->conversation() = previous->second->conversation();
+            if (request.liveSession || added.source.startsWith(u"live"_s)) {
+                runner->conversation().setHistoryBudget(18'000);
+                runner->conversation().setMaxMessages(16);
+            }
             const Task *before = this->task(*request.continues);
             if (before && before->model == added.model && !previous->second->isRunning()) {
                 if (std::shared_ptr<IAiProvider> provider = previous->second->releaseProvider()) {
@@ -118,9 +137,21 @@ TaskId MissionControl::add(const TaskRequest &request) {
     emit taskAdded(id);
     note(added, ActivityKind::TaskState, u"new task: %1"_s.arg(added.title));
 
-    Pending pending{Pending::Kind::Start, request.modelText.isEmpty() ? added.text : request.modelText, added.source,
-                    request.images, request.fastPath, request.answer, request.shownFirst, std::nullopt, {}};
-    if (request.fastPath || request.answer) {
+    Pending pending{Pending::Kind::Start,
+                    request.modelText.isEmpty() ? added.text : request.modelText,
+                    added.source,
+                    request.images,
+                    request.fastPath,
+                    request.answer,
+                    request.shownFirst,
+                    request.pipeline,
+                    request.pipelineAgentTail,
+                    std::nullopt,
+                    {}};
+    if (request.answer) {
+        dispatch(id, std::move(pending));      // a switch answer touches no desktop GUI and needs no slot
+        updateCounts();
+    } else if ((request.fastPath || purePipeline) && !blockedByLiveDesktop(added)) {
         dispatch(id, std::move(pending));      // the fast path never waits for a slot
         updateCounts();
     } else {
@@ -132,6 +163,8 @@ TaskId MissionControl::add(const TaskRequest &request) {
 TaskRunner *MissionControl::makeRunner(Task &task) {
     auto runner = std::make_unique<TaskRunner>(task.id, task.source, executor_, registry_, this);
     runner->setMaxSteps(environment_->maxSteps());
+    runner->setAutoContinue(environment_->autoContinue());
+    runner->setMaxContinuations(environment_->maxContinuations());
     if (task.depth >= 1) {
         runner->setHiddenTools({QString(DelegateTool::kName)}, u"a sub-task cannot hand its work on again"_s);
     }
@@ -203,10 +236,27 @@ void MissionControl::connectRunner(TaskRunner *runner) {
     connect(runner, &TaskRunner::metricsChanged, this, [this, id] { emit metricsChanged(id); });
 }
 
+bool MissionControl::blockedByLiveDesktop(const Task &task) const {
+    return liveDesktopActive_ && task.role == AgentRole::Screen && !task.source.startsWith(u"live"_s);
+}
+
+void MissionControl::setLiveDesktopActive(bool active) {
+    if (liveDesktopActive_ == active) return;
+    liveDesktopActive_ = active;
+    emit liveDesktopActiveChanged(active);
+    if (!active) drain();
+}
+
 void MissionControl::enqueue(TaskId id, Pending pending, bool first) {
     Task *task = find(id);
     if (!task) return;
-    if (pending.kind != Pending::Kind::ReturnToParent) setState(*task, TaskState::Queued);
+    if (pending.kind != Pending::Kind::ReturnToParent) {
+        setState(*task, TaskState::Queued);
+        if (blockedByLiveDesktop(*task)) {
+            task->subStatus = u"Waiting for Live Mode"_s;
+            emit taskChanged(id);
+        }
+    }
     pending_.insert(id, std::move(pending));
     queue_.removeAll(id);
     if (first) {
@@ -219,8 +269,23 @@ void MissionControl::enqueue(TaskId id, Pending pending, bool first) {
 }
 
 void MissionControl::drain() {
-    while (!queue_.isEmpty() && running() < config_.maxConcurrent) {
-        const TaskId id = queue_.takeFirst();
+    while (!queue_.isEmpty()) {
+        const bool slotFree = running() < config_.maxConcurrent;
+        qsizetype nextIndex = -1;
+        for (qsizetype i = 0; i < queue_.size(); ++i) {
+            const Task *candidate = find(queue_.at(i));
+            if (!candidate) {
+                nextIndex = i;
+                break;
+            }
+            if (blockedByLiveDesktop(*candidate)) continue;
+            if (slotFree || candidate->fastPath) {
+                nextIndex = i;
+                break;
+            }
+        }
+        if (nextIndex < 0) break;
+        const TaskId id = queue_.takeAt(nextIndex);
         emit queueChanged();
         dispatch(id, pending_.take(id));
     }
@@ -264,19 +329,23 @@ void MissionControl::dispatch(TaskId id, Pending pending) {
         transcripts_[id].append({TranscriptEvent::Kind::Delta, pending.shownFirst});
         emit taskReplyDelta(id, pending.shownFirst);
     }
-    const QString prompt = environment_->systemPrompt(task->source, task->role);
+    const TaskRunner::PromptProvider promptFn = [this, source = task->source, role = task->role] {
+        return environment_->systemPrompt(source, role);
+    };
     switch (pending.kind) {
     case Pending::Kind::Start:
         if (pending.answer) {
             runner->answer(pending.text, *pending.answer);
+        } else if (!pending.pipeline.isEmpty()) {
+            runner->startPipeline(promptFn, pending.text, std::move(pending.pipeline), pending.pipelineAgentTail);
         } else if (pending.match) {
-            runner->startFastPath(prompt, pending.text, *pending.match);
+            runner->startFastPath(promptFn, pending.text, *pending.match);
         } else {
-            runner->start(prompt, pending.text, pending.images);
+            runner->start(promptFn(), pending.text, pending.images);
         }
         break;
-    case Pending::Kind::FollowUp: runner->start(prompt, pending.text, pending.images); break;
-    case Pending::Kind::Resume: runner->resume(prompt); break;
+    case Pending::Kind::FollowUp: runner->start(promptFn(), pending.text, pending.images); break;
+    case Pending::Kind::Resume: runner->resume(promptFn()); break;
     case Pending::Kind::ReturnToParent: break;
     }
 }
@@ -286,7 +355,17 @@ void MissionControl::followUp(TaskId id, const QString &text, const QString &sou
     const QString said = text.trimmed();
     if (!task || said.isEmpty() || (!isFinished(task->state) && task->state != TaskState::Paused)) return;
     transcripts_[id].append({TranscriptEvent::Kind::User, said});
-    enqueue(id, Pending{Pending::Kind::FollowUp, said, source, {}, std::nullopt, std::nullopt, {}, std::nullopt, {}});
+    enqueue(id, Pending{Pending::Kind::FollowUp, said, source, {}, std::nullopt, std::nullopt, {}, {}, {}, std::nullopt, {}});
+}
+
+bool MissionControl::steer(TaskId id, const QString &text, const QString &source, const QList<ImageAttachment> &images) {
+    Task *task = find(id);
+    const QString said = text.trimmed();
+    if (!task || said.isEmpty() || !runners_.count(id)) return false;
+    if (!runners_.at(id)->steer(said, source, images)) return false;
+    transcripts_[id].append({TranscriptEvent::Kind::User, said});
+    note(*task, ActivityKind::Notice, u"steered: %1"_s.arg(titleFor(said)));
+    return true;
 }
 
 void MissionControl::pause(TaskId id) {
@@ -314,7 +393,7 @@ void MissionControl::resume(TaskId id) {
     if (pending_.contains(id)) {
         enqueue(id, pending_.take(id), true);
     } else {
-        enqueue(id, Pending{Pending::Kind::Resume, {}, task->source, {}, std::nullopt, std::nullopt, {}, std::nullopt, {}},
+        enqueue(id, Pending{Pending::Kind::Resume, {}, task->source, {}, std::nullopt, std::nullopt, {}, {}, {}, std::nullopt, {}},
                 true);
     }
 }
@@ -471,7 +550,7 @@ void MissionControl::returnToParent(TaskId child) {
         if (delegation.done) delegation.done(std::move(result));    // the lead was stopped: the executor drops it
         return;
     }
-    enqueue(delegation.parent, Pending{Pending::Kind::ReturnToParent, {}, {}, {}, std::nullopt, std::nullopt, {},
+    enqueue(delegation.parent, Pending{Pending::Kind::ReturnToParent, {}, {}, {}, std::nullopt, std::nullopt, {}, {}, {},
                                        std::move(result), delegation.done},
             true);
 }

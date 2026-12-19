@@ -195,4 +195,41 @@ void XTestInputBackend::mouseScroll(int dx, int dy, Done done) {
     done(QString());
 }
 
+void XTestInputBackend::mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight,
+                                  int button, Done done) {
+    const Result<Display *> open = display();
+    if (!open) {
+        done(open.error());
+        return;
+    }
+    ::Display *handle = open.value()->handle;
+    const int screen = DefaultScreen(handle);
+    const int actualWidth = DisplayWidth(handle, screen);
+    const int actualHeight = DisplayHeight(handle, screen);
+    const auto scaleX = [screenWidth, actualWidth](int x) {
+        return screenWidth > 1 ? int(qint64(x) * (actualWidth - 1) / (screenWidth - 1)) : x;
+    };
+    const auto scaleY = [screenHeight, actualHeight](int y) {
+        return screenHeight > 1 ? int(qint64(y) * (actualHeight - 1) / (screenHeight - 1)) : y;
+    };
+    const int startX = scaleX(fromX);
+    const int startY = scaleY(fromY);
+    const int endX = scaleX(toX);
+    const int endY = scaleY(toY);
+    const unsigned int x11Button = unsigned(toX11Button(button));
+
+    XTestFakeMotionEvent(handle, screen, startX, startY, 0);
+    XTestFakeButtonEvent(handle, x11Button, True, 0);
+    constexpr int kSteps = 6;
+    const int steps = (startX == endX && startY == endY) ? 1 : kSteps;
+    for (int i = 1; i <= steps; ++i) {
+        const int curX = startX + (endX - startX) * i / steps;
+        const int curY = startY + (endY - startY) * i / steps;
+        XTestFakeMotionEvent(handle, screen, curX, curY, 0);
+    }
+    XTestFakeButtonEvent(handle, x11Button, False, 0);
+    XFlush(handle);
+    done(QString());
+}
+
 } // namespace nexa

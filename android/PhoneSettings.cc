@@ -20,6 +20,11 @@ const QString kToken = QStringLiteral("nexa/token");
 const QString kFingerprint = QStringLiteral("nexa/fingerprint");
 const QString kName = QStringLiteral("nexa/name");
 const QString kRoutes = QStringLiteral("nexa/routes");
+const QString kGeminiApiKey = QStringLiteral("nexa/live/geminiApiKey");
+const QString kGeminiModel = QStringLiteral("nexa/live/geminiModel");
+const QString kGeminiVoice = QStringLiteral("nexa/live/geminiVoice");
+const QString kDefaultGeminiModel = QStringLiteral("gemini-2.5-flash-native-audio-preview-12-2025");
+const QString kDefaultGeminiVoice = QStringLiteral("Aoede");
 
 QString modelName() {
 #ifdef Q_OS_ANDROID
@@ -84,6 +89,42 @@ void PhoneSettings::setDeviceName(const QString &name) {
 
 void PhoneSettings::forgetToken() {
     settings_.remove(kToken);
+    settings_.sync();
+}
+
+QString PhoneSettings::geminiApiKey() const {
+    return settings_.value(kGeminiApiKey).toString().trimmed();
+}
+
+void PhoneSettings::setGeminiApiKey(const QString &apiKey) {
+    const QString cleaned = apiKey.trimmed();
+    if (cleaned.isEmpty()) {
+        settings_.remove(kGeminiApiKey);
+    } else {
+        settings_.setValue(kGeminiApiKey, cleaned);
+    }
+    settings_.sync();
+}
+
+QString PhoneSettings::geminiModel() const {
+    const QString val = settings_.value(kGeminiModel).toString().trimmed();
+    return val.isEmpty() ? kDefaultGeminiModel : val;
+}
+
+void PhoneSettings::setGeminiModel(const QString &model) {
+    const QString cleaned = model.trimmed();
+    settings_.setValue(kGeminiModel, cleaned.isEmpty() ? kDefaultGeminiModel : cleaned);
+    settings_.sync();
+}
+
+QString PhoneSettings::geminiVoice() const {
+    const QString val = settings_.value(kGeminiVoice).toString().trimmed();
+    return val.isEmpty() ? kDefaultGeminiVoice : val;
+}
+
+void PhoneSettings::setGeminiVoice(const QString &voice) {
+    const QString cleaned = voice.trimmed();
+    settings_.setValue(kGeminiVoice, cleaned.isEmpty() ? kDefaultGeminiVoice : cleaned);
     settings_.sync();
 }
 

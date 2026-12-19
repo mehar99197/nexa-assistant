@@ -68,6 +68,10 @@ public:
     void uiHierarchy(const QString &filter, std::function<void(Result<uihierarchy::PhoneOutline>)> done);
     std::optional<QRect> uiBounds(const QString &ref) const;     // of a ref from the last outline
     QString uiName(const QString &ref) const;
+    std::optional<QString> findUiRef(const QString &query) const;
+    // Resolves a visible element label to a current ref ("p7"), taking a fresh uiHierarchy dump when the screen has
+    // changed since the last snapshot or no snapshot exists yet.
+    void resolveUiElement(const QString &query, std::function<void(Result<QString>)> done);
     QSize lastScreenSize() const { return lastScreenSize_; }    // real pixels; invalid before any
     double lastScale() const { return lastScale_; }
     void screenSize(std::function<void(Result<QSize>)> done);
@@ -114,6 +118,7 @@ private:
     QElapsedTimer contactsAge_;
     QSize screen_;
     uihierarchy::PhoneOutline lastUi_;
+    bool lastUiStale_{true};
     QSize lastScreenSize_;
     double lastScale_{1.0};
     int reversePort_{7778};

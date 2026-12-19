@@ -32,6 +32,11 @@ enum class Control {
     EndConversation,    // "that's all", "go to sleep": the conversation by voice ends
     Unlock,             // "unlock", "hardcore off": the laptop's keyboard and mouse back now (hardcore mode)
     HardcoreOn,         // "hardcore on": the tasks started from now lock the keyboard and mouse while they run
+    SwitchPersona,      // "switch persona to companion": change communication persona (`target` = id/alias)
+    LiveModeOn,         // "live mode", "start live mode", "open live mode", "enter live mode"
+    LiveModeOff,        // "exit live mode", "stop live mode", "close live mode"
+    LiveGuideMode,      // "guide mode", "show me mode"
+    LiveActMode,        // "act mode", "do it for me" (`target` == "act-guided" for "do it for me")
 };
 
 struct IntentMatch {
@@ -44,7 +49,15 @@ struct IntentMatch {
     QString agentPrompt;        // what the model is asked when forwarding
     bool verbatimPayload{false};// the payload is user text (a command, text to type): skip the compound check
     std::optional<bool> shareScreen;    // "share my screen" / "stop sharing": switch screen sharing, no tool
+    std::optional<bool> shareCamera;    // "share my camera" / "stop sharing my camera": switch camera sharing, no tool
     QString textToolName;       // the tool instead when the model cannot see images: screen_snapshot for take_screenshot
+};
+
+// One step in an O(1) fast-path or prefix-to-agent pipeline, with an optional fallback tool if the
+// primary fails (e.g. browser_snapshot falling back to open_app("chrome")).
+struct PipelineStep {
+    IntentMatch primary;
+    std::optional<IntentMatch> fallback;
 };
 
 // One link of the IntentRouter chain: recognises a phrase family without any network call.

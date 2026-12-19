@@ -59,6 +59,7 @@ QToolButton#pillButton {
     color: @text@;
 }
 QToolButton#pillButton:hover { border-color: @muted@; }
+QToolButton#pillButton:checked { background: @accentSoft@; border-color: @idle@; color: @idle@; font-weight: 600; }
 
 QPushButton#stopAll {
     background: @errorSoft@;

@@ -29,18 +29,23 @@ public:
     ~Recorder() override;
 
     bool isRecording() const { return source_ != nullptr; }
+    bool isStreaming() const { return streaming_ && source_ != nullptr; }
     void start();
-    void stop();        // recorded() follows, unless it was only a tap
+    // Continuous 16 kHz mono Int16 PCM capture emitting audioChunk() in real time (for direct Nexa Live).
+    void startStreaming();
+    void stop();        // recorded() follows, unless it was only a tap (or streaming)
     void discard();
     void setStopOnSilence(bool stop);
 
 signals:
     void recorded(const QByteArray &pcm16kMonoInt16);
+    void audioChunk(const QByteArray &pcm16kMonoInt16);
     void stopped();                         // after recorded(), or alone when there was nothing to send
     void level(double level);               // 0 … 1 while recording
     void failed(const QString &reason);
 
 private:
+    void startInternal(bool stream);
     void readMore();
     void finish(bool keep);
 
@@ -49,6 +54,7 @@ private:
     QIODevice *device_{nullptr};
     QByteArray pcm_;
     QElapsedTimer clock_;
+    bool streaming_{false};
     bool stopOnSilence_{false};
     bool heardSpeech_{false};
     qint64 lastSpeechMs_{0};

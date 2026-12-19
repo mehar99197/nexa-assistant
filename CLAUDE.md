@@ -1,17 +1,16 @@
 # Nexa — guide for Claude Code
 
-> **Linux is frozen (the owner, 2026-11-24).** Linux shipped as **1.0.2** and is done: every later change is for
-> **Windows only**. Nothing Linux compiles or ships may change — the root helper, the D-Bus / polkit / systemd files,
-> the `.deb` scripts, and the Linux side of every shared file. Windows code goes inside `#ifdef Q_OS_WIN` (CMake:
-> `if(WIN32)`) or in Windows-only files (`Win*`, `packaging/installer.nsi`, `scripts/build-win.sh`).
-> `python3 -I scripts/linux_freeze.py check` proves it against `packaging/linux-freeze.manifest` (it hashes what a
-> Linux compiler sees of each shared file, so a change inside `#ifdef Q_OS_WIN` passes and anything else fails; `view
-> <file>` shows that Linux view); the pre-commit hook (`scripts/install-git-hooks.sh`), `scripts/build-win.sh` and the
-> CI run it, and `scripts/upload-release.sh` refuses `--linux`. A Linux change needs the owner's explicit go, then
-> `NEXA_LINUX_UNFREEZE=1 python3 -I scripts/linux_freeze.py update`. Never re-baseline to make the check pass. Every
-> brief to another agent (agy) carries this rule. A Windows-only release also needs the NDM backend to serve each OS's
-> newest file (today it serves one latest row: `upload-release.sh` refuses a version that would leave Linux or Android
-> without their file).
+> **Linux freeze & Nexa Live unfreeze (2026-12-18).** Linux was frozen at **1.0.2** (2026-11-24) so Windows-only
+> changes stay inside `#ifdef Q_OS_WIN` (`if(WIN32)` in CMake) or Windows-only files (`Win*`, `packaging/installer.nsi`,
+> `scripts/build-win.sh`). **On 2026-12-18, the owner explicitly unfroze Linux for Nexa Live (Live Mode)** so it ships
+> on **both Linux & Windows x64**. Outside explicitly authorized cross-platform milestones, `python3 -I
+> scripts/linux_freeze.py check` enforces `packaging/linux-freeze.manifest` (hashing what a Linux compiler sees of each
+> shared file, so `#ifdef Q_OS_WIN` changes pass and anything else fails; `view <file>` shows that Linux view); the
+> pre-commit hook (`scripts/install-git-hooks.sh`), `scripts/build-win.sh` and CI run it, and `scripts/upload-release.sh`
+> refuses `--linux`. Any Linux change requires the owner's explicit go followed by `NEXA_LINUX_UNFREEZE=1 python3 -I
+> scripts/linux_freeze.py update` — never re-baseline without authorization. Every brief to another agent (agy) carries
+> this rule. A Windows-only release also needs the NDM backend to serve each OS's newest file (today it serves one latest
+> row: `upload-release.sh` refuses a version that would leave Linux or Android without their file).
 
 Cross-platform AI assistant in C++20 + Qt 6 Widgets (Linux primary / GNOME on Wayland + Windows x64 + Android bridge). The full design, the owner's
 decisions and the milestone status live in **ARCHITECTURE.md** — read its *Status* section first and
@@ -213,9 +212,13 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   `SignInPresenter` (pure: what Settings shows of a sign-in); **the catalogue**: `ProviderCatalog` over the generated
   `ProviderCatalogData.cc` (179 key-based and local providers from OmniRoute 3.8.51, MIT, in
   `THIRD_PARTY_NOTICES.md`; never edit it by hand — `python3 -I scripts/generate-provider-catalog.py`, `--check` to see
-  if it is current) and `PresetFilter` (the gallery's search and ranking, pure)),
+  if it is current) and `PresetFilter` (the gallery's search and ranking, pure); **Nexa Live WebSocket**:
+  `ILiveSession.h`, `GeminiLiveProtocol` (pure setup/audio/video/tool JSON + key redaction), `GeminiLiveSession`
+  (`Qt6::WebSockets`)),
+  `live/` (**Nexa Live core**: `LiveSafety` = Smart Live Safeguards classifier used by `PolicyEngine::setLiveSafeguards`,
+  `SteeringQueue` = non-cancelling mid-task user steering for `Agent::steer`, `LiveSessionState` = pure Live Mode state machine),
   `mission/` (**Mission Control**, every request a task: `MissionControl` = the board (Mediator: slots and the queue,
-  pause / resume / stop, the policy's questions routed to the task that asked, `delegate_task`, the live activity),
+  pause / resume / stop, `setLiveDesktopActive` desktop-GUI exclusivity while Live Mode runs, the policy's questions routed to the task that asked, `delegate_task`, the live activity),
   `TaskRunner` = one task's Agent, Conversation, provider instance and model, `ITaskEnvironment` = what the app gives
   every task (AppController), `RoleClassifier` (the kind of agent from the words), `ModelFit` (the model a kind gets),
   `AgentRole`, `Task`, `TaskTranscript`, `ActivityFeed`, `DelegateTool`; **hardcore mode**: `HardcoreMode` = when the
@@ -247,9 +250,10 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   left out); `IScreenReader` → `AtspiScreenReader` (the blocking D-Bus calls on a worker thread; one `GetItems` per app,
   a capped `GetChildren` walk for a bridge without a cache); `ScreenTools` = `screen_snapshot`, `screen_read`,
   `screen_click` (the element's own action, else focus + Enter, Space on a check box), `screen_type` (`EditableText`,
-  else focus + the input backend), `screen_wait_for`), `commands/` (LocalCommandRunner, process groups), `apps/` (DesktopEntry,
+  else focus + the input backend), `screen_wait_for`; **Nexa Live tools**: `FastActionTools` (`screen_act` batched GUI actions
+  with visual click-ripple/drag-trail callbacks) and `OverlayTools` (`overlay_annotate`, `overlay_clear`)), `commands/` (LocalCommandRunner, process groups), `apps/` (DesktopEntry,
   DesktopEntryIndex = IAppCatalog, AppLauncher), `audio/` (wpctl), `media/` (MPRIS), `screen/` (portal
-  screenshots), `files/` (FileAccess, confined to home and /tmp; `AttachmentLoader` reads the files attached to a
+  screenshots + **Nexa Live stream**: `IScreenStream`, `FrameDiff` 8×8 block SAD change detection, `ScreenStream` 1–5 fps JPEG watcher with portal fallback), `files/` (FileAccess, confined to home and /tmp; `AttachmentLoader` reads the files attached to a
   request off the GUI thread — a picture as an image, words as they are, cut at 200 KB, a PDF through pdftotext, an
   office file through LibreOffice headless, a file from outside the home folder copied under
   `~/.local/share/nexa/attachments` so `read_file` reaches it, and a pasted picture kept there as a PNG), `info/` (SystemInfo; ProcessStats = Nexa and every
@@ -293,7 +297,7 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   geometry), a motion style, the corners, the type face and size, and the transcript's `BubbleStyle`; eight of them
   (studio, focus, console, sidebar, orb, dashboard, gauge, paper), each drawn in a palette of its own;
   `config.ui.design`; the sheet takes `@radius@`, `@radiusSmall@`, `@font@`, `@fontSize@`, `@chatFont@`,
-  `@coreShape@`, `@bubbleStyle@`) and `NexaIcons` (line icons painted in the theme's colour).
+  `@coreShape@`, `@bubbleStyle@`), `OverlayScene` + `OverlayPainter` (pure Live Mode annotation scene & QPainter renderer for Guide highlights, arrows, numbered badges, tooltips, click ripples, drag trails, and watching border glow), and `NexaIcons` (line icons painted in the theme's colour).
 - `app/` — Qt Widgets GUI (MainWindow: toolbar pills, the core with the state's name beside it, ChatView with
   bubbles and "NEXA fast path · 2 ms" headers, ActionLogDock as cards, PhonePanel = the phone beside the chat while
   one is connected (its screen live, Ctrl+P), the paper clip in the input bar (Ctrl+O: files with the request — a drop
@@ -315,7 +319,11 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   which also resolves the core's state from the voice pipeline, running tools, the fast path, the agent and a
   provider out of reach (`coreModeChanged`, `litNodesChanged`), and asks for credentials: a key for an API provider
   (`apiKeyRequired`), a sign-in for a program that says it is not signed in (`signInRequired`, never a key prompt;
-  `reloadProviders()` after a sign-in or out); SingleInstance (one copy per user), RemoteBridge
+  `reloadProviders()` after a sign-in or out); **Nexa Live**: `LiveModeController` (Mediator over `LiveSessionState`,
+  Tier 1 Gemini Live / Tier 2 Universal Live, Guide input withholding + `"do it for me"` handoff, Smart Live Safeguards
+  HUD confirmations), `LiveHudBar` (compact floating top-center pill), `LiveOverlayWindow` (click-through transparent overlay),
+  `LiveSettingsPage` (Settings → Live Mode), plus MainWindow's **Live** toolbar pill and `Ctrl+Space` global shortcut
+  (strictly OFF at startup); SingleInstance (one copy per user), RemoteBridge
   (the web remote's view of the app); `main.cc` is the composition root and applies the theme first.
 - `tests/` — Catch2 v3 (custom `TestMain.cc` with a QCoreApplication), one `<Class>Test.cc` per tested
   class; `FakeHttpServer.h` for provider tests; `AgentTest.cc` uses a scripted fake model; the programs have stand-ins,
@@ -335,6 +343,7 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   `sherpa/c-api.h`), `stt/` (ISpeechRecognizer with word times; CloudRecognizer for the provider, WhisperRecognizer
   for offline, RecognizerChain tries them in order, Transcript cleans the text), `tts/` (ITextToSpeech;
   CloudSynthesizer and PiperSynthesizer produce PCM, SynthesizedSpeech chains them and PcmPlayer plays it,
+  LiveAudioPlayer plays 24 kHz streaming PCM from Gemini Live with instant barge-in flush,
   SpeechdTtsBackend is the fallback, SentenceChunker splits a streamed reply into speakable sentences, CloudVoices
   = which models hear or speak and their voices; **the owner's voice**: `VoiceSample` = the recording of the owner
   reading a passage (`~/.local/share/nexa/voice-sample.wav` + `.json`, 0600, trimmed of its quiet, at most 12 s),
@@ -365,7 +374,8 @@ text-only model refuses images with a 400; the `Agent` then resends without them
   desktop's RemoteDesktop portal: no root, GNOME asks once and the restore token is kept in
   `~/.local/share/nexa/remote-desktop-token`), `CombinedInputBackend` (helper types and clicks, portal places
   the pointer — GNOME ignores the helper's absolute device), `XTestInputBackend` (X11 only — on Wayland it
-  cannot reach native windows), `InputBackendSelector` (picks one and explains why). Mutter reads portal
+  cannot reach native windows), `WinInputBackend` (Windows `SendInput`), `InputBackendSelector` (picks one and explains why),
+  and `MouseTakeoverGuard` (detects user pointer movement to auto-pause Live Act automation; `IInputBackend::mouseDrag` implemented across all five backends). Mutter reads portal
   pointer positions in the stream's *pixels*, not the documented logical units (`StreamUnits`).
 - `system/android/` — the phone, through adb: `AdbClient` (one adb process per call, timeouts, cancel),
   `AdbDiscovery` (connected phones and mDNS wireless-debugging offers; reconnects the remembered one),

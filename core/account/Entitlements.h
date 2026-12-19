@@ -9,6 +9,7 @@ namespace nexa {
 // Defaults are strictly Free so offline/unauthenticated/malformed states fail closed.
 struct Entitlements {
     bool nexaAi{false};
+    bool nexaAiUnlimited{false};
     int nexaAiMonthlyRequests{0};
     bool ownVoice{false};
     bool awayFromHome{false};

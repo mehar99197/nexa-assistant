@@ -156,7 +156,7 @@ void BrowserSettingsPage::store(BrowserConfig &config) const {
     config.mode = enabled_->isChecked() ? mode_->currentData().toString() : u"off"_s;
     if (!installs_.isEmpty()) config.browser = browserCombo_->currentData().toString();
     config.profile = profileCombo_->currentData().toString();
-    config.extensionToken = token_->text().trimmed();
+    config.extensionToken = BrowserService::normalizeToken(token_->text());
 }
 
 void BrowserSettingsPage::showEvent(QShowEvent *event) {

@@ -217,6 +217,27 @@ void NexaIcons::paint(QPainter &p, Kind kind, const QRectF &box, const QColor &c
         }
         break;
     }
+    case Kind::Camera: {
+        // Camera body, top viewfinder bump and centre lens ring.
+        p.drawRoundedRect(QRectF(-0.36 * s, -0.18 * s, 0.72 * s, 0.50 * s), 0.08 * s, 0.08 * s);
+        QPainterPath bump;
+        bump.moveTo(-0.16 * s, -0.18 * s);
+        bump.lineTo(-0.10 * s, -0.30 * s);
+        bump.lineTo(0.10 * s, -0.30 * s);
+        bump.lineTo(0.16 * s, -0.18 * s);
+        p.drawPath(bump);
+        p.drawEllipse(QPointF(0, 0.07 * s), 0.14 * s, 0.14 * s);
+        break;
+    }
+    case Kind::Persona: {
+        // Assistant persona badge: head circle + shoulders arc + subtle spark dot.
+        p.drawEllipse(QPointF(0, -0.14 * s), 0.14 * s, 0.14 * s);
+        QPainterPath shoulders;
+        shoulders.moveTo(-0.28 * s, 0.30 * s);
+        shoulders.arcTo(QRectF(-0.28 * s, 0.06 * s, 0.56 * s, 0.44 * s), 180, -180);
+        p.drawPath(shoulders);
+        break;
+    }
     }
     p.restore();
 }

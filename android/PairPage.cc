@@ -82,6 +82,10 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
     pair_->setObjectName(u"primary"_s);
     pair_->setDefault(true);
     layout->addWidget(pair_);
+
+    directLive_ = new QPushButton(tr("Nexa Live on this phone (Gemini Live)"), this);
+    directLive_->setObjectName(u"directLiveButton"_s);
+    layout->addWidget(directLive_);
     layout->addStretch();
 
     // A pasted link brings its code along.
@@ -90,6 +94,7 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
         if (endpoint && !endpoint->code.isEmpty()) code_->setText(endpoint->code);
     });
     connect(pair_, &QPushButton::clicked, this, &PairPage::submit);
+    connect(directLive_, &QPushButton::clicked, this, &PairPage::directLiveRequested);
     connect(code_, &QLineEdit::returnPressed, this, &PairPage::submit);
     connect(address_, &QLineEdit::returnPressed, code_, qOverload<>(&QWidget::setFocus));
 }

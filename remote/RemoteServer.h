@@ -98,6 +98,11 @@ public slots:
     void onLockChanged(bool locked, const QString &text);
     void onApprovalAsked(quint64 id, const QString &agent, const QString &tool, const QString &question);
     void onApprovalSettled(quint64 id, bool allowed);
+    // Nexa Live Mode mirror slots: state, throttled screen-frame notifications, overlays, spoken replies.
+    void onLiveStateChanged(const nexa::remote::LiveState &state);
+    void onLiveFrameReady(quint64 seq, int width, int height, int realWidth, int realHeight);
+    void onLiveOverlayChanged(const QString &sceneJson);
+    void onLiveReplySpeak(const QString &text);
 
 signals:
     void clientsChanged(int count);
@@ -117,6 +122,7 @@ private:
     void handleAudio(RemoteSession *session, const QByteArray &pcm);
     QHttpServerResponse pairRoute(const QHttpServerRequest &request);
     QHttpServerResponse uploadRoute(const QHttpServerRequest &request);
+    QHttpServerResponse liveFrameRoute(const QHttpServerRequest &request);
     QHttpServerResponse staticFile(const QString &name) const;
     QHttpServerResponse speechRoute(const QString &file);
     bool allowPairingAttempt(const QHostAddress &from);
@@ -136,6 +142,7 @@ private:
     QString replyText_;
     QString replyStep_;                                 // what the fast path did, for a spoken answer
     QPointer<RemoteSession> speaker_;                   // whose spoken request the reply answers
+    QPointer<RemoteSession> liveSpeaker_;               // phone currently talking in Nexa Live Mode
     QString lanAddress_;
     QList<RemoteRoute> routes_;
     remote::ThemeStyle theme_;
@@ -146,6 +153,7 @@ private:
     bool tlsRunning_{false};
     bool running_{false};
     bool busy_{false};
+    qint64 lastLiveFramePushMs_{0};
     quint64 generation_{0};                             // a stop() makes late callbacks stale
 };
 

@@ -291,6 +291,12 @@ void AccountManager::start() {
         plan_ = u"free"_s;
         features_ = Entitlements{};
     } else {
+        const QString stored = settings->value(QLatin1String(kCachedToken)).toString();
+        licensetoken::Claims cached;
+        if (!stored.isEmpty() && licensetoken::verify(stored, &cached) && cached.device == fingerprint()
+            && cached.expiresAt > QDateTime::currentDateTimeUtc().addSecs(30)) {
+            licenseToken_ = stored;
+        }
         trial_ = settings->value(QLatin1String(kCachedTrial), false).toBool();
         emit featuresChanged(features_);
         if (isPaidPlan(plan_)) {
@@ -535,12 +541,14 @@ void AccountManager::validate(const QString &licenseKey, bool userInitiated) {
             licenseKey_ = licenseKey;
         }
 
+        const bool tokenChanged = (licenseToken_ != token);
         licenseToken_ = token;
         trial_ = object.value(u"trial"_s).toBool(false);
         expires_ = QDateTime::fromString(object.value(u"expires"_s).toString(), Qt::ISODate);
         activeSeats_ = object.value(u"activeSeats"_s).toInt(activeSeats_);
         applyFeatures(claims.features, plan);
         cacheEntitlement(token, trial_);
+        if (tokenChanged) emit tokenRefreshed();
         if (!heartbeat_->isActive()) heartbeat_->start();
 
         QString message;
@@ -607,6 +615,9 @@ void AccountManager::applyCachedEntitlement(const QString &offlineReason, bool u
     const QDateTime now = QDateTime::currentDateTimeUtc();
     if (!stored.isEmpty() && licensetoken::verify(stored, &claims)
         && licensetoken::offlineGraceAllows(claims, fingerprint(), now, kOfflineGraceDays)) {
+        if (licenseToken_.isEmpty() && claims.expiresAt > now.addSecs(30)) {
+            licenseToken_ = stored;
+        }
         trial_ = settings->value(QLatin1String(kCachedTrial), false).toBool();
         applyFeatures(claims.features, claims.plan);
         const QString msg = tr("%1 (offline grace — %2)").arg(planLabel(claims.plan), offlineReason);
@@ -819,6 +830,7 @@ void AccountManager::adoptRefreshedToken(const QString &token) {
         return;
     }
 
+    const bool tokenChanged = (licenseToken_ != token);
     licenseToken_ = token;
     cacheEntitlement(token, trial_);
     if (claims.plan != plan_) {
@@ -836,8 +848,11 @@ void AccountManager::adoptRefreshedToken(const QString &token) {
             emit usageChanged(usage_);
         }
     } else {
+        const Entitlements before = features_;
         recheckEntitlements();
+        if (features_ != before) emit featuresChanged(features_);
     }
+    if (tokenChanged) emit tokenRefreshed();
 }
 
 void AccountManager::releaseSeat() {
@@ -1068,12 +1083,13 @@ void AccountManager::fetchUsage() {
 
         const QJsonObject obj = QJsonDocument::fromJson(body).object();
         usage_.known = true;
-        usage_.enabled = obj.value(u"enabled"_s).toBool();
+        usage_.unlimited = obj.value(u"unlimited"_s).toBool();
+        usage_.enabled = obj.value(u"enabled"_s).toBool() || usage_.unlimited;
         usage_.plan = obj.value(u"plan"_s).toString(plan_);
         usage_.month = obj.value(u"month"_s).toString();
         usage_.used = std::max(0, obj.value(u"used"_s).toInt());
-        usage_.limit = std::max(0, obj.value(u"limit"_s).toInt());
-        usage_.remaining = std::max(0, obj.value(u"remaining"_s).toInt());
+        usage_.limit = usage_.unlimited ? 0 : std::max(0, obj.value(u"limit"_s).toInt());
+        usage_.remaining = usage_.unlimited ? -1 : std::max(0, obj.value(u"remaining"_s).toInt());
         usage_.resetsAt = QDateTime::fromString(obj.value(u"resetsAt"_s).toString(), Qt::ISODate);
         emit usageChanged(usage_);
     });
@@ -1081,6 +1097,16 @@ void AccountManager::fetchUsage() {
 
 void AccountManager::noteUsageRemaining(int remaining) {
     if (remaining < 0) return;
+    if (usage_.unlimited || verifiedFeatures().nexaAiUnlimited) {
+        usage_.known = true;
+        usage_.enabled = true;
+        usage_.unlimited = true;
+        usage_.plan = plan_;
+        usage_.limit = 0;
+        usage_.remaining = -1;
+        emit usageChanged(usage_);
+        return;
+    }
     const int limit = usage_.limit > 0 ? usage_.limit : verifiedFeatures().nexaAiMonthlyRequests;
     usage_.known = true;
     usage_.enabled = limit > 0;

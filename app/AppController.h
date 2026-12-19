@@ -61,6 +61,10 @@ struct AppServices {
     SkillCatalog *skills{nullptr};      // the skills the model may load (Settings → Skills)
     // Where the browser_* tools work, in words for the prompt; empty while they are not there.
     std::function<QString()> browserTarget;
+    // Whether BrowserService owns automation for this browser app query ("chrome", "edge", …).
+    std::function<bool(const QString &appQuery)> claimsBrowserApp;
+    // Event-driven readiness waiter for Playwright MCP; calls done(true) immediately if already Ready.
+    std::function<void(std::function<void(bool)> done)> ensureBrowserReady;
     IInputLock *inputLock{nullptr};     // hardcore mode's lock on the laptop's keyboard and mouse (the root helper)
     AccountManager *account{nullptr};   // licence/account entitlements + managed Nexa AI runtime token
 };
@@ -90,6 +94,8 @@ public:
     // Speech assets or engines finished installing on disk: reloads SherpaRuntime and voice pipelines immediately.
     void reloadVoice();
     void setTheme(const QString &theme);            // the toolbar toggle: saved, nothing rebuilt
+    QString personaId() const;
+    void setPersona(const QString &personaId);      // the toolbar / voice persona switch: saved, active immediately
     QString providerName() const;
     void setApiKey(const QString &key);             // for the active provider
 
@@ -105,6 +111,11 @@ public:
     // shows their names; a request with files always goes to the model (no fast path), and may have no words.
     quint64 submit(const QString &text, const QString &source = QStringLiteral("gui"),
                    const QList<PreparedAttachment> &attachments = {});
+    // A Nexa Live turn (Universal engine): bypasses blind fast-path hijacks, attaches the live screen
+    // frame directly on turn 1, uses a fast sliding-window conversation, and targets AgentRole::Screen.
+    quint64 submitLive(const QString &text, const QString &source, const QList<ImageAttachment> &liveFrames,
+                       const QString &frameContext = {});
+    void resetLiveConversation();
     // A spoken request from the PC's microphone; `fromOwner`: the enrolled voice was checked and it is the owner's.
     quint64 submitVoice(const QString &text, bool fromOwner);
     // Several at once (Add tasks): one task per line that says something, independent of the conversation, on
@@ -133,6 +144,24 @@ public:
     // own "what's on my screen?" takes one picture either way — you asked for it.
     bool isScreenShared() const { return screenShared_; }
     void setScreenShared(bool shared);
+    // The Share camera switch. Off at every start: camera_snapshot is withheld until switched on.
+    bool isCameraShared() const { return cameraShared_; }
+    void setCameraShared(bool shared);
+    // Nexa Live active state: coordinates MissionControl desktop exclusivity and Smart Live Safeguards.
+    bool isLiveModeActive() const { return liveModeActive_; }
+    void setLiveModeActive(bool active);
+    void setLiveSafeguards(bool on);
+    // Guide mode: withholds all desktop input tools (mouse/keyboard/screen_act/screen_click/screen_type)
+    // in ToolRegistry while keeping read-only screen observation and overlay annotations available.
+    void withholdDesktopInputTools(bool withhold);
+    // Live mid-run steering for the Universal engine: steers the active running task without cancelling,
+    // or submits a fresh live task when idle.
+    void steerActiveTask(const QString &text, const QString &source = QStringLiteral("live-text"),
+                         const QList<ImageAttachment> &liveFrames = {}, const QString &frameContext = {});
+    // Optional voice utterance interceptor (e.g. LiveModeController while Nexa Live is active).
+    void setVoiceInterceptor(std::function<bool(const QString &text)> interceptor) {
+        voiceInterceptor_ = std::move(interceptor);
+    }
     // The app Nexa opened last for the user, if it still counts as in front (AppContext).
     QString appContextName() const;
     QString appContextHint() const;
@@ -170,12 +199,15 @@ public:
     QList<ProviderFacts> providerFacts() override;
     QString systemPrompt(const QString &source, AgentRole role) override;
     int maxSteps() override;
+    bool autoContinue() override;
+    int maxContinuations() override;
 
 signals:
     void providerChanged(const QString &name);
     // Settings were saved; the parts of Nexa outside the controller (the phone) follow them.
     void configChanged(const nexa::Config &config);
     void themeChanged(const QString &theme);        // "system" | "dark" | "light"
+    void personaChanged(const QString &personaId);
     void modelsChanged(const QStringList &models, const QString &current);
     void modelsLoading(bool loading);                // the provider is being asked for its models (agy takes ~16 s)
     void statusChanged(const QString &message, bool isError);
@@ -205,6 +237,10 @@ signals:
     void coreModeChanged(nexa::CoreMode mode);
     void litNodesChanged(unsigned nodes);           // CoreNodes: the satellites the running action lights
     void screenSharingChanged(bool shared);
+    void cameraSharingChanged(bool shared);
+    void liveModeActiveChanged(bool active);
+    void liveModeRequested(bool active);
+    void liveActionModeRequested(const QString &mode, bool actOnGuidedTarget);
     void accountRequired(const QString &message);   // active provider requires Nexa account / Pro-Team licence
     // The app the user is in changed: its name and a one-line hint, both empty when there is none.
     void appContextChanged(const QString &name, const QString &hint);
@@ -235,6 +271,7 @@ private:
     Result<std::shared_ptr<IAiProvider>> makeChain();
     static std::shared_ptr<IAiProvider> shareProvider(std::unique_ptr<IAiProvider> provider);
     void applyScreenSharing();
+    void applyCameraSharing();
     AppContext::Situation situation(const QString &source = QString()) const;
     void refreshAppContext();           // tells the window when the app in front changed
     // `textTool` stands in for a model that cannot see images (android_snapshot for android_screenshot).
@@ -242,7 +279,8 @@ private:
     // False when no model can be asked now: no provider, Nexa AI without its plan, no model chosen. `report`: the
     // status bar says why (and a missing plan asks for the account); `why` and `needsAccount`, when given, receive it.
     bool canUseModel(bool report, QString *why = nullptr, bool *needsAccount = nullptr);
-    void applyVoiceConfig();
+    void applyVoiceConfig(bool force = false);
+    void refreshVoiceCredentials();
     void rebuildProvider();
     void persist();
     void refreshCoreMode();
@@ -268,6 +306,7 @@ private:
     std::unique_ptr<IAiProvider> provider_;     // the first choice's chain, for the model list
     std::shared_ptr<IAiProvider> spare_;        // made and warmed up for the next Auto task
     QStringList models_;
+    QSet<QString> blindModels_;                 // models observed refusing multimodal/image requests
     QHash<QString, quint64> heads_;             // per channel: the task the next request carries on
     std::optional<quint64> shown_;              // the task the conversation shows
     QSet<quint64> detached_;                    // went on in the background; its answer is due in the chat
@@ -287,8 +326,14 @@ private:
     QHash<quint64, QString> runningActions_;    // the executor's action id → the tool, while it runs
     QString offlineReason_;
     bool screenShared_{false};
+    bool cameraShared_{false};
+    bool liveModeActive_{false};
+    bool guideInputWithheld_{false};
+    std::function<bool(const QString &text)> voiceInterceptor_;
     QString announcedApp_;              // the app id the window was last told about
     QString announcedHint_;             // and the hint, which the policy and the input backend shape
+    QByteArray lastVoiceKey_;           // hash of effective voice config + speech providers; avoids mid-speech rebuilds
+    bool pendingVoiceTokenRefresh_{false};
     QTimer contextExpiry_;              // the window hears when the app in front is forgotten
 };
 

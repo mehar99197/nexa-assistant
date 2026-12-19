@@ -357,3 +357,60 @@ TEST_CASE("Helper settings round-trip offerAccessAtStart and default to true") {
     CHECK_FALSE(loaded.value().helper.offerAccessAtStart);
     CHECK_FALSE(loaded.value().extra.contains(u"helper"_s));
 }
+
+TEST_CASE("LiveConfig round-trips under live, defaults cleanly, and clamps invalid values") {
+    const LiveConfig defaults;
+    CHECK(defaults.engine == u"auto"_s);
+    CHECK(defaults.geminiModel == u"gemini-2.5-flash-native-audio-preview-12-2025"_s);
+    CHECK(defaults.geminiVoice == u"Aoede"_s);
+    CHECK_FALSE(defaults.useNexaVoice);
+    CHECK(defaults.smartSafeguards);
+    CHECK(defaults.mouseTakeover);
+    CHECK(defaults.mouseTakeoverPx == 48);
+    CHECK(defaults.watchBorderGlow);
+    CHECK(defaults.maxFps == 2);
+    CHECK(defaults.defaultMode == u"act"_s);
+    CHECK(defaults.actionSpeed == u"balanced"_s);
+    CHECK_FALSE(defaults.parkUserCursor);
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const ConfigStore store(dir.filePath(u"nexa/config.json"_s));
+    Config config = sampleConfig();
+    config.live.engine = u"gemini-live"_s;
+    config.live.geminiModel = u"gemini-2.5-flash-live-custom"_s;
+    config.live.geminiVoice = u"Kore"_s;
+    config.live.useNexaVoice = true;
+    config.live.smartSafeguards = false;
+    config.live.mouseTakeover = false;
+    config.live.mouseTakeoverPx = 96;
+    config.live.watchBorderGlow = false;
+    config.live.maxFps = 4;
+    config.live.defaultMode = u"guide"_s;
+    config.live.actionSpeed = u"fast"_s;
+    config.live.parkUserCursor = true;
+    REQUIRE(store.save(config).isOk());
+
+    const Result<Config> loaded = store.load();
+    REQUIRE(loaded.isOk());
+    CHECK(loaded.value().live == config.live);
+    CHECK_FALSE(loaded.value().extra.contains(u"live"_s));
+
+    const LiveConfig odd = LiveConfig::fromJson(QJsonObject{
+        {u"engine"_s, u"telepathy"_s},
+        {u"geminiModel"_s, u"   "_s},
+        {u"geminiVoice"_s, u"bad voice!"_s},
+        {u"mouseTakeoverPx"_s, 2},
+        {u"maxFps"_s, 99},
+        {u"defaultMode"_s, u"turbo"_s},
+        {u"actionSpeed"_s, u"ludicrous"_s},
+    });
+    CHECK(odd.engine == u"auto"_s);
+    CHECK(odd.geminiModel == defaults.geminiModel);
+    CHECK(odd.geminiVoice == defaults.geminiVoice);
+    CHECK(odd.mouseTakeoverPx == 8);
+    CHECK(odd.maxFps == 5);
+    CHECK(odd.defaultMode == u"act"_s);
+    CHECK(odd.actionSpeed == u"balanced"_s);
+    CHECK_FALSE(odd.parkUserCursor);
+}

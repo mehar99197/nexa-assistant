@@ -40,6 +40,7 @@ public:
     static QString piperBinary();
     static QStringList piperVoices();                           // installed voice names, from every voices folder
     static QString piperVoicePath(const QString &name);         // the .onnx of a voice, or empty
+    static QString urduPiperVoice();                            // installed ur_* Piper voice (e.g. ur_PK-fasih-medium), or empty
     static bool whisperBuilt();
 
     // Which providers recognise requests, in order (none for an explicit choice that cannot).
@@ -64,6 +65,8 @@ public:
     static std::vector<std::unique_ptr<ISpeechSynthesizer>> createSynthesizers(const Config &config, HttpClient *http,
                                                                                QStringList *problems = nullptr,
                                                                                SherpaRuntime *sherpa = nullptr);
+    // Dedicated Pakistani Urdu Piper synthesizer when an ur_* voice is installed, or nullptr.
+    static std::unique_ptr<ISpeechSynthesizer> createUrduSynthesizer(const VoiceConfig &voice);
     // Nexa in the owner's voice: ZipVoice (scripts/download-sherpa.sh) over the sample recorded in Settings → Voice,
     // with Piper's phonemizer. The error says what is missing, in order: the sample, ZipVoice, the phonemizer.
     static Result<std::unique_ptr<ISpeechSynthesizer>> createOwnVoice(const VoiceConfig &voice, SherpaRuntime *sherpa);

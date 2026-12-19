@@ -9,7 +9,9 @@ namespace nexa {
 class DesktopEntryIndex;
 class FileAccess;
 class IInputBackend;
+class IScreenStream;
 class LocalCommandRunner;
+class MouseTakeoverGuard;
 class MprisController;
 class RootCommandRunner;
 class ScreenCapture;
@@ -24,6 +26,8 @@ struct SystemServices {
     MprisController *media{nullptr};
     FileAccess *files{nullptr};
     ScreenCapture *screen{nullptr};
+    IScreenStream *screenStream{nullptr};
+    MouseTakeoverGuard *takeoverGuard{nullptr};
     RootCommandRunner *rootCommands{nullptr};
     // Looked up when a tool runs, not when it is registered: which backend can type depends on
     // whether the root helper is installed, and that can change while Nexa is running.

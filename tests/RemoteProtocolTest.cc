@@ -231,3 +231,69 @@ TEST_CASE("RemoteProtocol carries ThemeStyle and accepted attachments while stay
     CHECK(acc->type == Type::Accepted);
     CHECK(acc->attachments == u"notes.txt (12 B)"_s);
 }
+
+TEST_CASE("RemoteProtocol round-trips Nexa Live state, frame notifications, overlays, and live actions", "[live][remote]") {
+    using Type = remote::ServerMessage::Type;
+    remote::LiveState st;
+    st.active = true;
+    st.phase = u"approval"_s;
+    st.mode = u"guide"_s;
+    st.engine = u"gemini-live"_s;
+    st.engineLabel = u"Gemini Live"_s;
+    st.inputMode = u"voice"_s;
+    st.micMuted = true;
+    st.ticker = u"Highlighting Settings button"_s;
+    st.paused = false;
+    st.guidedAvailable = true;
+    st.guidedLabel = u"Settings"_s;
+    st.geminiAvailable = true;
+    st.approvalId = 42;
+    st.approvalTool = u"run_command"_s;
+    st.approvalSummary = u"rm -rf /tmp/test"_s;
+    st.approvalRisk = u"deletes files"_s;
+
+    const auto decodedState = remote::decodeServer(remote::liveState(st));
+    REQUIRE(decodedState);
+    CHECK(decodedState->type == Type::LiveState);
+    REQUIRE(decodedState->live);
+    CHECK(*decodedState->live == st);
+
+    const auto decodedFrame = remote::decodeServer(remote::liveFrame(99, 1280, 720, 1920, 1080));
+    REQUIRE(decodedFrame);
+    CHECK(decodedFrame->type == Type::LiveFrame);
+    CHECK(decodedFrame->seq == 99);
+    CHECK(decodedFrame->width == 1280);
+    CHECK(decodedFrame->height == 720);
+    CHECK(decodedFrame->realWidth == 1920);
+    CHECK(decodedFrame->realHeight == 1080);
+
+    const QString sceneJson = uR"({"watchBorder":true,"items":[{"kind":"box","x":10,"y":20,"w":80,"h":40}]})"_s;
+    const auto decodedOverlay = remote::decodeServer(remote::liveOverlay(sceneJson));
+    REQUIRE(decodedOverlay);
+    CHECK(decodedOverlay->type == Type::LiveOverlay);
+    CHECK(decodedOverlay->overlayJson == sceneJson);
+
+    // Client live_action validation
+    const auto enterMsg = remote::decode(remote::liveAction(u"enter"_s, u"guide"_s));
+    REQUIRE(enterMsg);
+    CHECK(enterMsg->type == remote::ClientMessage::Type::LiveAction);
+    CHECK(enterMsg->action == u"enter"_s);
+    CHECK(enterMsg->arg == u"guide"_s);
+
+    const auto steerMsg = remote::decode(remote::liveAction(u"steer"_s, u"click the top right button"_s));
+    REQUIRE(steerMsg);
+    CHECK(steerMsg->action == u"steer"_s);
+    CHECK(steerMsg->arg == u"click the top right button"_s);
+
+    const auto ansMsg = remote::decode(remote::liveAction(u"answer"_s, {}, 42, true));
+    REQUIRE(ansMsg);
+    CHECK(ansMsg->action == u"answer"_s);
+    CHECK(ansMsg->id == 42);
+    CHECK(ansMsg->allow);
+
+    // Invalid live_action inputs are strictly rejected.
+    CHECK_FALSE(remote::decode(R"({"t":"live_action","action":"hack"})"));
+    CHECK_FALSE(remote::decode(R"({"t":"live_action","action":"steer","arg":""})"));
+    CHECK_FALSE(remote::decode(R"({"t":"live_action","action":"answer","id":0,"allow":true})"));
+    CHECK_FALSE(remote::decode(R"({"t":"live_action","action":"answer","id":42})"));
+}

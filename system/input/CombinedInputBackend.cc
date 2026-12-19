@@ -30,14 +30,22 @@ void CombinedInputBackend::mouseMoveAbs(int x, int y, int screenWidth, int scree
     positioner_->mouseMoveAbs(x, y, screenWidth, screenHeight, std::move(done));
 }
 
-// The click itself comes from the primary backend: the desktop has one pointer, so it lands
-// wherever the positioner just put it.
+// Click and scroll also use the positioner (RemoteDesktop portal on Wayland) so absolute motion,
+// hover/enter, button press/release and wheel events all serialize on the same compositor pointer
+// seat instead of racing between D-Bus portal motion and kernel /dev/uinput buttons.
 void CombinedInputBackend::mouseClick(int button, int count, Done done) {
-    primary_->mouseClick(button, count, std::move(done));
+    positioner_->mouseClick(button, count, std::move(done));
 }
 
 void CombinedInputBackend::mouseScroll(int dx, int dy, Done done) {
-    primary_->mouseScroll(dx, dy, std::move(done));
+    positioner_->mouseScroll(dx, dy, std::move(done));
+}
+
+// Drag uses the positioner (RemoteDesktop portal on Wayland) so press, absolute motion and release
+// all originate from the same compositor pointer seat.
+void CombinedInputBackend::mouseDrag(int fromX, int fromY, int toX, int toY, int screenWidth, int screenHeight,
+                                     int button, Done done) {
+    positioner_->mouseDrag(fromX, fromY, toX, toY, screenWidth, screenHeight, button, std::move(done));
 }
 
 } // namespace nexa

@@ -31,6 +31,14 @@ public:
     // Unpaired: the token goes, the address stays for the next time.
     void forgetToken();
 
+    // Direct Phone Nexa Live (Gemini Live WebSocket directly on Android, optional).
+    QString geminiApiKey() const;
+    void setGeminiApiKey(const QString &apiKey);
+    QString geminiModel() const;
+    void setGeminiModel(const QString &model);
+    QString geminiVoice() const;
+    void setGeminiVoice(const QString &voice);
+
 private:
     QSettings settings_;
 };

@@ -1,4 +1,5 @@
 #include "core/policy/PolicyEngine.h"
+#include "core/live/LiveSafety.h"
 
 #include <QJsonArray>
 #include <QJsonValue>
@@ -61,6 +62,26 @@ PolicyDecision PolicyEngine::evaluate(const ToolSpec &spec, const QJsonObject &a
                                                                      : commandOf(arguments));
     decision.destructive = !decision.reason.isEmpty();
     if (spec.privileged && decision.reason.isEmpty()) decision.reason = spec.risk.isEmpty() ? u"runs as root"_s : spec.risk;
+
+    if (liveSafeguardsActive_) {
+        if (liveClassifier_) {
+            PolicyDecision live = liveClassifier_(spec, arguments);
+            if (decision.destructive) {
+                live.destructive = true;
+                live.needsConfirmation = true;
+                if (live.reason.isEmpty()) live.reason = decision.reason;
+            }
+            return live;
+        }
+        const LiveSafetyAssessment assessment = LiveSafety::classify(spec, arguments);
+        decision.needsConfirmation = !assessment.allowedWithoutPrompt || decision.destructive;
+        if (!decision.needsConfirmation) {
+            decision.reason.clear();
+        } else if (!assessment.reason.isEmpty() && (decision.reason.isEmpty() || assessment.sensitive)) {
+            decision.reason = assessment.reason;
+        }
+        return decision;
+    }
 
     switch (mode_) {
     case PolicyMode::Autonomous:

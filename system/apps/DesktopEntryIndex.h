@@ -3,17 +3,20 @@
 #include "core/intent/IIntentHandler.h"
 #include "system/apps/DesktopEntry.h"
 
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QStringList>
 #include <QThreadPool>
 
+#include <memory>
 #include <optional>
 
 namespace nexa {
 
 // Index of the launchable applications (.desktop files in the XDG data dirs), scanned off the GUI
-// thread. Also the fast path's IAppCatalog: fuzzy name matching scored 0..1.
+// thread. Also the fast path's IAppCatalog: O(1) hash-indexed exact/alias/prefix lookup with fuzzy
+// fallback scored 0..1.
 class DesktopEntryIndex : public QObject, public IAppCatalog {
     Q_OBJECT
 public:
@@ -48,9 +51,14 @@ signals:
     void ready(int count);
 
 private:
+    struct FastIndex;
+    void adoptEntries(QList<DesktopEntry> entries, std::shared_ptr<FastIndex> index);
+    static std::shared_ptr<FastIndex> buildIndex(const QList<DesktopEntry> &entries, bool gnome);
+
     QStringList dataDirs_;
     QStringList desktops_;
     QList<DesktopEntry> entries_;
+    std::shared_ptr<FastIndex> index_;
     bool ready_{false};
     QThreadPool pool_;
 };

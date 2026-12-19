@@ -37,6 +37,7 @@ public:
     void cancel() override;
 
     // Pure request/response mapping (unit-tested).
+    static QString isoLanguageCode(const QString &language);
     static bool usesTranscriptionEndpoint(const QString &model);
     static QByteArray chatBody(const Settings &settings, const QByteArray &wav, const QString &prompt);
     static MultipartForm transcriptionForm(const Settings &settings, const QByteArray &wav, const QString &prompt);

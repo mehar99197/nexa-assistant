@@ -20,4 +20,9 @@ TEST_CASE("Spoken messages: what the model is told") {
         "writing Urdu in Roman letters."_s;
     CHECK(voicePromptParagraph(u"Nexa"_s) == spoken);
     CHECK(voicePromptParagraph(u"Jarvis"_s) == spoken + u"\n\nThe user calls you Jarvis; answer to that name."_s);
+
+    const QString withUrdu = voicePromptParagraph(u"Nexa"_s, true);
+    CHECK(withUrdu.contains(u"اردو"_s));
+    CHECK(withUrdu.contains(u"never Roman Urdu or Devanagari"_s));
+    CHECK_FALSE(withUrdu.contains(u"Roman letters"_s));
 }

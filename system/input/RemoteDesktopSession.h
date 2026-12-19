@@ -71,6 +71,25 @@ public:
     // Pure. Which units the desktop named by $XDG_CURRENT_DESKTOP reads positions in.
     [[nodiscard]] static StreamUnits unitsFor(const QString &currentDesktop);
 
+    // How a point is actually reached. xdg-desktop-portal checks an absolute position against the stream's
+    // *logical* size before mutter sees it, while mutter reads the position in stream *pixels*: at 125 % the
+    // right and bottom fifth of the screen (1536..1919 × 864..1079) is refused as "Invalid position". Such a
+    // point is reached by an absolute move to the farthest point the portal accepts, then a relative move —
+    // which the portal does not bound-check — for the rest, in logical units.
+    struct PointerPlan {
+        QPointF absolute;           // in the units the desktop reads
+        QPointF relative;           // logical pixels still to go after it; (0, 0) when none
+    };
+    // Pure. `streamLogical`: the stream that holds the point; `pixelsPerLogical`: the monitor's scale.
+    [[nodiscard]] static PointerPlan planPointer(QPointF position, QRect streamLogical, StreamUnits units,
+                                                 double pixelsPerLogical);
+
+    struct PipeWireTarget {
+        int fd{-1};                 // caller owns and closes via ::close(fd) on Unix
+        uint nodeId{0};
+        QSize logicalSize;
+    };
+
     void pointerTo(QPoint physical, QSize physicalDesktop, Done done);
     void pointerBy(double dx, double dy, Done done);
     // evdev button codes (BTN_LEFT …).
@@ -80,8 +99,17 @@ public:
     // evdev key codes (KEY_A …), as proto/KeyMap produces them.
     void keyboardKey(int key, bool down, Done done);
 
+    // Prevents the 20 s idle timer from tearing down the portal session while Live Mode streams video.
+    void setKeepAlive(bool keepAlive);
+    // Ensures the portal session is active and returns a duplicated PipeWire remote FD + node id for
+    // zero-flash continuous screen capture (Linux Wayland only).
+    void openPipeWireStream(std::function<void(Result<PipeWireTarget>)> done);
+
     bool isActive() const { return state_ == State::Ready; }
     void close();
+
+signals:
+    void sessionClosed();
 
 private slots:
     void onResponse(uint response, const QVariantMap &results);
@@ -117,6 +145,7 @@ private:
     QDBusConnection bus_;
 #endif
     bool registered_{false};
+    bool keepAlive_{false};
 
     State state_{State::Idle};
     QString sessionPath_;

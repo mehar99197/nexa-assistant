@@ -59,9 +59,11 @@ QString Conversation::withoutImageNotes(const QString &text) {
 qsizetype Conversation::firstMessageInBudget() const {
     qsizetype first = messages_.size();
     qsizetype used = 0;
+    qsizetype count = 0;
     for (qsizetype i = messages_.size() - 1; i >= 0; --i) {
         used += weight(messages_.at(i));
-        if (used > historyBudget_ && first < messages_.size()) break;
+        ++count;
+        if ((used > historyBudget_ || (maxMessages_ > 0 && count > maxMessages_)) && first < messages_.size()) break;
         first = i;
     }
     while (first > 0 && first < messages_.size() && messages_.at(first).role != Role::User) --first;

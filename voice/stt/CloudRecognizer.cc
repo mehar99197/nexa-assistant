@@ -3,6 +3,7 @@
 #include "core/net/HttpClient.h"
 #include "voice/Wav.h"
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -55,6 +56,32 @@ QString CloudRecognizer::name() const {
     return u"%1 %2"_s.arg(settings_.providerName, settings_.model);
 }
 
+QString CloudRecognizer::isoLanguageCode(const QString &language) {
+    QString norm = language.trimmed().toLower();
+    if (norm.isEmpty() || norm == u"auto"_s || norm == u"detect"_s) return {};
+
+    static const QHash<QString, QString> kNames{
+        {u"urdu"_s, u"ur"_s},       {u"english"_s, u"en"_s},   {u"arabic"_s, u"ar"_s},
+        {u"hindi"_s, u"hi"_s},      {u"punjabi"_s, u"pa"_s},   {u"panjabi"_s, u"pa"_s},
+        {u"persian"_s, u"fa"_s},    {u"farsi"_s, u"fa"_s},     {u"pashto"_s, u"ps"_s},
+        {u"spanish"_s, u"es"_s},    {u"french"_s, u"fr"_s},    {u"german"_s, u"de"_s},
+        {u"turkish"_s, u"tr"_s},    {u"chinese"_s, u"zh"_s},   {u"mandarin"_s, u"zh"_s},
+        {u"japanese"_s, u"ja"_s},   {u"korean"_s, u"ko"_s},    {u"russian"_s, u"ru"_s},
+        {u"portuguese"_s, u"pt"_s}, {u"italian"_s, u"it"_s},   {u"dutch"_s, u"nl"_s},
+        {u"indonesian"_s, u"id"_s}, {u"malay"_s, u"ms"_s},     {u"bengali"_s, u"bn"_s},
+    };
+    if (const auto it = kNames.constFind(norm); it != kNames.cend()) return it.value();
+
+    // Strip a BCP-47 region/script subtag like "ur-PK", "en_US", or "zh-Hans".
+    static const QRegularExpression localeRe(u"^([a-z]{2,3})[-_](?:[a-z]{2}|[a-z]{4})$"_s);
+    if (const QRegularExpressionMatch m = localeRe.match(norm); m.hasMatch()) {
+        return m.captured(1);
+    }
+
+    static const QRegularExpression isoRe(u"^[a-z]{2,3}$"_s);
+    return isoRe.match(norm).hasMatch() ? norm : QString();
+}
+
 bool CloudRecognizer::usesTranscriptionEndpoint(const QString &model) {
     static const QRegularExpression transcription(
         u"whisper|transcri|(?:^|[/_-])asr|nova-|parakeet|voxtral|chirp|universal-|solaria|speech-to-text|stt-"_s,
@@ -86,7 +113,9 @@ MultipartForm CloudRecognizer::transcriptionForm(const Settings &settings, const
     MultipartForm form;
     form.addField(u"model"_s, settings.model);
     form.addField(u"response_format"_s, u"json"_s);
-    if (!settings.language.isEmpty() && settings.language != u"auto"_s) form.addField(u"language"_s, settings.language);
+    if (const QString lang = isoLanguageCode(settings.language); !lang.isEmpty()) {
+        form.addField(u"language"_s, lang);
+    }
     if (!prompt.isEmpty()) form.addField(u"prompt"_s, prompt);
     form.addFile(u"file"_s, u"speech.wav"_s, "audio/wav", wav);
     return form;

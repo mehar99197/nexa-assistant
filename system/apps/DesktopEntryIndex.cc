@@ -73,7 +73,46 @@ bool executableExists(const QString &program) {
     return !QStandardPaths::findExecutable(program).isEmpty();
 }
 
+QString compactName(const QString &lowerName) {
+    QString out;
+    out.reserve(lowerName.size());
+    for (const QChar c : lowerName) {
+        if (c.isLetterOrNumber()) out.append(c);
+    }
+    return out;
+}
+
 } // namespace
+
+struct DesktopEntryIndex::FastIndex {
+    struct EntryMeta {
+        QString name;
+        QString generic;
+        QString executable;
+        QString id;
+        QString idLast;
+        QString compact;
+        QStringList nameWords;
+        QStringList genericWords;
+        QStringList execWords;
+        QStringList lowerKeywords;
+        bool nativeGnome{false};
+    };
+
+    struct ScoredRef {
+        int index{0};
+        double score{0};
+    };
+
+    bool gnome{false};
+    QList<EntryMeta> meta;
+    // O(1) lookup for exact name/exec/id/prefix/generic/keyword/alias -> pre-sorted candidates
+    QHash<QString, QList<ScoredRef>> direct;
+    // O(1) inverted word index for multi-word queries
+    QHash<QString, QList<int>> byWord;
+    // O(1) memoization for repeated queries (e.g. AppIntent::match immediately followed by open_app)
+    mutable QHash<QString, QList<Match>> queryCache;
+};
 
 DesktopEntryIndex::DesktopEntryIndex(QStringList dataDirs, QStringList desktops, QObject *parent)
     : QObject(parent), dataDirs_(std::move(dataDirs)), desktops_(std::move(desktops)) {
@@ -84,29 +123,133 @@ DesktopEntryIndex::~DesktopEntryIndex() {
     pool_.waitForDone();
 }
 
+std::shared_ptr<DesktopEntryIndex::FastIndex> DesktopEntryIndex::buildIndex(const QList<DesktopEntry> &entries, bool gnome) {
+    auto idx = std::make_shared<FastIndex>();
+    idx->gnome = gnome;
+    idx->meta.reserve(entries.size());
+    idx->direct.reserve(entries.size() * 4);
+    idx->byWord.reserve(entries.size() * 3);
+
+    const auto addDirect = [&idx](const QString &key, int entryIdx, double score) {
+        if (key.size() < 2) return;
+        QList<FastIndex::ScoredRef> &bucket = idx->direct[key];
+        for (FastIndex::ScoredRef &existing : bucket) {
+            if (existing.index == entryIdx) {
+                existing.score = std::max(existing.score, score);
+                return;
+            }
+        }
+        bucket.append(FastIndex::ScoredRef{entryIdx, score});
+    };
+
+    const auto addWord = [&idx](const QString &word, int entryIdx) {
+        if (word.size() < 2) return;
+        QList<int> &bucket = idx->byWord[word];
+        if (bucket.isEmpty() || bucket.last() != entryIdx) bucket.append(entryIdx);
+    };
+
+    for (int i = 0; i < int(entries.size()); ++i) {
+        const DesktopEntry &entry = entries.at(i);
+        FastIndex::EntryMeta m;
+        m.name = entry.name.toLower().simplified();
+        m.generic = entry.genericName.toLower().simplified();
+        m.executable = entry.executableName().toLower();
+        m.id = entry.id.toLower();
+        if (m.id.endsWith(u".desktop")) m.id.chop(8);
+        m.idLast = m.id.section(u'.', -1);
+        m.compact = compactName(m.name);
+        m.nameWords = words(m.name);
+        m.genericWords = words(m.generic);
+        m.execWords = words(m.executable);
+        m.nativeGnome = gnome && entry.id.startsWith(u"org.gnome.");
+        m.lowerKeywords.reserve(entry.keywords.size());
+        for (const QString &kw : entry.keywords) m.lowerKeywords.append(kw.toLower());
+
+        addDirect(m.name, i, 1.0);
+        addDirect(m.executable, i, 1.0);
+        addDirect(m.idLast, i, 1.0);
+        addDirect(m.id, i, 1.0);
+
+        // Unspaced compact form ("googlechrome" -> Google Chrome)
+        if (!m.compact.isEmpty() && m.compact != m.name) addDirect(m.compact, i, 0.98);
+
+        // Space/dash prefixes ("firefox" -> "Firefox ESR", "google" -> "google-chrome")
+        if (const qsizetype sp = m.name.indexOf(u' '); sp > 1) addDirect(m.name.left(sp), i, 0.95);
+        if (const qsizetype dash = m.executable.indexOf(u'-'); dash > 1) addDirect(m.executable.left(dash), i, 0.95);
+        if (const qsizetype dash = m.idLast.indexOf(u'-'); dash > 1) addDirect(m.idLast.left(dash), i, 0.95);
+
+        if (!m.generic.isEmpty()) addDirect(m.generic, i, 0.9);
+        for (const QString &kw : m.lowerKeywords) addDirect(kw, i, 0.85);
+
+        // Spoken aliases for common apps (e.g. "chrome" -> google-chrome, "vscode" -> code, "edge" -> msedge)
+        if (m.executable.startsWith(u"google-chrome"_s) || m.executable == u"chrome"_s || m.executable == u"chrome.exe"_s) {
+            addDirect(u"chrome"_s, i, 0.98);
+            addDirect(u"google chrome"_s, i, 0.98);
+        } else if (m.executable.startsWith(u"microsoft-edge"_s) || m.executable == u"msedge"_s || m.executable == u"msedge.exe"_s) {
+            addDirect(u"edge"_s, i, 0.98);
+            addDirect(u"msedge"_s, i, 0.98);
+        } else if (m.executable == u"code"_s || m.executable == u"code.exe"_s) {
+            addDirect(u"vscode"_s, i, 0.98);
+            addDirect(u"vs code"_s, i, 0.98);
+        } else if (m.executable == u"gnome-calculator"_s || m.executable == u"calc"_s || m.executable == u"calc.exe"_s) {
+            addDirect(u"calc"_s, i, 0.95);
+        }
+
+        for (const QString &w : m.nameWords) {
+            addWord(w, i);
+            addDirect(w, i, 0.85);
+        }
+        for (const QString &w : m.genericWords) {
+            addWord(w, i);
+            addDirect(w, i, 0.85);
+        }
+        idx->meta.append(std::move(m));
+    }
+
+    const auto rank = [&entries, &idx](const FastIndex::ScoredRef &a, const FastIndex::ScoredRef &b) {
+        if (a.score != b.score) return a.score > b.score;
+        const bool nativeA = idx->meta.at(a.index).nativeGnome;
+        const bool nativeB = idx->meta.at(b.index).nativeGnome;
+        if (nativeA != nativeB) return nativeA;
+        return entries.at(a.index).name.size() < entries.at(b.index).name.size();
+    };
+    for (auto it = idx->direct.begin(); it != idx->direct.end(); ++it) {
+        std::stable_sort(it.value().begin(), it.value().end(), rank);
+    }
+    return idx;
+}
+
+void DesktopEntryIndex::adoptEntries(QList<DesktopEntry> entries, std::shared_ptr<FastIndex> index) {
+    entries_ = std::move(entries);
+    index_ = std::move(index);
+    ready_ = true;
+    emit ready(int(entries_.size()));
+}
+
 void DesktopEntryIndex::refresh() {
     const QStringList dirs = dataDirs_;
     const QStringList desktops = desktops_;
+    const bool gnome = desktops.contains(u"GNOME"_s, Qt::CaseInsensitive);
     const QPointer<DesktopEntryIndex> self(this);
-    pool_.start([self, dirs, desktops, this] {
+    pool_.start([self, dirs, desktops, gnome, this] {
         QElapsedTimer timer;
         timer.start();
         QList<DesktopEntry> entries = scan(dirs, desktops, DesktopEntry::preferredLocales());
+        std::shared_ptr<FastIndex> index = buildIndex(entries, gnome);
         qCDebug(lcApp) << "Indexed" << entries.size() << "applications in" << timer.elapsed() << "ms";
         // `this` stays valid: the destructor waits for the pool before anything is torn down.
-        QMetaObject::invokeMethod(this, [self, entries = std::move(entries)]() mutable {
+        QMetaObject::invokeMethod(this, [self, entries = std::move(entries), index = std::move(index)]() mutable {
             if (!self) return;
-            self->entries_ = std::move(entries);
-            self->ready_ = true;
-            emit self->ready(int(self->entries_.size()));
+            self->adoptEntries(std::move(entries), std::move(index));
         }, Qt::QueuedConnection);
     });
 }
 
 void DesktopEntryIndex::refreshNow() {
-    entries_ = scan(dataDirs_, desktops_, DesktopEntry::preferredLocales());
-    ready_ = true;
-    emit ready(int(entries_.size()));
+    QList<DesktopEntry> entries = scan(dataDirs_, desktops_, DesktopEntry::preferredLocales());
+    const bool gnome = desktops_.contains(u"GNOME"_s, Qt::CaseInsensitive);
+    std::shared_ptr<FastIndex> index = buildIndex(entries, gnome);
+    adoptEntries(std::move(entries), std::move(index));
 }
 
 QStringList DesktopEntryIndex::defaultDataDirs() {
@@ -225,6 +368,73 @@ double DesktopEntryIndex::matchScore(const DesktopEntry &entry, const QString &q
 }
 
 QList<DesktopEntryIndex::Match> DesktopEntryIndex::search(const QString &query, int limit) const {
+    if (limit <= 0 || entries_.isEmpty()) return {};
+    const QString q = normalizeQuery(query);
+    if (q.size() < 2) return {};
+
+    if (index_) {
+        if (const auto cached = index_->queryCache.constFind(q); cached != index_->queryCache.cend()) {
+            const QList<Match> &stored = cached.value();
+            if (stored.size() >= limit || stored.size() < 8) {
+                return stored.size() > limit ? stored.first(limit) : stored;
+            }
+        }
+        // O(1) direct hash path for exact, alias, prefix, generic, keyword or single-word hits
+        if (const auto direct = index_->direct.constFind(q); direct != index_->direct.cend()) {
+            const QList<FastIndex::ScoredRef> &refs = direct.value();
+            // When the caller only wants top matches (or we have exact/prefix hits ≥ 0.90), no typo scan can beat them.
+            if (!refs.isEmpty() && (limit == 1 || refs.first().score >= 0.85)) {
+                QList<Match> out;
+                const qsizetype cap = std::min<qsizetype>(refs.size(), std::max(limit, 8));
+                out.reserve(cap);
+                for (qsizetype i = 0; i < cap; ++i) {
+                    out.append(Match{entries_.at(refs.at(i).index), refs.at(i).score});
+                }
+                if (index_->queryCache.size() > 512) index_->queryCache.clear();
+                index_->queryCache.insert(q, out);
+                return out.size() > limit ? out.first(limit) : out;
+            }
+        }
+        // O(k) inverted-index path for multi-word queries ("visual studio code")
+        const QStringList qWords = words(q);
+        if (qWords.size() > 1) {
+            const QList<int> *smallest = nullptr;
+            for (const QString &w : qWords) {
+                const auto wit = index_->byWord.constFind(w);
+                if (wit == index_->byWord.cend()) {
+                    smallest = nullptr;
+                    break;
+                }
+                if (!smallest || wit->size() < smallest->size()) smallest = &wit.value();
+            }
+            if (smallest && !smallest->isEmpty()) {
+                QList<Match> matches;
+                for (const int idx : *smallest) {
+                    const FastIndex::EntryMeta &m = index_->meta.at(idx);
+                    if (containsAllWords(m.nameWords, qWords) || containsAllWords(m.genericWords, qWords)) {
+                        const double exact = (q == m.name || q == m.executable || q == m.idLast || q == m.id) ? 1.0
+                                           : (m.name.startsWith(q + u' ') ? 0.95 : (!m.generic.isEmpty() && q == m.generic ? 0.9 : 0.85));
+                        matches.append(Match{entries_.at(idx), exact});
+                    }
+                }
+                if (!matches.isEmpty()) {
+                    const bool gnome = index_->gnome;
+                    std::stable_sort(matches.begin(), matches.end(), [gnome](const Match &a, const Match &b) {
+                        if (a.score != b.score) return a.score > b.score;
+                        const bool nativeA = gnome && a.entry.id.startsWith(u"org.gnome.");
+                        const bool nativeB = gnome && b.entry.id.startsWith(u"org.gnome.");
+                        if (nativeA != nativeB) return nativeA;
+                        return a.entry.name.size() < b.entry.name.size();
+                    });
+                    if (matches.size() > std::max(limit, 8)) matches.resize(std::max(limit, 8));
+                    if (index_->queryCache.size() > 512) index_->queryCache.clear();
+                    index_->queryCache.insert(q, matches);
+                    return matches.size() > limit ? matches.first(limit) : matches;
+                }
+            }
+        }
+    }
+
     const bool gnome = desktops_.contains(u"GNOME"_s, Qt::CaseInsensitive);
     QList<Match> matches;
     for (const DesktopEntry &entry : entries_) {
@@ -239,17 +449,38 @@ QList<DesktopEntryIndex::Match> DesktopEntryIndex::search(const QString &query, 
         if (nativeA != nativeB) return nativeA;
         return a.entry.name.size() < b.entry.name.size();
     });
+    if (index_) {
+        QList<Match> toCache = matches;
+        if (toCache.size() > std::max(limit, 8)) toCache.resize(std::max(limit, 8));
+        if (index_->queryCache.size() > 512) index_->queryCache.clear();
+        index_->queryCache.insert(q, std::move(toCache));
+    }
     if (matches.size() > limit) matches.resize(limit);
     return matches;
 }
 
 std::optional<DesktopEntryIndex::Match> DesktopEntryIndex::best(const QString &query) const {
+    if (index_) {
+        const QString q = normalizeQuery(query);
+        if (q.size() < 2) return std::nullopt;
+        if (const auto direct = index_->direct.constFind(q); direct != index_->direct.cend() && !direct->isEmpty()) {
+            const FastIndex::ScoredRef &top = direct->first();
+            return Match{entries_.at(top.index), top.score};
+        }
+    }
     const QList<Match> matches = search(query, 1);
     if (matches.isEmpty()) return std::nullopt;
     return matches.first();
 }
 
 double DesktopEntryIndex::score(const QString &query) const {
+    if (index_) {
+        const QString q = normalizeQuery(query);
+        if (q.size() < 2) return 0.0;
+        if (const auto direct = index_->direct.constFind(q); direct != index_->direct.cend() && !direct->isEmpty()) {
+            return direct->first().score;
+        }
+    }
     const std::optional<Match> match = best(query);
     return match ? match->score : 0.0;
 }

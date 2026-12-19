@@ -17,7 +17,8 @@ constexpr qsizetype kMaxPartial = 320;
 constexpr qsizetype kMinSplit = 80;
 
 bool isTerminator(QChar c) {
-    return c == u'.' || c == u'!' || c == u'?' || c == u'…' || c == u'。' || c == u'！' || c == u'？';
+    return c == u'.' || c == u'!' || c == u'?' || c == u'…' || c == u'。' || c == u'！' || c == u'？'
+           || c == u'\u06D4' || c == u'\u061F';   // Urdu full stop (۔) and Arabic/Urdu question mark (؟)
 }
 
 // Characters that may follow a terminator and still belong to the sentence: ."  !)  ?**
@@ -72,7 +73,9 @@ qsizetype sentenceEnd(QStringView text, bool final) {
 // Where to cut a long partial line: after its last clause separator, else its last space.
 qsizetype softBreak(QStringView text) {
     const QStringView window = text.first(kMaxPartial);
-    for (const QStringView separator : {QStringView(u", "), QStringView(u"; "), QStringView(u": "), QStringView(u" – "), QStringView(u" — ")}) {
+    for (const QStringView separator : {QStringView(u", "), QStringView(u"; "), QStringView(u": "),
+                                        QStringView(u"\u060C "), QStringView(u"\u061B "),
+                                        QStringView(u" – "), QStringView(u" — ")}) {
         const qsizetype at = window.lastIndexOf(separator);
         if (at >= kMinSplit) return at + 1;
     }

@@ -190,6 +190,8 @@ void RemoteServer::stop() {
     http_.reset();
     speeches_.clear();
     speaker_.clear();
+    liveSpeaker_.clear();
+    lastLiveFramePushMs_ = 0;
     const bool wasRunning = running_;
     running_ = false;
     tlsRunning_ = false;
@@ -269,6 +271,8 @@ void RemoteServer::setUpRoutes() {
                 [this](const QHttpServerRequest &request) { return pairRoute(request); });
     http->route(u"/api/upload"_s, QHttpServerRequest::Method::Post,
                 [this](const QHttpServerRequest &request) { return uploadRoute(request); });
+    http->route(u"/api/live/frame"_s, QHttpServerRequest::Method::Get,
+                [this](const QHttpServerRequest &request) { return liveFrameRoute(request); });
     http->route(u"/speech/<arg>"_s, QHttpServerRequest::Method::Get,
                 [this](const QString &file) { return speechRoute(file); });
     http->route(u"/<arg>"_s, QHttpServerRequest::Method::Get, [this](const QString &name) { return staticFile(name); });
@@ -429,6 +433,26 @@ QHttpServerResponse RemoteServer::uploadRoute(const QHttpServerRequest &request)
     return noStore(QHttpServerResponse(QJsonObject{{u"ok"_s, true}, {u"saved"_s, int(savedPaths.size())}}));
 }
 
+QHttpServerResponse RemoteServer::liveFrameRoute(const QHttpServerRequest &request) {
+    const QByteArray auth = QByteArray(request.headers().value("Authorization")).trimmed();
+    QString token;
+    if (auth.size() > 7 && auth.left(7).compare("bearer ", Qt::CaseInsensitive) == 0) {
+        token = QString::fromUtf8(auth.mid(7).trimmed());
+    }
+    if (token.isEmpty() || !pairing_->authenticate(token)) {
+        return noStore(QHttpServerResponse(QJsonObject{{u"error"_s, tr("Invalid or missing device token.")}},
+                                           QHttpServerResponse::StatusCode::Unauthorized));
+    }
+    if (!host_->liveState().active) {
+        return noStore(QHttpServerResponse(QHttpServerResponse::StatusCode::NotFound));
+    }
+    const QByteArray jpeg = host_->liveFrameJpeg();
+    if (jpeg.isEmpty()) {
+        return noStore(QHttpServerResponse(QHttpServerResponse::StatusCode::NotFound));
+    }
+    return noStore(QHttpServerResponse(QByteArrayLiteral("image/jpeg"), jpeg));
+}
+
 bool RemoteServer::allowPairingAttempt(const QHostAddress &from) {
     const QDateTime now = QDateTime::currentDateTimeUtc();
     const auto lastMinute = [&now](QList<QDateTime> &times) {
@@ -491,6 +515,12 @@ void RemoteServer::acceptSockets() {
             for (const RemoteApproval &waiting : host_->approvals()) {
                 session->send(remote::approval(waiting.id, waiting.agent, waiting.tool, waiting.question));
             }
+            const remote::LiveState live = host_->liveState();
+            session->send(remote::liveState(live));
+            if (live.active) {
+                const QString overlay = host_->liveOverlayJson();
+                if (!overlay.isEmpty()) session->send(remote::liveOverlay(overlay));
+            }
             emit clientsChanged(clientCount());
         });
         connect(session, &RemoteSession::textRequest, this,
@@ -500,6 +530,10 @@ void RemoteServer::acceptSockets() {
         connect(session, &RemoteSession::cancelRequested, this, [this] { host_->cancel(); });
         connect(session, &RemoteSession::unlockRequested, this, [this] { host_->unlock(); });
         connect(session, &RemoteSession::answered, this, [this](quint64 id, bool allow) { host_->answer(id, allow); });
+        connect(session, &RemoteSession::liveActionRequested, this,
+                [this](const QString &action, const QString &arg, quint64 id, bool allow) {
+                    host_->handleLiveAction(action, arg, id, allow);
+                });
         connect(session, &RemoteSession::closed, this, [this, session] {
             sessions_.removeOne(session);
             session->deleteLater();
@@ -549,6 +583,11 @@ void RemoteServer::handleAudio(RemoteSession *session, const QByteArray &pcm) {
             return;
         }
         from->send(remote::transcript(words));
+        if (self->host_->liveState().active) {
+            self->liveSpeaker_ = from;
+            self->speaker_ = from;
+            if (self->host_->handleLiveVoice(words)) return;
+        }
         if (self->refuseWhenBusy(from)) return;
         self->speaker_ = from;
         self->pendingSource_ = u"phone-voice"_s;
@@ -642,6 +681,38 @@ void RemoteServer::onApprovalAsked(quint64 id, const QString &agent, const QStri
 
 void RemoteServer::onApprovalSettled(quint64 id, bool allowed) {
     broadcast(remote::settled(id, allowed));
+}
+
+void RemoteServer::onLiveStateChanged(const remote::LiveState &state) {
+    if (!state.active) liveSpeaker_.clear();
+    broadcast(remote::liveState(state));
+}
+
+void RemoteServer::onLiveFrameReady(quint64 seq, int width, int height, int realWidth, int realHeight) {
+    if (clientCount() <= 0) return;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (lastLiveFramePushMs_ > 0 && (nowMs - lastLiveFramePushMs_) < 450) return;
+    lastLiveFramePushMs_ = nowMs;
+    broadcast(remote::liveFrame(seq, width, height, realWidth, realHeight));
+}
+
+void RemoteServer::onLiveOverlayChanged(const QString &sceneJson) {
+    if (clientCount() <= 0) return;
+    broadcast(remote::liveOverlay(sceneJson));
+}
+
+void RemoteServer::onLiveReplySpeak(const QString &text) {
+    const QString trimmed = text.trimmed();
+    const QPointer<RemoteSession> to = liveSpeaker_;
+    if (trimmed.isEmpty() || !to || !to->isAuthenticated()) return;
+    const QPointer<RemoteServer> self(this);
+    host_->renderSpeech(trimmed, [self, to](Result<QByteArray> wav) {
+        if (!self || !to || !wav) return;
+        self->pruneSpeeches();
+        const QString id = randomId();
+        self->speeches_.insert(id, Speech{wav.value(), QDateTime::currentDateTimeUtc().addSecs(kSpeechLifetimeSeconds)});
+        to->send(remote::speech(u"/speech/%1.wav"_s.arg(id)));
+    });
 }
 
 void RemoteServer::setRoutes(const QList<RemoteRoute> &routes) {

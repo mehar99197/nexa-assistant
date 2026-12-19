@@ -22,6 +22,7 @@ public:
     bool isAvailable() const override;
     QString unavailableReason() const override;
     void apps(std::function<void(Result<QList<AtspiApp>>)> done) override;
+    void appsForScope(const QString &scope, std::function<void(Result<QList<AtspiApp>>)> done) override;
     void texts(const QList<TextRequest> &requests, std::function<void(QHash<atspi::NodeRef, QString>)> done) override;
     void text(const atspi::NodeRef &ref, int offset, int maxChars, std::function<void(Result<TextSlice>)> done) override;
     void actions(const atspi::NodeRef &ref, std::function<void(Result<QStringList>)> done) override;

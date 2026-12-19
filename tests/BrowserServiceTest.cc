@@ -3,6 +3,8 @@
 
 #include "core/mcp/McpConnectors.h"
 #include "core/mcp/McpTransport.h"
+#include "core/net/HttpClient.h"
+#include "core/tools/ToolRegistry.h"
 #include "system/browser/BrowserService.h"
 #include "system/browser/PlaywrightInstaller.h"
 
@@ -49,7 +51,10 @@ TEST_CASE("The plan: the user's own browser when the extension is there, Nexa's 
     config.mode = u"off"_s;
     CHECK(BrowserService::planFor(config, {chrome(true)}, false).mode == BrowserPlan::Mode::Off);
 
+    // "auto" avoids the manual Allow dialog by picking NexaProfile unless an extension token is configured.
     config.mode = u"auto"_s;
+    CHECK(BrowserService::planFor(config, {chrome(true)}, false).mode == BrowserPlan::Mode::NexaProfile);
+    config.extensionToken = u"PLAYWRIGHT_MCP_EXTENSION_TOKEN=secret-token"_s;
     const BrowserPlan own = BrowserService::planFor(config, {chrome(true)}, false);
     CHECK(own.mode == BrowserPlan::Mode::Extension);
     CHECK(own.profile == u"Profile 1"_s);
@@ -65,6 +70,8 @@ TEST_CASE("The plan: the user's own browser when the extension is there, Nexa's 
     CHECK(BrowserService::planFor(config, {chrome(true)}, false).mode == BrowserPlan::Mode::NexaProfile);
 
     config.mode = u"extension"_s;
+    config.extensionToken.clear();
+    CHECK(BrowserService::planFor(config, {chrome(true)}, false).mode == BrowserPlan::Mode::Extension);
     const BrowserPlan missing = BrowserService::planFor(config, {chrome(false)}, false);
     CHECK(missing.mode == BrowserPlan::Mode::Unavailable);
     CHECK(missing.reason.contains(u"Settings → Browser"_s));
@@ -78,11 +85,15 @@ TEST_CASE("The plan: the user's own browser when the extension is there, Nexa's 
 
 TEST_CASE("The server's command line: one argument per value, the token only in the environment") {
     BrowserConfig config;
+    config.extensionToken = u"PLAYWRIGHT_MCP_EXTENSION_TOKEN=secret-token"_s;
     const BrowserPlan own = BrowserService::planFor(config, {chrome(true)}, false);
-    const McpServerConfig server = BrowserService::serverConfigFor(own, kPaths, u"secret-token"_s);
+    const McpServerConfig server = BrowserService::serverConfigFor(own, kPaths, config.extensionToken);
     CHECK(server.command == u"/usr/bin/node"_s);
     CHECK(server.arguments.first() == kPaths.cli);
     CHECK(server.arguments.contains(u"--no-webmcp"_s));
+    const qsizetype settleAt = server.arguments.indexOf(u"--timeout-settle"_s);
+    REQUIRE(settleAt >= 0);
+    CHECK(server.arguments.at(settleAt + 1) == u"50"_s);
     CHECK(server.arguments.contains(u"--extension"_s));
     const qsizetype at = server.arguments.indexOf(u"--profile-dir-name"_s);
     REQUIRE(at >= 0);
@@ -183,4 +194,28 @@ TEST_CASE("The installer reads Node's version and asks npm for the pinned packag
     PlaywrightInstaller installer(u"/nonexistent/prefix"_s);
     CHECK_FALSE(installer.isInstalled());
     CHECK(installer.cliPath() == u"/nonexistent/prefix/node_modules/@playwright/mcp/cli.js"_s);
+}
+
+TEST_CASE("BrowserService::claimsBrowserApp and ensureReady respect browser state") {
+    ToolRegistry tools;
+    HttpClient http;
+    PlaywrightInstaller installer(u"/nonexistent/prefix"_s);
+    BrowserService service(&tools, &http, &installer);
+
+    // Off by default: claims nothing and ensureReady answers false immediately.
+    BrowserConfig off;
+    off.enabled = false;
+    service.apply(off);
+    CHECK_FALSE(service.claimsBrowserApp(u"chrome"_s));
+    CHECK_FALSE(service.claimsBrowserApp(u"edge"_s));
+    CHECK_FALSE(service.claimsBrowserApp(u"firefox"_s));
+
+    bool called = false;
+    bool ready = true;
+    service.ensureReady([&](bool ok) {
+        called = true;
+        ready = ok;
+    });
+    CHECK(called);
+    CHECK_FALSE(ready);
 }

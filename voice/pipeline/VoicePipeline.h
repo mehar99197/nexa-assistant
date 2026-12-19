@@ -29,8 +29,8 @@ enum class VoiceState { Idle, Listening, Transcribing, Thinking, Speaking };
 // until the speaker pauses. The transcript leaves through request(); the reply comes back through
 // the reply slots and is spoken sentence by sentence as it streams in. Pressing the key again cuts
 // the speech (and, with barge-in, so does talking). With the wake word on, the microphone stays
-// open and only utterances with the wake name ("Hey Nexa") become requests — transcribed by the local
-// recogniser only, so room audio never leaves the machine. What it hears goes through a listening front (noise
+// open and only utterances with the wake name ("Hey Nexa") become requests. The name is heard on this machine — by
+// the instant spotter and, when one is set, a local recogniser (the second net) — so room audio never leaves it. What it hears goes through a listening front (noise
 // reduction, the voice detector, the wake-name spotter); requests are cut, as said, from a ring of raw audio.
 class VoicePipeline : public QObject {
     Q_OBJECT
@@ -48,6 +48,10 @@ public:
         int endPauseMs{1400};       // this much quiet ends a request (Settings → Voice → Pause before I'm done)
         bool followUps{true};       // after a spoken reply, listen for a follow-up without the name
         int followUpMs{8000};       // …for this long
+        int commandTimeoutMs{8000}; // after the name alone, for the request to start
+        // A conversation: once a spoken request is made, Nexa keeps listening without the name — after every reply,
+        // and after anything it did not catch — with no time limit, until "that's all" (endConversation) or cancel().
+        bool conversation{false};
         int strangerNoticeCooldownMs{30'000};   // rate-limit visible notices when the owner-voice gate drops speech
     };
 
@@ -72,6 +76,14 @@ public:
     VoiceState state() const { return state_; }
     bool canListen() const { return recognizer_ != nullptr; }
     bool canSpeak() const { return speech_ != nullptr; }
+    // Keeps the microphone open in hands-free Live Mode (no wake word needed while Live bar is open
+    // and unmuted; strictly closed on pause/mute/exit).
+    void setLiveHandsFree(bool active);
+    bool isLiveHandsFree() const { return liveHandsFree_; }
+    // Temporarily suspends microphone capture without altering user settings (e.g. while Gemini Live
+    // owns raw 16 kHz PCM capture directly, eliminating dual-mic contention).
+    void setSuspended(bool suspended);
+    bool isSuspended() const { return suspended_; }
     bool wakeWordActive() const;
     QString recognizerName() const;
     QString speechName() const;
@@ -146,6 +158,7 @@ private:
     void say(const QString &sentence);
     void onSpeechFinished();
     void setState(VoiceState state);
+    void drainPendingLiveUtterance();
     void updateMicrophone();
     void applyPauses();             // the front's pause and longest utterance for what is being listened for
 
@@ -172,6 +185,8 @@ private:
     bool followUp_{false};              // the window after a spoken reply is open
     bool followUpIgnoring_{false};      // the speech going on when it opened does not count
     bool followUpCounting_{false};      // speech that began in the window: heard to its end
+    bool conversing_{false};            // a conversation is open (Settings::conversation): listen until it is ended
+    bool fromRecording_{false};         // the request being transcribed came from submitRecording(), not this mic
     double lastRequestLevelDb_{-100.0}; // how loud the owner's last request was
     MicrophoneCheck micCheck_;
     qint64 micSamples_{0};              // heard since Nexa started: the check's clock
@@ -197,6 +212,10 @@ private:
     bool replyActive_{false};
     bool speakReply_{false};
     bool spokeReply_{false};
+    bool liveHandsFree_{false};
+    bool suspended_{false};
+    qint64 liveMuteUntilSample_{0};
+    QByteArray pendingLiveUtterance_;
 };
 
 } // namespace nexa

@@ -29,11 +29,14 @@ QIcon trayMenuIcon(const QString &themeName, QStyle::StandardPixmap fallback) {
 } // namespace
 
 TrayIcon::TrayIcon(MainWindow *window, AppController *controller, QObject *parent)
-    : QObject(parent), window_(window) {
+    : QObject(parent), window_(window), controller_(controller) {
     if (!isAvailable()) return;
 
     auto *menu = new QMenu(window);
     showAction_ = menu->addAction(tr("Show Nexa"), this, &TrayIcon::toggleWindow);
+    liveAction_ = menu->addAction(trayMenuIcon(u"media-record"_s, QStyle::SP_MediaPlay),
+                                  tr("Nexa Live (Ctrl+Space)"), window,
+                                  [window] { emit window->liveModeRequested(); });
     if (VoicePipeline *voice = controller->voice()) {
         menu->addAction(trayMenuIcon(u"audio-input-microphone"_s, QStyle::SP_MediaVolume), tr("Talk"), voice,
                         &VoicePipeline::toggleListening);
@@ -53,6 +56,9 @@ TrayIcon::TrayIcon(MainWindow *window, AppController *controller, QObject *paren
     // The menu says "Hide" while the window is up, and "Show" while it is not.
     connect(menu, &QMenu::aboutToShow, this, [this] {
         showAction_->setText(window_->isVisible() ? tr("Hide Nexa") : tr("Show Nexa"));
+        if (liveAction_ && controller_) {
+            liveAction_->setText(controller_->isLiveModeActive() ? tr("Exit Nexa Live") : tr("Nexa Live (Ctrl+Space)"));
+        }
     });
 
     icon_ = new QSystemTrayIcon(QApplication::windowIcon(), this);

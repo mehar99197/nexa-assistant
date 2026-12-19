@@ -91,3 +91,26 @@ TEST_CASE("android_wait_for answers as soon as the words are on the screen") {
     CHECK(never.error().code == ErrorCode::Timeout);
     CHECK(never.error().message.startsWith(u"\"Nothing like this\" did not appear within 0.6 s."_s));
 }
+
+TEST_CASE("android_tap and android_type resolve visible labels automatically even without a prior snapshot") {
+    Rig rig;
+    // No android_snapshot called first — resolveUiElement dumps the UI hierarchy automatically.
+    const Result<ToolResult> tapped = rig.run(u"android_tap"_s, {{u"label"_s, u"Search"_s}});
+    REQUIRE(tapped);
+    CHECK(tapped.value().text == u"Tapped \"Search\" (p2) at 978, 138 on the phone."_s);
+
+    const Result<ToolResult> typedAndSubmitted =
+        rig.run(u"android_type"_s, {{u"label"_s, u"Search"_s}, {u"text"_s, u"nexa"_s}, {u"submit"_s, true}});
+    REQUIRE(typedAndSubmitted);
+    CHECK(typedAndSubmitted.value().text == u"Tapped \"Search\" (p2), then typed 4 characters and pressed Enter on the phone."_s);
+
+    const Result<ToolResult> missing = rig.run(u"android_tap"_s, {{u"label"_s, u"NoSuchButton"_s}});
+    REQUIRE_FALSE(missing);
+    CHECK(missing.error().code == ErrorCode::NotFound);
+
+    const Result<ToolResult> cam = rig.run(u"android_camera_photo"_s, {{u"take_photo"_s, true}});
+    REQUIRE(cam);
+    CHECK(cam.value().text.contains(u"Phone camera photo & viewfinder attached"_s));
+    REQUIRE(cam.value().image.has_value());
+    CHECK(cam.value().image->mimeType == u"image/jpeg"_s);
+}
