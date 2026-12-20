@@ -14,6 +14,7 @@ class QFrame;
 class QHBoxLayout;
 class QLabel;
 class QPushButton;
+class QStackedWidget;
 class QVBoxLayout;
 class QLineEdit;
 class QListWidget;
@@ -61,6 +62,8 @@ public:
     bool isHandsFree() const { return handsFree_; }
     void setHandsFree(bool enabled);
     void setLiveActive(bool active);
+    bool isMoreOpen() const;
+    void closeMore();
     void clear();
     // Hardcore mode: the PC's keyboard and mouse are locked (a red bar with Unlock PC), and until when.
     void setLocked(bool locked, const QString &text);
@@ -95,8 +98,13 @@ private:
     // or when the page is short (the keyboard is up), so the core never covers its own title.
     void layoutPresence();
     void refreshIcons();
+    QWidget *buildMoreSheet();
 
     ThemeTokens tokens_;
+    QStackedWidget *views_{nullptr};
+    QWidget *chatView_{nullptr};
+    QWidget *moreSheet_{nullptr};
+    QPushButton *handsFreeButton_{nullptr};
     ElidedLabel *status_{nullptr};      // cut with "…" to the width there is, never wider than the phone
     NexaCoreWidget *brandCore_{nullptr};
     QWidget *presence_{nullptr};

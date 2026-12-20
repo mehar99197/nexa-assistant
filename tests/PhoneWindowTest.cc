@@ -33,7 +33,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QStackedWidget>
@@ -357,40 +357,29 @@ TEST_CASE("Over the network the phone app shows Nexa's fingerprint and trusts it
     f.address->setText(u"%1:%2"_s.arg(lan).arg(f.port));
     f.code->setText(f.pairing.code());
 
-    // The dialog is modal: a timer plays the user, who compares the fingerprints and trusts.
-    QString shown;
-    int dialogs = 0;
-    QTimer user;
-    user.setInterval(50);
-    QObject::connect(&user, &QTimer::timeout, [&] {
-        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-        if (!box) return;
-        ++dialogs;
-        shown = box->informativeText();
-        for (QAbstractButton *button : box->buttons()) {
-            if (box->buttonRole(button) == QMessageBox::AcceptRole) {
-                button->click();
-                return;
-            }
-        }
-    });
-    user.start();
+    // The trust screen opens in-window (no floating QMessageBox): verify the full fingerprint is shown and clickable.
     f.clickPair();
+    auto *trustPage = f.window.findChild<QWidget *>(u"trustPage"_s);
+    auto *trustFingerprint = f.window.findChild<QPlainTextEdit *>(u"trustFingerprintEdit"_s);
+    auto *trustConfirm = f.window.findChild<QPushButton *>(u"trustConfirmButton"_s);
+    REQUIRE(trustPage);
+    REQUIRE(trustFingerprint);
+    REQUIRE(trustConfirm);
+    REQUIRE(QTest::qWaitFor([&] { return f.pages->currentWidget() == trustPage; }, 10'000));
+    CHECK(trustFingerprint->toPlainText().contains(f.server.fingerprint()));
+    QTest::mouseClick(trustConfirm, Qt::LeftButton);
     REQUIRE(QTest::qWaitFor([&f] { return f.onChat(); }, 20'000));
-    CHECK(dialogs == 1);
-    CHECK(shown.contains(f.server.fingerprint()));
     CHECK(f.settings.fingerprint() == f.server.fingerprint());
     CHECK(f.settings.endpoint().tls);
     CHECK(f.settings.endpoint().host == lan);
     CHECK(f.settings.endpoint().port == f.port);
 
-    // Next time the certificate is known: straight in, no dialog.
+    // Next time the certificate is known: straight in, no trust prompt.
     f.client.disconnectFromNexa();
     CHECK(QTest::qWaitFor([&f] { return f.server.clientCount() == 0; }, 5000));
     f.window.start();
     REQUIRE(QTest::qWaitFor([&f] { return f.onChat(); }, 10'000));
-    CHECK(dialogs == 1);
-    user.stop();
+    CHECK(f.pages->currentWidget() == f.chat);
 }
 
 TEST_CASE("The phone app shows the PC locked, unlocks it, and answers the question a task waits on") {
@@ -612,11 +601,21 @@ TEST_CASE("PhoneWindow syncs PC theme/design tokens and uploads file attachments
     REQUIRE(QTest::qWaitFor([&f] { return !f.shown().isEmpty(); }, 5'000));
     CHECK(f.shown().last().contains(u"report.txt (20 B)"_s));
 
-    // Hands-free voice follow-up switch updates ChatPage state and hint.
+    // Hands-free voice follow-up switch via in-window More sheet updates ChatPage state and hint.
     f.chat->setVoiceAvailable(true);
     CHECK_FALSE(f.chat->isHandsFree());
-    f.chat->setHandsFree(true);
+    auto *moreBtn = f.chat->findChild<QToolButton *>(u"moreButton"_s);
+    auto *handsFreeBtn = f.chat->findChild<QPushButton *>(u"handsFreeButton"_s);
+    auto *moreBackBtn = f.chat->findChild<QToolButton *>(u"moreBackButton"_s);
+    REQUIRE(moreBtn != nullptr);
+    REQUIRE(handsFreeBtn != nullptr);
+    REQUIRE(moreBackBtn != nullptr);
+    QTest::mouseClick(moreBtn, Qt::LeftButton);
+    CHECK(f.chat->isMoreOpen());
+    QTest::mouseClick(handsFreeBtn, Qt::LeftButton);
     CHECK(f.chat->isHandsFree());
+    QTest::mouseClick(moreBackBtn, Qt::LeftButton);
+    CHECK_FALSE(f.chat->isMoreOpen());
     const auto *talkHint = f.chat->findChild<QLabel *>(u"talkHint"_s);
     REQUIRE(talkHint != nullptr);
     CHECK(talkHint->text().contains(u"Hands-free on"_s));

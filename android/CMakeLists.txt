@@ -95,7 +95,7 @@ if(ANDROID)
         QT_ANDROID_APP_NAME "Nexa"
         QT_ANDROID_APP_ICON "@drawable/icon"
         QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
-        QT_ANDROID_VERSION_CODE 171
+        QT_ANDROID_VERSION_CODE 172
         QT_ANDROID_MIN_SDK_VERSION 28
         QT_ANDROID_TARGET_SDK_VERSION ${_nexa_android_target_sdk}
     )

@@ -12,6 +12,12 @@
 #include <memory>
 #include <optional>
 
+class QButtonGroup;
+class QKeyEvent;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QPushButton;
 class QStackedWidget;
 
 namespace nexa {
@@ -45,7 +51,19 @@ public:
     void pairWith(const QString &address, const QString &code, const QString &name);
     PhoneLiveController *phoneLiveController() const { return phoneLive_.get(); }
 
+protected:
+    void keyPressEvent(QKeyEvent *event) override;
+
 private:
+    struct PendingTrust {
+        RemoteEndpoint endpoint;
+        QString code;
+        QString name;
+        QString fingerprint;
+    };
+
+    QWidget *buildTrustPage();
+    QWidget *buildSetupPage();
     void showPairPage(const QString &reason = {});
     void openPcLive(const QString &initialMode = {});
     void openPhoneLive(bool autoStart = true);
@@ -84,6 +102,15 @@ private:
     PairPage *pair_{nullptr};
     ChatPage *chat_{nullptr};
     LivePage *live_{nullptr};
+    QWidget *trustPage_{nullptr};
+    QLabel *trustHostLabel_{nullptr};
+    QPlainTextEdit *trustFingerprintEdit_{nullptr};
+    std::optional<PendingTrust> pendingTrust_;
+    QWidget *setupPage_{nullptr};
+    QLineEdit *setupKeyEdit_{nullptr};
+    QLineEdit *setupModelEdit_{nullptr};
+    QButtonGroup *setupVoiceGroup_{nullptr};
+    QString selectedVoice_;
     std::unique_ptr<PhoneLiveController> phoneLive_;
     remote::LiveState pcLiveState_;
     QString lastOverlayJson_;

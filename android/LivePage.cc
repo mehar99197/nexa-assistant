@@ -799,7 +799,7 @@ void LivePage::syncControls() {
     }
 
     if (targetButton_) {
-        targetButton_->setText(pcMode ? tr("PC Live") : tr("Phone Live"));
+        targetButton_->setText(pcMode ? tr("PC") : tr("Phone"));
         targetButton_->setVisible(pairedAvailable_ || !pcMode);
     }
     if (setupButton_) setupButton_->setVisible(!pcMode);
@@ -900,7 +900,7 @@ void LivePage::syncControls() {
     }
 
     if (exitButton_) {
-        exitButton_->setText(liveActive_ ? tr("Exit Live") : tr("Start Live"));
+        exitButton_->setText(liveActive_ ? tr("Exit") : tr("Start"));
     }
 }
 
@@ -933,16 +933,16 @@ CoreMode LivePage::coreModeForPhase(const QString &phase) const {
 }
 
 QString LivePage::phaseDisplayText(const QString &phase) const {
-    if (phase == u"starting"_s) return tr("Live · Connecting…");
-    if (phase == u"watching"_s) return tr("Live · Watching");
-    if (phase == u"listening"_s) return tr("Live · Listening");
-    if (phase == u"thinking"_s) return tr("Live · Thinking");
-    if (phase == u"acting"_s) return tr("Live · Acting");
-    if (phase == u"guiding"_s) return tr("Live · Guiding");
+    if (phase == u"starting"_s) return tr("Connecting…");
+    if (phase == u"watching"_s) return tr("Watching");
+    if (phase == u"listening"_s) return tr("Listening");
+    if (phase == u"thinking"_s) return tr("Thinking");
+    if (phase == u"acting"_s) return tr("Acting");
+    if (phase == u"guiding"_s) return tr("Guiding");
     if (phase == u"approval"_s) return tr("Approval");
-    if (phase == u"paused"_s) return tr("Live · Paused");
+    if (phase == u"paused"_s) return tr("Paused");
     if (phase == u"stopping"_s) return tr("Stopping…");
-    return target_ == Target::PcLive ? tr("PC Nexa Live") : tr("Phone Nexa Live");
+    return tr("Live");
 }
 
 } // namespace nexa

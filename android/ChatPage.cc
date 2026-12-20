@@ -16,10 +16,11 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScroller>
 #include <QScrollerProperties>
+#include <QStackedWidget>
 #include <QStyle>
 #include <QToolButton>
 #include <QUrl>
@@ -45,7 +46,15 @@ void repolish(QWidget *widget) {
 } // namespace
 
 ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens(ThemeScheme::Dark)) {
-    auto *layout = new QVBoxLayout(this);
+    auto *outerLayout = new QVBoxLayout(this);
+    outerLayout->setContentsMargins(0, 0, 0, 0);
+    outerLayout->setSpacing(0);
+
+    views_ = new QStackedWidget(this);
+    outerLayout->addWidget(views_);
+
+    chatView_ = new QWidget(views_);
+    auto *layout = new QVBoxLayout(chatView_);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
@@ -53,58 +62,37 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     auto *header = new QHBoxLayout;
     header->setContentsMargins(16, 10, 10, 6);
     header->setSpacing(8);
-    brandCore_ = new NexaCoreWidget(this);
+    brandCore_ = new NexaCoreWidget(chatView_);
     brandCore_->setShowNodes(false);
     brandCore_->setDiameter(28);
     brandCore_->setAnimated(false);
     header->addWidget(brandCore_);
-    auto *brand = new QLabel(tr("Nexa"), this);
+    auto *brand = new QLabel(tr("Nexa"), chatView_);
     brand->setObjectName(u"brandTitle"_s);
     header->addWidget(brand);
     header->addStretch();
-    status_ = new ElidedLabel(this);
+    status_ = new ElidedLabel(chatView_);
     status_->setObjectName(u"statusPill"_s);
     header->addWidget(status_);
-    liveButton_ = new QPushButton(tr("Live"), this);
+    liveButton_ = new QPushButton(tr("Live"), chatView_);
     liveButton_->setObjectName(u"liveButton"_s);
     liveButton_->setCheckable(true);
     liveButton_->setToolTip(tr("Open Nexa Live Mode"));
     connect(liveButton_, &QPushButton::clicked, this, &ChatPage::liveRequested);
     header->addWidget(liveButton_);
-    more_ = new QToolButton(this);
+    more_ = new QToolButton(chatView_);
     more_->setObjectName(u"moreButton"_s);
-    more_->setPopupMode(QToolButton::InstantPopup);
     more_->setToolTip(tr("More"));
-    auto *menu = new QMenu(more_);
-    menu->addAction(tr("Nexa Live (PC Act mode)"), this, &ChatPage::liveRequested);
-    menu->addAction(tr("Nexa Live (PC Guide mode)"), this, &ChatPage::liveGuideRequested);
-    menu->addAction(tr("Nexa Live (Direct on phone)"), this, &ChatPage::directLiveRequested);
-    menu->addSeparator();
-    auto *handsFreeAction = menu->addAction(tr("Hands-free voice follow-up"));
-    handsFreeAction->setObjectName(u"handsFreeAction"_s);
-    handsFreeAction->setCheckable(true);
-    connect(handsFreeAction, &QAction::toggled, this, &ChatPage::setHandsFree);
-    menu->addSeparator();
-    auto *personaMenu = menu->addMenu(tr("Persona"));
-    for (const PersonaSpec &spec : Personas::all()) {
-        personaMenu->addAction(spec.name, this, [this, id = spec.id] {
-            emit askRequested(u"switch persona to "_s + id);
-        });
-    }
-    menu->addAction(tr("Share PC screen"), this, [this] { emit askRequested(u"share my screen"_s); });
-    menu->addAction(tr("Stop sharing PC screen"), this, [this] { emit askRequested(u"stop sharing my screen"_s); });
-    menu->addAction(tr("Share PC camera"), this, [this] { emit askRequested(u"share my camera"_s); });
-    menu->addAction(tr("Stop sharing PC camera"), this, [this] { emit askRequested(u"stop sharing my camera"_s); });
-    menu->addAction(tr("What are you doing?"), this, [this] { emit askRequested(u"what are you doing?"_s); });
-    menu->addAction(tr("Stop everything"), this, [this] { emit askRequested(u"stop everything"_s); });
-    menu->addSeparator();
-    menu->addAction(tr("Forget this PC"), this, &ChatPage::forgetRequested);
-    more_->setMenu(menu);
+    // In-window scrollable drawer instead of QMenu popup: Qt 6.8 Android QMenu creates a secondary
+    // QtWindow (QtTextureView) whose touch coordinates break on mobile.
+    connect(more_, &QToolButton::clicked, this, [this] {
+        if (views_ && moreSheet_) views_->setCurrentWidget(moreSheet_);
+    });
     header->addWidget(more_);
     layout->addLayout(header);
 
     // The presence: the core and the state's name, never colour alone.
-    presence_ = new QWidget(this);
+    presence_ = new QWidget(chatView_);
     presence_->setObjectName(u"presence"_s);
     presenceLayout_ = new QBoxLayout(QBoxLayout::TopToBottom, presence_);
     presenceLayout_->setContentsMargins(16, 8, 16, 12);
@@ -238,9 +226,132 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     connect(talk_, &NexaCoreButton::pressed, this, &ChatPage::talkPressed);
     connect(talk_, &NexaCoreButton::released, this, &ChatPage::talkReleased);
 
+    views_->addWidget(chatView_);
+    moreSheet_ = buildMoreSheet();
+    views_->addWidget(moreSheet_);
+    views_->setCurrentWidget(chatView_);
+
     refreshIcons();
     layoutPresence();
     setCore(CoreMode::Offline, NoNode, tr("Not connected to the PC."));
+}
+
+QWidget *ChatPage::buildMoreSheet() {
+    auto *sheet = new QWidget(views_);
+    sheet->setObjectName(u"moreSheet"_s);
+    auto *root = new QVBoxLayout(sheet);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    auto *header = new QHBoxLayout;
+    header->setContentsMargins(12, 10, 12, 8);
+    header->setSpacing(10);
+    auto *back = new QToolButton(sheet);
+    back->setObjectName(u"moreBackButton"_s);
+    back->setText(tr("←"));
+    back->setMinimumSize(42, 42);
+    connect(back, &QToolButton::clicked, this, &ChatPage::closeMore);
+    header->addWidget(back);
+    auto *title = new QLabel(tr("Menu"), sheet);
+    QFont titleFont = NexaTheme::scaled(title->font(), 1.25);
+    titleFont.setBold(true);
+    title->setFont(titleFont);
+    header->addWidget(title, 1);
+    root->addLayout(header);
+
+    auto *scroll = new QScrollArea(sheet);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
+    {
+        QScroller *sc = QScroller::scroller(scroll->viewport());
+        QScrollerProperties props = sc->scrollerProperties();
+        props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.05);
+        props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.008);
+        sc->setScrollerProperties(props);
+    }
+    auto *body = new QWidget(scroll);
+    scroll->setWidget(body);
+    root->addWidget(scroll, 1);
+
+    auto *col = new QVBoxLayout(body);
+    col->setContentsMargins(16, 4, 16, 20);
+    col->setSpacing(8);
+
+    const auto addSection = [&](const QString &label) {
+        auto *lbl = new QLabel(label, body);
+        lbl->setObjectName(u"stateHint"_s);
+        QFont f = lbl->font();
+        f.setBold(true);
+        lbl->setFont(f);
+        col->addSpacing(6);
+        col->addWidget(lbl);
+    };
+    const auto addActionBtn = [&](const QString &label, auto fn, const QString &objName = {}) {
+        auto *btn = new QPushButton(label, body);
+        if (!objName.isEmpty()) btn->setObjectName(objName);
+        btn->setMinimumHeight(44);
+        connect(btn, &QPushButton::clicked, this, [this, fn] {
+            closeMore();
+            fn();
+        });
+        col->addWidget(btn);
+        return btn;
+    };
+
+    addSection(tr("Nexa Live"));
+    addActionBtn(tr("Nexa Live (PC Act mode)"), [this] { emit liveRequested(); }, u"menuLiveAct"_s);
+    addActionBtn(tr("Nexa Live (PC Guide mode)"), [this] { emit liveGuideRequested(); }, u"menuLiveGuide"_s);
+    addActionBtn(tr("Nexa Live (Direct on phone)"), [this] { emit directLiveRequested(); }, u"menuDirectLive"_s);
+
+    addSection(tr("Voice"));
+    handsFreeButton_ = new QPushButton(tr("Hands-free voice follow-up: Off"), body);
+    handsFreeButton_->setObjectName(u"handsFreeButton"_s);
+    handsFreeButton_->setCheckable(true);
+    handsFreeButton_->setMinimumHeight(44);
+    connect(handsFreeButton_, &QPushButton::toggled, this, &ChatPage::setHandsFree);
+    col->addWidget(handsFreeButton_);
+
+    addSection(tr("Persona"));
+    QHBoxLayout *personaRow = nullptr;
+    int colIdx = 0;
+    for (const PersonaSpec &spec : Personas::all()) {
+        if (colIdx % 2 == 0) {
+            personaRow = new QHBoxLayout;
+            personaRow->setSpacing(8);
+            col->addLayout(personaRow);
+        }
+        auto *pBtn = new QPushButton(spec.name, body);
+        pBtn->setMinimumHeight(42);
+        connect(pBtn, &QPushButton::clicked, this, [this, id = spec.id] {
+            closeMore();
+            emit askRequested(u"switch persona to "_s + id);
+        });
+        personaRow->addWidget(pBtn, 1);
+        ++colIdx;
+    }
+
+    addSection(tr("PC Controls"));
+    addActionBtn(tr("Share PC screen"), [this] { emit askRequested(u"share my screen"_s); });
+    addActionBtn(tr("Stop sharing PC screen"), [this] { emit askRequested(u"stop sharing my screen"_s); });
+    addActionBtn(tr("Share PC camera"), [this] { emit askRequested(u"share my camera"_s); });
+    addActionBtn(tr("Stop sharing PC camera"), [this] { emit askRequested(u"stop sharing my camera"_s); });
+    addActionBtn(tr("What are you doing?"), [this] { emit askRequested(u"what are you doing?"_s); });
+    addActionBtn(tr("Stop everything"), [this] { emit askRequested(u"stop everything"_s); });
+
+    addSection(tr("Connection"));
+    addActionBtn(tr("Forget this PC"), [this] { emit forgetRequested(); }, u"menuForgetPc"_s);
+    col->addStretch(1);
+    return sheet;
+}
+
+bool ChatPage::isMoreOpen() const {
+    return views_ && moreSheet_ && views_->currentWidget() == moreSheet_;
+}
+
+void ChatPage::closeMore() {
+    if (views_ && chatView_) views_->setCurrentWidget(chatView_);
 }
 
 void ChatPage::setScheme(ThemeScheme scheme) {
@@ -496,8 +607,11 @@ void ChatPage::setRecording(bool recording) {
 void ChatPage::setHandsFree(bool enabled) {
     if (handsFree_ == enabled) return;
     handsFree_ = enabled;
-    if (auto *action = more_->menu() ? more_->menu()->findChild<QAction *>(u"handsFreeAction"_s) : nullptr) {
-        if (action->isChecked() != enabled) action->setChecked(enabled);
+    if (handsFreeButton_) {
+        const QSignalBlocker b(handsFreeButton_);
+        handsFreeButton_->setChecked(enabled);
+        handsFreeButton_->setText(enabled ? tr("Hands-free voice follow-up: On")
+                                          : tr("Hands-free voice follow-up: Off"));
     }
     setRecording(recording_);
     emit handsFreeChanged(enabled);

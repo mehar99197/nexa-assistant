@@ -10,23 +10,32 @@
 #include "core/Logging.h"
 
 #include <QApplication>
-#include <QComboBox>
-#include <QDialog>
-#include <QDialogButtonBox>
-#include <QFormLayout>
+#include <QButtonGroup>
+#include <QFontDatabase>
+#include <QFrame>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QImage>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
 #include <QMetaObject>
 #include <QPermissions>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScroller>
+#include <QScrollerProperties>
 #include <QStackedWidget>
+#include <QTextOption>
 #include <QThreadPool>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+
+#include <algorithm>
+#include <utility>
 
 using namespace Qt::StringLiterals;
 
@@ -75,9 +84,13 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     pair_ = new PairPage(pages_);
     chat_ = new ChatPage(pages_);
     live_ = new LivePage(pages_);
+    trustPage_ = buildTrustPage();
+    setupPage_ = buildSetupPage();
     pages_->addWidget(pair_);
     pages_->addWidget(chat_);
     pages_->addWidget(live_);
+    pages_->addWidget(trustPage_);
+    pages_->addWidget(setupPage_);
     setCentralWidget(pages_);
 
     connect(pair_, &PairPage::pairRequested, this, &PhoneWindow::onPairRequested);
@@ -376,59 +389,272 @@ void PhoneWindow::openPhoneLive(bool autoStart) {
     phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
 }
 
-void PhoneWindow::showPhoneLiveSetup() {
-    // Non-blocking dialog (open() instead of exec()): nested event loops freeze/ANR Qt on Android.
-    auto *dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowModality(Qt::WindowModal);
-    dlg->setWindowTitle(tr("Direct Phone Nexa Live (Gemini Live)"));
-    auto *lay = new QVBoxLayout(dlg);
+QWidget *PhoneWindow::buildTrustPage() {
+    auto *page = new QWidget(pages_);
+    page->setObjectName(u"trustPage"_s);
+    auto *outer = new QVBoxLayout(page);
+    outer->setContentsMargins(0, 0, 0, 0);
+
+    auto *scroll = new QScrollArea(page);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
+    {
+        QScroller *sc = QScroller::scroller(scroll->viewport());
+        QScrollerProperties props = sc->scrollerProperties();
+        props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.05);
+        props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.008);
+        sc->setScrollerProperties(props);
+    }
+    outer->addWidget(scroll);
+
+    auto *body = new QWidget(scroll);
+    scroll->setWidget(body);
+    auto *lay = new QVBoxLayout(body);
+    lay->setContentsMargins(20, 24, 20, 24);
+    lay->setSpacing(14);
+
+    auto *title = new QLabel(tr("Is this your Nexa?"), body);
+    QFont tf = NexaTheme::scaled(title->font(), 1.5);
+    tf.setBold(true);
+    title->setFont(tf);
+    lay->addWidget(title);
+
+    trustHostLabel_ = new QLabel(body);
+    trustHostLabel_->setWordWrap(true);
+    lay->addWidget(trustHostLabel_);
+
+    trustFingerprintEdit_ = new QPlainTextEdit(body);
+    trustFingerprintEdit_->setObjectName(u"trustFingerprintEdit"_s);
+    trustFingerprintEdit_->setReadOnly(true);
+    trustFingerprintEdit_->setWordWrapMode(QTextOption::WrapAnywhere);
+    trustFingerprintEdit_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    trustFingerprintEdit_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    trustFingerprintEdit_->setFixedHeight(108);
+    QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    mono.setPointSizeF(std::max(10.0, mono.pointSizeF()));
+    trustFingerprintEdit_->setFont(mono);
+    lay->addWidget(trustFingerprintEdit_);
+
     auto *note = new QLabel(
-        tr("Connect directly from Android to Gemini Live over WebSockets with live microphone audio and optional "
-           "phone camera vision. Your API key stays only in this phone's private settings."),
-        dlg);
+        tr("Settings → Remote on the PC shows the fingerprint of the real one. "
+           "Trust it only if the two are the same."),
+        body);
     note->setWordWrap(true);
     lay->addWidget(note);
 
-    auto *form = new QFormLayout;
-    auto *keyEdit = new QLineEdit(settings_->geminiApiKey(), dlg);
-    keyEdit->setEchoMode(QLineEdit::Password);
-    keyEdit->setPlaceholderText(tr("AIza… Gemini API key"));
-    form->addRow(tr("Gemini API key:"), keyEdit);
-
-    auto *modelBox = new QComboBox(dlg);
-    modelBox->setEditable(true);
-    modelBox->addItems({
-        u"gemini-2.5-flash-native-audio-preview-12-2025"_s,
-        u"gemini-2.5-flash-preview-native-audio-dialog"_s,
-        u"gemini-2.0-flash-live-001"_s,
+    auto *trustBtn = new QPushButton(tr("They match — trust it"), body);
+    trustBtn->setObjectName(u"trustConfirmButton"_s);
+    trustBtn->setMinimumHeight(48);
+    trustBtn->setStyleSheet(
+        u"QPushButton { background-color: #46B7B0; color: #0D1014; border: none; border-radius: 10px; font-weight: 700; }"_s);
+    connect(trustBtn, &QPushButton::clicked, this, [this] {
+        if (!pendingTrust_) {
+            showPairPage();
+            return;
+        }
+        const PendingTrust pt = std::exchange(pendingTrust_, std::nullopt).value();
+        client_->setPinnedFingerprint(pt.fingerprint);
+        pairNow(pt.endpoint, pt.code, pt.name);
     });
-    modelBox->setCurrentText(settings_->geminiModel());
-    form->addRow(tr("Model:"), modelBox);
+    lay->addWidget(trustBtn);
 
-    auto *voiceBox = new QComboBox(dlg);
-    for (const QString &v : {u"Aoede"_s, u"Puck"_s, u"Charon"_s, u"Kore"_s, u"Fenrir"_s}) {
-        voiceBox->addItem(v, v);
+    auto *cancelBtn = new QPushButton(tr("Cancel"), body);
+    cancelBtn->setObjectName(u"trustCancelButton"_s);
+    cancelBtn->setMinimumHeight(46);
+    connect(cancelBtn, &QPushButton::clicked, this, [this] {
+        pendingTrust_.reset();
+        showPairPage();
+    });
+    lay->addWidget(cancelBtn);
+    lay->addStretch(1);
+    return page;
+}
+
+QWidget *PhoneWindow::buildSetupPage() {
+    auto *page = new QWidget(pages_);
+    page->setObjectName(u"setupPage"_s);
+    auto *outer = new QVBoxLayout(page);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+
+    auto *header = new QHBoxLayout;
+    header->setContentsMargins(12, 10, 12, 8);
+    header->setSpacing(10);
+    auto *backBtn = new QToolButton(page);
+    backBtn->setObjectName(u"setupBackButton"_s);
+    backBtn->setText(tr("←"));
+    backBtn->setMinimumSize(42, 42);
+    connect(backBtn, &QToolButton::clicked, this, [this] { pages_->setCurrentWidget(live_); });
+    header->addWidget(backBtn);
+    auto *title = new QLabel(tr("Direct Gemini Live"), page);
+    QFont tf = NexaTheme::scaled(title->font(), 1.25);
+    tf.setBold(true);
+    title->setFont(tf);
+    header->addWidget(title, 1);
+    outer->addLayout(header);
+
+    auto *scroll = new QScrollArea(page);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
+    {
+        QScroller *sc = QScroller::scroller(scroll->viewport());
+        QScrollerProperties props = sc->scrollerProperties();
+        props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.05);
+        props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.008);
+        sc->setScrollerProperties(props);
     }
-    const int vIdx = voiceBox->findData(settings_->geminiVoice());
-    voiceBox->setCurrentIndex(vIdx >= 0 ? vIdx : 0);
-    form->addRow(tr("Voice:"), voiceBox);
-    lay->addLayout(form);
+    outer->addWidget(scroll, 1);
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dlg);
-    connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
-    lay->addWidget(buttons);
+    auto *body = new QWidget(scroll);
+    scroll->setWidget(body);
+    auto *lay = new QVBoxLayout(body);
+    lay->setContentsMargins(16, 4, 16, 24);
+    lay->setSpacing(10);
 
-    connect(dlg, &QDialog::accepted, this, [this, keyEdit, modelBox, voiceBox] {
-        settings_->setGeminiApiKey(keyEdit->text());
-        settings_->setGeminiModel(modelBox->currentText());
-        settings_->setGeminiVoice(voiceBox->currentData().toString());
+    auto *note = new QLabel(
+        tr("Connect directly from Android to Gemini Live over WebSockets with live microphone audio and optional "
+           "phone camera vision. Your API key stays only in this phone's private settings."),
+        body);
+    note->setWordWrap(true);
+    lay->addWidget(note);
+
+    auto *keyLbl = new QLabel(tr("Gemini API key"), body);
+    lay->addWidget(keyLbl);
+    auto *keyRow = new QHBoxLayout;
+    keyRow->setSpacing(8);
+    setupKeyEdit_ = new QLineEdit(body);
+    setupKeyEdit_->setObjectName(u"setupKeyEdit"_s);
+    setupKeyEdit_->setEchoMode(QLineEdit::Password);
+    setupKeyEdit_->setPlaceholderText(tr("AIza… Gemini API key"));
+    setupKeyEdit_->setClearButtonEnabled(true);
+    keyRow->addWidget(setupKeyEdit_, 1);
+    auto *showKeyBtn = new QToolButton(body);
+    showKeyBtn->setObjectName(u"setupShowKeyButton"_s);
+    showKeyBtn->setCheckable(true);
+    showKeyBtn->setText(tr("Show"));
+    showKeyBtn->setMinimumHeight(42);
+    connect(showKeyBtn, &QToolButton::toggled, this, [this, showKeyBtn](bool shown) {
+        setupKeyEdit_->setEchoMode(shown ? QLineEdit::Normal : QLineEdit::Password);
+        showKeyBtn->setText(shown ? tr("Hide") : tr("Show"));
+    });
+    keyRow->addWidget(showKeyBtn);
+    lay->addLayout(keyRow);
+
+    auto *modelLbl = new QLabel(tr("Model"), body);
+    lay->addWidget(modelLbl);
+    setupModelEdit_ = new QLineEdit(body);
+    setupModelEdit_->setObjectName(u"setupModelEdit"_s);
+    setupModelEdit_->setPlaceholderText(u"gemini-2.5-flash-native-audio-preview-12-2025"_s);
+    setupModelEdit_->setClearButtonEnabled(true);
+    lay->addWidget(setupModelEdit_);
+
+    // One-tap model presets inside the main window (avoids QComboBox popup QtWindow on Qt 6.8 Android).
+    struct ModelPreset {
+        QString label;
+        QString id;
+    };
+    const QList<ModelPreset> presets = {
+        {tr("2.5 Flash Native Audio (Recommended)"), u"gemini-2.5-flash-native-audio-preview-12-2025"_s},
+        {tr("2.5 Flash Dialog"), u"gemini-2.5-flash-preview-native-audio-dialog"_s},
+        {tr("2.0 Flash Live"), u"gemini-2.0-flash-live-001"_s},
+    };
+    for (const ModelPreset &p : presets) {
+        auto *btn = new QPushButton(p.label, body);
+        btn->setMinimumHeight(40);
+        connect(btn, &QPushButton::clicked, this, [this, id = p.id] { setupModelEdit_->setText(id); });
+        lay->addWidget(btn);
+    }
+
+    auto *voiceLbl = new QLabel(tr("Voice"), body);
+    lay->addWidget(voiceLbl);
+    setupVoiceGroup_ = new QButtonGroup(this);
+    setupVoiceGroup_->setExclusive(true);
+    const QStringList voices = {u"Aoede"_s, u"Puck"_s, u"Charon"_s, u"Kore"_s, u"Fenrir"_s};
+    auto *voiceRow1 = new QHBoxLayout;
+    voiceRow1->setSpacing(6);
+    auto *voiceRow2 = new QHBoxLayout;
+    voiceRow2->setSpacing(6);
+    for (int i = 0; i < voices.size(); ++i) {
+        const QString &v = voices.at(i);
+        auto *vb = new QPushButton(v, body);
+        vb->setCheckable(true);
+        vb->setProperty("voiceName", v);
+        vb->setMinimumHeight(40);
+        setupVoiceGroup_->addButton(vb, i);
+        connect(vb, &QPushButton::clicked, this, [this, v] { selectedVoice_ = v; });
+        (i < 3 ? voiceRow1 : voiceRow2)->addWidget(vb, 1);
+    }
+    lay->addLayout(voiceRow1);
+    lay->addLayout(voiceRow2);
+
+    lay->addSpacing(8);
+    auto *saveBtn = new QPushButton(tr("Save & Start"), body);
+    saveBtn->setObjectName(u"setupSaveButton"_s);
+    saveBtn->setMinimumHeight(48);
+    saveBtn->setStyleSheet(
+        u"QPushButton { background-color: #46B7B0; color: #0D1014; border: none; border-radius: 10px; font-weight: 700; }"_s);
+    connect(saveBtn, &QPushButton::clicked, this, [this] {
+        settings_->setGeminiApiKey(setupKeyEdit_->text());
+        settings_->setGeminiModel(setupModelEdit_->text());
+        settings_->setGeminiVoice(selectedVoice_.isEmpty() ? u"Aoede"_s : selectedVoice_);
+        pages_->setCurrentWidget(live_);
         if (!settings_->geminiApiKey().isEmpty() && live_->target() == LivePage::Target::PhoneLive) {
             phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
         }
     });
-    dlg->open();
+    lay->addWidget(saveBtn);
+
+    auto *cancelBtn = new QPushButton(tr("Cancel"), body);
+    cancelBtn->setObjectName(u"setupCancelButton"_s);
+    cancelBtn->setMinimumHeight(46);
+    connect(cancelBtn, &QPushButton::clicked, this, [this] { pages_->setCurrentWidget(live_); });
+    lay->addWidget(cancelBtn);
+    lay->addStretch(1);
+    return page;
+}
+
+void PhoneWindow::keyPressEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Back || event->key() == Qt::Key_Escape) {
+        if (pages_->currentWidget() == trustPage_) {
+            pendingTrust_.reset();
+            showPairPage();
+            event->accept();
+            return;
+        }
+        if (pages_->currentWidget() == setupPage_) {
+            pages_->setCurrentWidget(live_);
+            event->accept();
+            return;
+        }
+        if (pages_->currentWidget() == chat_ && chat_->isMoreOpen()) {
+            chat_->closeMore();
+            event->accept();
+            return;
+        }
+        if (pages_->currentWidget() == live_) {
+            if (settings_->isPaired()) pages_->setCurrentWidget(chat_);
+            else showPairPage();
+            event->accept();
+            return;
+        }
+    }
+    QMainWindow::keyPressEvent(event);
+}
+
+void PhoneWindow::showPhoneLiveSetup() {
+    // Full in-window page inside PhoneWindow's single fullscreen QtWindow: avoids Qt 6.8 Android
+    // secondary QtWindow/QtTextureView dialogs whose touch hit-testing breaks on mobile devices.
+    setupKeyEdit_->setText(settings_->geminiApiKey());
+    setupModelEdit_->setText(settings_->geminiModel());
+    selectedVoice_ = settings_->geminiVoice().isEmpty() ? u"Aoede"_s : settings_->geminiVoice();
+    for (QAbstractButton *btn : setupVoiceGroup_->buttons()) {
+        btn->setChecked(btn->property("voiceName").toString() == selectedVoice_);
+    }
+    pages_->setCurrentWidget(setupPage_);
 }
 
 void PhoneWindow::syncPhoneLiveView() {
@@ -580,29 +806,12 @@ void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &
             self->pairNow(endpoint, code, name);
             return;
         }
-        // Non-blocking modal dialog (open() instead of exec()) so Android never runs a nested event loop.
-        auto *ask = new QMessageBox(self.data());
-        ask->setAttribute(Qt::WA_DeleteOnClose);
-        ask->setWindowModality(Qt::ApplicationModal);
-        ask->setIcon(QMessageBox::Question);
-        ask->setWindowTitle(tr("Is this your Nexa?"));
-        ask->setText(tr("Nexa at %1 shows this certificate:").arg(endpoint.host));
-        ask->setInformativeText(certificate.fingerprint + u"\n\n"_s
-                                + tr("Settings → Remote on the PC shows the fingerprint of the real one. "
-                                     "Trust it only if the two are the same."));
-        QPushButton *trust = ask->addButton(tr("They match — trust it"), QMessageBox::AcceptRole);
-        ask->addButton(QMessageBox::Cancel);
-        const QString fp = certificate.fingerprint;
-        PhoneWindow *win = self.data();
-        connect(ask, &QMessageBox::finished, win, [win, ask, trust, fp, endpoint, code, name](int) {
-            if (ask->clickedButton() != trust) {
-                win->showPairPage();
-                return;
-            }
-            win->client_->setPinnedFingerprint(fp);
-            win->pairNow(endpoint, code, name);
-        });
-        ask->open();
+        // Full in-window trust page inside PhoneWindow's single fullscreen QtWindow: avoids Qt 6.8
+        // Android secondary QMessageBox QtWindow/QtTextureView touch bugs and shows the full wrapped fingerprint.
+        self->pendingTrust_ = PendingTrust{endpoint, code, name, certificate.fingerprint};
+        self->trustHostLabel_->setText(tr("Nexa at %1 shows this certificate:").arg(endpoint.host));
+        self->trustFingerprintEdit_->setPlainText(certificate.fingerprint);
+        self->pages_->setCurrentWidget(self->trustPage_);
     });
 }
 
