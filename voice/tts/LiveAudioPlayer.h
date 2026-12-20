@@ -57,7 +57,8 @@ private:
     void pump();
     void pumpSilent();
     bool openSink(const PcmAudio &format);
-    void closeSink();
+    void closeSink(bool immediate = false);
+    QByteArray adaptForSink(const QByteArray &pcm, int srcRate, int srcChannels) const;
     bool drained() const;
     void setLevel(double level);
     void finishPlayback();
@@ -65,7 +66,10 @@ private:
 
     std::unique_ptr<QAudioSink> sink_;
     QIODevice *io_{nullptr};
-    PcmAudio sinkFormat_;                   // format of active sink or silent drain (samples unused)
+    PcmAudio sinkFormat_;                   // logical source format (or silent drain)
+    int hwSampleRate_{kDefaultSampleRate};
+    int hwChannels_{kDefaultChannels};
+    bool hwFloat32_{false};
     std::deque<PcmAudio> queue_;
     QByteArray current_;
     qsizetype offset_{0};
@@ -83,6 +87,7 @@ private:
     bool silentMode_{false};
     bool silentFallbackForced_{false};
     bool loggedNoDevice_{false};
+    bool destroying_{false};
 };
 
 } // namespace nexa

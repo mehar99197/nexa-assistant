@@ -3,8 +3,10 @@
 #include "ui/NexaCoreSpec.h"
 #include "ui/NexaTheme.h"
 
+#include <QColor>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QWidget>
 
 class QBoxLayout;
@@ -87,6 +89,7 @@ protected:
 private:
     void submit();
     void chooseFiles();
+    void flushReplyLayout();
     void refreshFileStrip();
     // Large and centred while there is room and no conversation; a row with a small core once there is a conversation,
     // or when the page is short (the keyboard is up), so the core never covers its own title.
@@ -121,6 +124,8 @@ private:
     NexaCoreButton *talk_{nullptr};
     QLabel *talkHint_{nullptr};
     QListWidgetItem *reply_{nullptr};
+    QTimer replyLayoutTimer_;
+    QColor lastTitleColor_;
     CoreMode mode_{CoreMode::Idle};
     bool busy_{false};
     bool liveActive_{false};

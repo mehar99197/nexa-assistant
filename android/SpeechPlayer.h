@@ -29,8 +29,11 @@ signals:
     void failed(const QString &reason);
 
 private:
+    void stopInternal(bool immediate);
+
     std::unique_ptr<QAudioSink> sink_;
     QBuffer buffer_;
+    bool destroying_{false};
 };
 
 } // namespace nexa

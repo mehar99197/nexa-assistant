@@ -47,16 +47,19 @@ signals:
 private:
     void startInternal(bool stream);
     void readMore();
-    void finish(bool keep);
+    void finish(bool keep, bool immediate = false);
 
     std::unique_ptr<QAudioSource> source_;
     std::unique_ptr<AudioConverter> converter_;
     QIODevice *device_{nullptr};
     QByteArray pcm_;
+    QByteArray streamBuf_;
     QElapsedTimer clock_;
+    QElapsedTimer levelClock_;
     bool streaming_{false};
     bool stopOnSilence_{false};
     bool heardSpeech_{false};
+    bool destroying_{false};
     qint64 lastSpeechMs_{0};
 };
 

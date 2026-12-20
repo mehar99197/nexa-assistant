@@ -13,10 +13,9 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPixmap>
 #include <QPolygonF>
 #include <QPushButton>
-#include <QScrollArea>
-#include <QScroller>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -35,7 +34,7 @@ namespace detail {
 class LivePreviewCanvas : public QWidget {
 public:
     explicit LivePreviewCanvas(QWidget *parent = nullptr) : QWidget(parent) {
-        setMinimumHeight(150);
+        setMinimumHeight(110);
         setMaximumHeight(240);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     }
@@ -46,16 +45,19 @@ public:
     }
 
     void setPlaceholder(const QString &text) {
+        if (placeholder_ == text) return;
         placeholder_ = text;
-        update();
+        if (frame_.isNull()) update();
     }
 
     void setFrame(const QImage &frame) {
         frame_ = frame;
+        pixmapDirty_ = true;
         update();
     }
 
     void setOverlayJson(const QString &json) {
+        if (json == overlayJson_) return;
         overlayJson_ = json;
         if (json.trimmed().isEmpty()) {
             overlay_ = {};
@@ -67,17 +69,25 @@ public:
     }
 
     void clear() {
+        const bool hadContent = !frame_.isNull() || !overlayJson_.isEmpty();
         frame_ = {};
+        cachedPixmap_ = {};
+        cachedTargetSize_ = {};
+        pixmapDirty_ = false;
         overlayJson_.clear();
         overlay_ = {};
-        update();
+        if (hadContent) update();
     }
 
 protected:
+    void resizeEvent(QResizeEvent *event) override {
+        QWidget::resizeEvent(event);
+        pixmapDirty_ = true;
+    }
+
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
         const QRectF outer = QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0);
         QPainterPath clip;
@@ -92,7 +102,20 @@ protected:
             const double dx = drawRect.x() + (drawRect.width() - fit.width()) * 0.5;
             const double dy = drawRect.y() + (drawRect.height() - fit.height()) * 0.5;
             drawRect = QRectF(dx, dy, fit.width(), fit.height());
-            p.drawImage(drawRect, frame_);
+            const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+            const QSize physSize(std::max(1, int(std::lround(fit.width() * dpr))),
+                                 std::max(1, int(std::lround(fit.height() * dpr))));
+            if (pixmapDirty_ || cachedPixmap_.isNull() || cachedTargetSize_ != physSize) {
+                const QImage scaled =
+                    (frame_.size() == physSize)
+                        ? frame_
+                        : frame_.scaled(physSize, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+                cachedPixmap_ = QPixmap::fromImage(scaled);
+                cachedPixmap_.setDevicePixelRatio(dpr);
+                cachedTargetSize_ = physSize;
+                pixmapDirty_ = false;
+            }
+            p.drawPixmap(drawRect.topLeft(), cachedPixmap_);
         } else {
             p.setPen(tokens_.muted.isValid() ? tokens_.muted : QColor(0x98, 0xa4, 0xb3));
             p.drawText(outer.adjusted(16, 12, -16, -12), Qt::AlignCenter | Qt::TextWordWrap, placeholder_);
@@ -272,6 +295,9 @@ private:
 
     ThemeTokens tokens_{NexaTheme::tokens(ThemeScheme::Dark)};
     QImage frame_;
+    QPixmap cachedPixmap_;
+    QSize cachedTargetSize_;
+    bool pixmapDirty_{false};
     QString overlayJson_;
     QJsonObject overlay_;
     QString placeholder_;
@@ -311,10 +337,12 @@ void LivePage::buildUi() {
     phaseCore_->setObjectName(u"livePhaseCore"_s);
     phaseCore_->setShowNodes(false);
     phaseCore_->setDiameter(28);
+    phaseCore_->setAnimated(false); // static header badge; keeps Android software rasterizer free for touch & video
     header->addWidget(phaseCore_);
 
     phaseLabel_ = new QLabel(tr("Nexa Live"), this);
     phaseLabel_->setObjectName(u"livePhaseLabel"_s);
+    phaseLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     QFont phaseFont = NexaTheme::scaled(phaseLabel_->font(), 1.15);
     phaseFont.setBold(true);
     phaseLabel_->setFont(phaseFont);
@@ -343,18 +371,12 @@ void LivePage::buildUi() {
 
     root->addLayout(header);
 
-    // ---- Scrollable body for smaller screens / landscape ----
-    auto *scroll = new QScrollArea(this);
-    scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
-    auto *body = new QWidget(scroll);
-    scroll->setWidget(body);
-    root->addWidget(scroll, 1);
+    // ---- Stage body (direct layout — no QScroller TouchGesture intercepting single button taps on Android) ----
+    auto *body = new QWidget(this);
+    root->addWidget(body, 1);
 
     auto *col = new QVBoxLayout(body);
-    col->setContentsMargins(14, 4, 14, 10);
+    col->setContentsMargins(14, 4, 14, 8);
     col->setSpacing(10);
 
     // ---- Live Screen / Camera Preview Stage ----
@@ -369,13 +391,13 @@ void LivePage::buildUi() {
 
     // ---- Mode / Engine / Camera / Mute Pill Row ----
     auto *pills = new QHBoxLayout;
-    pills->setSpacing(8);
+    pills->setSpacing(5);
 
     modePill_ = new QFrame(body);
     modePill_->setObjectName(u"liveModePill"_s);
     auto *modeLay = new QHBoxLayout(modePill_);
-    modeLay->setContentsMargins(3, 3, 3, 3);
-    modeLay->setSpacing(3);
+    modeLay->setContentsMargins(2, 2, 2, 2);
+    modeLay->setSpacing(2);
 
     actButton_ = new QPushButton(tr("Act"), modePill_);
     actButton_->setObjectName(u"liveModeAct"_s);
@@ -402,6 +424,8 @@ void LivePage::buildUi() {
 
     engineButton_ = new QPushButton(tr("Universal"), body);
     engineButton_->setObjectName(u"liveEngineButton"_s);
+    engineButton_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    engineButton_->setMinimumWidth(56);
     connect(engineButton_, &QPushButton::clicked, this, &LivePage::engineToggleRequested);
     pills->addWidget(engineButton_, 1);
 
@@ -727,16 +751,16 @@ void LivePage::applyStyles() {
         u"QWidget#livePage { background-color: %1; color: %2; }"
         "QFrame#liveModePill { background-color: %3; border: 1px solid %4; border-radius: 10px; }"
         "QPushButton#liveModeAct, QPushButton#liveModeGuide { background: transparent; color: %5; border: none; "
-        "border-radius: 7px; padding: 6px 12px; min-height: 32px; font-weight: 600; }"
+        "border-radius: 7px; padding: 5px 8px; min-height: 32px; font-size: 12px; font-weight: 600; }"
         "QPushButton#liveModeAct:checked { background-color: %6; color: %7; }"
         "QPushButton#liveModeGuide:checked { background-color: %8; color: %7; }"
         "QPushButton#liveEngineButton, QPushButton#liveCameraButton, QPushButton#liveTargetSwitch, "
         "QToolButton#livePreviewToggle, QToolButton#liveMuteButton, QToolButton#liveBackButton, "
         "QToolButton#liveSetupButton { background-color: %3; color: %2; border: 1px solid %4; "
-        "border-radius: 9px; padding: 6px 10px; min-height: 36px; }"
+        "border-radius: 9px; padding: 5px 7px; min-height: 36px; font-size: 12px; }"
         "QPushButton#liveCameraButton:checked, QToolButton#livePreviewToggle:checked { border-color: %6; color: %6; }"
         "QPushButton#liveExitButton { background-color: %3; color: %2; border: 1px solid %4; border-radius: 9px; "
-        "padding: 6px 12px; min-height: 36px; font-weight: 600; }"
+        "padding: 5px 9px; min-height: 36px; font-size: 12px; font-weight: 600; }"
         "QPushButton#liveStopButton, QPushButton#livePausedStopButton, QPushButton#liveDenyButton { "
         "background-color: %9; color: %7; border: none; border-radius: 10px; padding: 8px 16px; font-weight: 700; }"
         "QPushButton#liveApproveButton, QPushButton#liveResumeButton, QPushButton#liveDoItButton { "
@@ -759,11 +783,19 @@ void LivePage::syncControls() {
     const bool pcMode = (target_ == Target::PcLive);
     const CoreMode cm = recording_ ? CoreMode::Listening : coreModeForPhase(phaseKey_);
     if (phaseCore_) phaseCore_->setMode(cm);
-    if (talkButton_) talkButton_->setMode(cm);
+    if (talkButton_) {
+        talkButton_->setMode(cm);
+        talkButton_->setAnimated(liveActive_ || recording_);
+    }
 
     if (phaseLabel_) {
-        phaseLabel_->setText(phaseDisplayText(phaseKey_));
-        phaseLabel_->setStyleSheet(u"color: %1;"_s.arg(phaseAccent().name()));
+        const QString display = phaseDisplayText(phaseKey_);
+        if (phaseLabel_->text() != display) phaseLabel_->setText(display);
+        const QColor accent = phaseAccent();
+        if (accent != lastPhaseColor_) {
+            lastPhaseColor_ = accent;
+            phaseLabel_->setStyleSheet(u"color: %1;"_s.arg(accent.name()));
+        }
     }
 
     if (targetButton_) {
@@ -783,7 +815,7 @@ void LivePage::syncControls() {
     if (engineButton_) {
         engineButton_->setVisible(pcMode);
         if (engine_ == u"gemini-live"_s) {
-            engineButton_->setText(tr("Gemini Live"));
+            engineButton_->setText(tr("Gemini"));
         } else {
             engineButton_->setText(engineLabel_.isEmpty() ? tr("Universal") : engineLabel_);
         }
@@ -907,7 +939,7 @@ QString LivePage::phaseDisplayText(const QString &phase) const {
     if (phase == u"thinking"_s) return tr("Live · Thinking");
     if (phase == u"acting"_s) return tr("Live · Acting");
     if (phase == u"guiding"_s) return tr("Live · Guiding");
-    if (phase == u"approval"_s) return tr("Approval needed");
+    if (phase == u"approval"_s) return tr("Approval");
     if (phase == u"paused"_s) return tr("Live · Paused");
     if (phase == u"stopping"_s) return tr("Stopping…");
     return target_ == Target::PcLive ? tr("PC Nexa Live") : tr("Phone Nexa Live");

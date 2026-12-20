@@ -18,8 +18,13 @@ namespace nexa {
 
 namespace {
 
+#ifdef Q_OS_ANDROID
+constexpr int kPumpIntervalMs = 25;         // 40 Hz coarse wakeups keep Android UI thread responsive
+constexpr int kBufferMs = 180;              // absorb AAudio / OpenSL jitter without underrun churn
+#else
 constexpr int kPumpIntervalMs = 10;
 constexpr int kBufferMs = 80;               // low-latency push buffer for live speech + fast barge-in
+#endif
 constexpr int kDrainGraceMs = 180;          // absorb brief WebSocket jitter without flickering stopped()
 constexpr int kReleaseAfterMs = 3'000;      // keep output device warm briefly between consecutive turns
 constexpr int kMaxQueuedMs = 30'000;        // safety cap on buffered audio
@@ -32,11 +37,33 @@ QAudioFormat audioFormat(const PcmAudio &clip) {
     return format;
 }
 
+double computeLevelFloat32(QByteArrayView pcmFloat32) {
+    const qsizetype sampleCount = pcmFloat32.size() / 4;
+    if (sampleCount <= 0) return 0.0;
+    double energy = 0.0;
+    const char *raw = pcmFloat32.data();
+    for (qsizetype i = 0; i < sampleCount; ++i) {
+        float sample = 0.0f;
+        std::memcpy(&sample, raw + i * 4, sizeof(sample));
+        energy += double(sample) * double(sample);
+    }
+    const double rms = std::sqrt(energy / double(sampleCount));
+    if (rms <= 1e-5) return 0.0;
+    const double db = 20.0 * std::log10(rms);
+    constexpr double kMinDb = -54.0;
+    constexpr double kMaxDb = -6.0;
+    return std::clamp((db - kMinDb) / (kMaxDb - kMinDb), 0.0, 1.0);
+}
+
 } // namespace
 
 LiveAudioPlayer::LiveAudioPlayer(QObject *parent) : QObject(parent) {
     pumpTimer_.setInterval(kPumpIntervalMs);
+#ifdef Q_OS_ANDROID
+    pumpTimer_.setTimerType(Qt::CoarseTimer);
+#else
     pumpTimer_.setTimerType(Qt::PreciseTimer);
+#endif
     connect(&pumpTimer_, &QTimer::timeout, this, &LiveAudioPlayer::pump);
 
     drainTimer_.setSingleShot(true);
@@ -45,14 +72,15 @@ LiveAudioPlayer::LiveAudioPlayer(QObject *parent) : QObject(parent) {
 
     releaseTimer_.setSingleShot(true);
     releaseTimer_.setInterval(kReleaseAfterMs);
-    connect(&releaseTimer_, &QTimer::timeout, this, &LiveAudioPlayer::closeSink);
+    connect(&releaseTimer_, &QTimer::timeout, this, [this] { closeSink(false); });
 }
 
 LiveAudioPlayer::~LiveAudioPlayer() {
+    destroying_ = true;
     pumpTimer_.stop();
     drainTimer_.stop();
     releaseTimer_.stop();
-    closeSink();
+    closeSink(true);
 }
 
 void LiveAudioPlayer::setSilentFallbackForced(bool forced) {
@@ -166,12 +194,13 @@ void LiveAudioPlayer::pump() {
                 pumpSilent();
                 return;
             }
-            current_ = std::move(queue_.front().samples);
+            current_ = adaptForSink(queue_.front().samples, queue_.front().sampleRate, queue_.front().channels);
             queue_.pop_front();
             offset_ = 0;
         }
 
-        const qsizetype frameBytes = qsizetype(2) * sinkFormat_.channels;
+        const qsizetype sampleBytes = hwFloat32_ ? 4 : 2;
+        const qsizetype frameBytes = sampleBytes * std::max(1, hwChannels_);
         qsizetype chunk = std::min<qsizetype>(sink_->bytesFree(), current_.size() - offset_);
         chunk -= chunk % frameBytes;
         if (chunk <= 0) return;
@@ -180,12 +209,13 @@ void LiveAudioPlayer::pump() {
         const qint64 written = io_->write(dataPtr, chunk);
         if (written <= 0) return;
 
-        const double rawLevel = computeLevel(QByteArrayView(dataPtr, qsizetype(written)));
+        const double rawLevel = hwFloat32_ ? computeLevelFloat32(QByteArrayView(dataPtr, qsizetype(written)))
+                                           : computeLevel(QByteArrayView(dataPtr, qsizetype(written)));
         setLevel(0.65 * rawLevel + 0.35 * level_);
 
         offset_ += qsizetype(written);
         queuedBytes_ = std::max<qsizetype>(0, queuedBytes_ - qsizetype(written));
-        writtenUs_ += written * 1'000'000 / (qint64(sinkFormat_.sampleRate) * frameBytes);
+        writtenUs_ += written * 1'000'000 / (qint64(std::max(1, hwSampleRate_)) * frameBytes);
     }
 
     if (!drained()) return;
@@ -278,15 +308,30 @@ bool LiveAudioPlayer::openSink(const PcmAudio &format) {
         return false;
     }
 
-    const QAudioFormat fmt = audioFormat(format);
+    QAudioFormat fmt = audioFormat(format);
+    if (!device.isFormatSupported(fmt)) {
+        // Many Android AAudio/OpenSL outputs require 48 kHz (and/or stereo or Float32) rather than
+        // 24 kHz mono Int16. Adapt cleanly instead of opening an unsupported sink format.
+        QAudioFormat fallback = device.preferredFormat();
+        QAudioFormat int16Fallback = fallback;
+        int16Fallback.setSampleFormat(QAudioFormat::Int16);
+        if (device.isFormatSupported(int16Fallback)) {
+            fmt = int16Fallback;
+        } else if (fallback.sampleFormat() == QAudioFormat::Float || fallback.sampleFormat() == QAudioFormat::Int16) {
+            fmt = fallback;
+        }
+    }
+    hwSampleRate_ = std::max(8000, fmt.sampleRate());
+    hwChannels_ = std::max(1, fmt.channelCount());
+    hwFloat32_ = (fmt.sampleFormat() == QAudioFormat::Float);
+
     sink_ = std::make_unique<QAudioSink>(device, fmt);
     sink_->setBufferSize(fmt.bytesForDuration(qint64(kBufferMs) * 1000));
     sink_->setVolume(volume_);
     io_ = sink_->start();
     if (!io_ || sink_->error() != QAudio::NoError) {
         const QString desc = device.description();
-        sink_.reset();
-        io_ = nullptr;
+        closeSink(false);
         silentMode_ = true;
         silentClock_.restart();
         qCWarning(lcVoice) << "live audio: cannot open output" << desc << "- using silent fallback";
@@ -294,10 +339,12 @@ bool LiveAudioPlayer::openSink(const PcmAudio &format) {
         return false;
     }
 
-    connect(sink_.get(), &QAudioSink::stateChanged, this, [this](QAudio::State state) {
-        if (state != QAudio::StoppedState || !sink_ || sink_->error() == QAudio::NoError) return;
-        qCWarning(lcVoice) << "live audio: output device stopped with error" << sink_->error();
-        closeSink();
+    QAudioSink *rawSink = sink_.get();
+    connect(rawSink, &QAudioSink::stateChanged, this, [this, rawSink](QAudio::State state) {
+        if (state != QAudio::StoppedState || sink_.get() != rawSink || rawSink->error() == QAudio::NoError) return;
+        qCWarning(lcVoice) << "live audio: output device stopped with error" << rawSink->error();
+        // Never destroy QAudioSink synchronously while its own stateChanged signal is unwinding (crashes Android AAudio/JNI).
+        closeSink(false);
         silentMode_ = true;
         silentClock_.restart();
         emit failed(Error{ErrorCode::Io, u"Audio output device interrupted."_s});
@@ -306,19 +353,68 @@ bool LiveAudioPlayer::openSink(const PcmAudio &format) {
     sinkFormat_ = PcmAudio{.sampleRate = format.sampleRate, .channels = format.channels};
     writtenUs_ = 0;
     silentMode_ = false;
-    qCDebug(lcVoice) << "live audio output:" << device.description() << format.sampleRate << "Hz"
-                     << format.channels << "ch";
+    qCDebug(lcVoice) << "live audio output:" << device.description() << hwSampleRate_ << "Hz"
+                     << hwChannels_ << "ch" << (hwFloat32_ ? "f32" : "i16");
     return true;
 }
 
-void LiveAudioPlayer::closeSink() {
+QByteArray LiveAudioPlayer::adaptForSink(const QByteArray &pcm, int srcRate, int srcChannels) const {
+    if (pcm.isEmpty()) return {};
+    if (srcRate == hwSampleRate_ && srcChannels == hwChannels_ && !hwFloat32_) return pcm;
+
+    const int inCh = std::max(1, srcChannels);
+    const qsizetype inFrames = pcm.size() / (qsizetype(2) * inCh);
+    if (inFrames <= 0) return {};
+
+    // Linearly resample from srcRate -> hwSampleRate_ and map mono/stereo -> hwChannels_.
+    const double ratio = double(hwSampleRate_) / double(std::max(1, srcRate));
+    const qsizetype outFrames = std::max<qsizetype>(1, qsizetype(std::llround(double(inFrames) * ratio)));
+    const int outCh = std::max(1, hwChannels_);
+    QByteArray out(outFrames * outCh * (hwFloat32_ ? 4 : 2), Qt::Uninitialized);
+    const char *src = pcm.constData();
+    char *dst = out.data();
+
+    const auto readSample = [&](qsizetype frameIdx, int ch) -> double {
+        const qsizetype clampedFrame = std::clamp<qsizetype>(frameIdx, 0, inFrames - 1);
+        const int clampedCh = std::clamp(ch, 0, inCh - 1);
+        qint16 s = 0;
+        std::memcpy(&s, src + (clampedFrame * inCh + clampedCh) * 2, sizeof(s));
+        return double(qFromLittleEndian(s)) / 32768.0;
+    };
+
+    for (qsizetype i = 0; i < outFrames; ++i) {
+        const double srcPos = double(i) / ratio;
+        const qsizetype f0 = qsizetype(srcPos);
+        const qsizetype f1 = std::min(inFrames - 1, f0 + 1);
+        const double frac = srcPos - double(f0);
+        for (int c = 0; c < outCh; ++c) {
+            const int srcC = (inCh == 1) ? 0 : std::min(c, inCh - 1);
+            const double v = readSample(f0, srcC) * (1.0 - frac) + readSample(f1, srcC) * frac;
+            if (hwFloat32_) {
+                const float f = float(std::clamp(v, -1.0, 1.0));
+                std::memcpy(dst, &f, sizeof(f));
+                dst += 4;
+            } else {
+                const qint16 s = qToLittleEndian(qint16(std::clamp(std::llround(v * 32767.0), -32768LL, 32767LL)));
+                std::memcpy(dst, &s, sizeof(s));
+                dst += 2;
+            }
+        }
+    }
+    return out;
+}
+
+void LiveAudioPlayer::closeSink(bool immediate) {
     releaseTimer_.stop();
     if (!sink_) return;
-    sink_->disconnect(this);
-    sink_->stop();
-    sink_.reset();
+    std::unique_ptr<QAudioSink> old = std::move(sink_);
     io_ = nullptr;
     writtenUs_ = 0;
+    old->disconnect(this);
+    old->stop();
+    if (!immediate && !destroying_) {
+        old.release()->deleteLater();
+    }
 }
 
 bool LiveAudioPlayer::drained() const {

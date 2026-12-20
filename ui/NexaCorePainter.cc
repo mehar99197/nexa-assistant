@@ -77,24 +77,29 @@ QPolygonF regularPolygon(const QPointF &centre, double radius, int sides, double
     return polygon;
 }
 
-// The N: two stems and a diagonal, one filled shape, in a disc of radius r.
-QPainterPath glyphPath(double r) {
-    QPainterPath n;
-    n.setFillRule(Qt::WindingFill);
-    n.addRect(QRectF(-0.38 * r, -0.44 * r, 0.16 * r, 0.88 * r));
-    n.addRect(QRectF(0.22 * r, -0.44 * r, 0.16 * r, 0.88 * r));
-    QPolygonF diagonal;
-    diagonal << QPointF(-0.38 * r, -0.44 * r) << QPointF(-0.17 * r, -0.44 * r) << QPointF(0.38 * r, 0.44 * r)
-             << QPointF(0.17 * r, 0.44 * r);
-    n.addPolygon(diagonal);
-    return n.simplified();
+// The N: two stems and a diagonal, computed once in unit radius (r = 1) so painting never runs
+// O(N^2) QPainterPath::simplified() per frame.
+const QPainterPath &unitGlyphPath() {
+    static const QPainterPath cached = [] {
+        QPainterPath n;
+        n.setFillRule(Qt::WindingFill);
+        n.addRect(QRectF(-0.38, -0.44, 0.16, 0.88));
+        n.addRect(QRectF(0.22, -0.44, 0.16, 0.88));
+        QPolygonF diagonal;
+        diagonal << QPointF(-0.38, -0.44) << QPointF(-0.17, -0.44) << QPointF(0.38, 0.44) << QPointF(0.17, 0.44);
+        n.addPolygon(diagonal);
+        return n.simplified();
+    }();
+    return cached;
 }
 
 void paintGlyph(QPainter &p, const QPointF &centre, double r, const QColor &colour, bool outlined) {
+    if (r <= 0.1) return;
     p.save();
     p.translate(centre);
+    p.scale(r, r);
     if (outlined) {
-        QPen pen(colour, std::max(1.0, 0.05 * r));
+        QPen pen(colour, std::max(1.0 / r, 0.05));
         pen.setJoinStyle(Qt::MiterJoin);
         p.setPen(pen);
         p.setBrush(Qt::NoBrush);
@@ -102,7 +107,7 @@ void paintGlyph(QPainter &p, const QPointF &centre, double r, const QColor &colo
         p.setPen(Qt::NoPen);
         p.setBrush(colour);
     }
-    p.drawPath(glyphPath(r));
+    p.drawPath(unitGlyphPath());
     p.restore();
 }
 

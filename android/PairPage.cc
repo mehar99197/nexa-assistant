@@ -11,6 +11,7 @@
 #include <QRegularExpressionValidator>
 #include <QScrollArea>
 #include <QScroller>
+#include <QScrollerProperties>
 #include <QVBoxLayout>
 
 using namespace Qt::StringLiterals;
@@ -27,6 +28,13 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
+    {
+        QScroller *sc = QScroller::scroller(scroll->viewport());
+        QScrollerProperties props = sc->scrollerProperties();
+        props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.05);
+        props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.008);
+        sc->setScrollerProperties(props);
+    }
     outer->addWidget(scroll);
     auto *form = new QWidget(scroll);
     scroll->setWidget(form);
@@ -39,6 +47,10 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
     auto *core = new NexaCoreWidget(this);
     core->setShowNodes(true);
     core->setDiameter(140);
+#ifdef Q_OS_ANDROID
+    // Static emblem on Android pairing screen: keeps software rasterizer at 0% CPU during IME input.
+    core->setAnimated(false);
+#endif
     layout->addWidget(core, 0, Qt::AlignHCenter);
 
     auto *title = new QLabel(tr("Pair with Nexa"), this);

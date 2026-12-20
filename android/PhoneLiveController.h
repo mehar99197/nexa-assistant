@@ -7,7 +7,9 @@
 #include <QImage>
 #include <QObject>
 #include <QString>
+#include <QTimer>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -65,7 +67,7 @@ private:
     void startCamera();
     void stopCamera();
     void onCameraFrame(const QVideoFrame &frame);
-    void setTicker(const QString &text);
+    void setTicker(const QString &text, bool immediate = true);
     void setPhase(LivePhase phase);
 
     Recorder *recorder_{nullptr};
@@ -78,6 +80,9 @@ private:
     std::unique_ptr<QCamera> camera_;
     std::unique_ptr<QVideoSink> videoSink_;
     QElapsedTimer lastFrameClock_;
+    std::shared_ptr<std::atomic<bool>> frameEncodeInFlight_{std::make_shared<std::atomic<bool>>(false)};
+    QTimer tickerTimer_;
+    bool tickerDirty_{false};
 
     QString voiceName_{QStringLiteral("Aoede")};
     QString ticker_;

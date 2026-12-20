@@ -1,5 +1,6 @@
 #include "ui/NexaCoreWidget.h"
 
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -35,6 +36,18 @@ NexaCoreWidget::NexaCoreWidget(QWidget *parent)
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     clock_.start();
     connect(&timer_, &QTimer::timeout, this, &NexaCoreWidget::tick);
+#ifdef Q_OS_ANDROID
+    timer_.setTimerType(Qt::CoarseTimer);
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState st) {
+            if (st == Qt::ApplicationActive) {
+                restartTimer();
+            } else {
+                timer_.stop();
+            }
+        });
+    }
+#endif
     restartTimer();
 }
 
@@ -141,9 +154,23 @@ void NexaCoreWidget::restartTimer() {
         timer_.stop();
         return;
     }
+#ifdef Q_OS_ANDROID
+    if (qGuiApp && qGuiApp->applicationState() != Qt::ApplicationActive) {
+        timer_.stop();
+        return;
+    }
+    // Qt Widgets on Android uses CPU software rasterization (QBackingStore -> Surface);
+    // keep resting modes at 8 Hz and active modes at 15 Hz so touch, IME, scrolling, and audio stay fluid.
+    const bool fading = fadeStartMs_ >= 0;
+    const bool passive = !fading && (mode_ == CoreMode::Idle || mode_ == CoreMode::WakeWord || mode_ == CoreMode::Offline);
+    const int capHz = passive ? 8 : 15;
+    const int hz = std::min(capHz, fading ? capHz : coreStyleFrameRate(style_, mode_));
+    timer_.start(1000 / std::max(1, hz));
+#else
     const bool fading = fadeStartMs_ >= 0;
     const int hz = fading ? 60 : coreStyleFrameRate(style_, mode_);
     timer_.start(1000 / hz);
+#endif
 }
 
 void NexaCoreWidget::tick() {

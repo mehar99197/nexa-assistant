@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QString>
+#include <QTimer>
 
 #include <memory>
 #include <optional>
@@ -87,6 +88,9 @@ private:
     remote::LiveState pcLiveState_;
     QString lastOverlayJson_;
     bool frameFetchInFlight_{false};
+    bool frameFetchPending_{false};
+    QElapsedTimer lastFrameFetchClock_;
+    QTimer frameFetchTimer_;
     QString device_;
     bool wantTalk_{false};
     bool tapRecording_{false};          // a tap started it: it ends at the pause, or at the next tap

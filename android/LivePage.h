@@ -110,6 +110,7 @@ private:
     bool cameraOn_{false};
 
     QString phaseKey_{QStringLiteral("off")};
+    QColor lastPhaseColor_;
     QString mode_{QStringLiteral("act")};
     QString engine_{QStringLiteral("universal")};
     QString engineLabel_;

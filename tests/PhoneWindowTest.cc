@@ -35,6 +35,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSignalSpy>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTcpServer>
@@ -778,9 +779,16 @@ TEST_CASE("PhoneWindow runs direct on-device Gemini Live session on Android with
     QTest::mouseClick(steerSend, Qt::LeftButton);
     REQUIRE(QTest::qWaitFor([&] { return fakeSess->textsSent == QStringList{u"What is on my desk?:1"_s}; }, 5'000));
 
-    // Output transcript updates ticker.
+    // Output transcript updates ticker immediately on first token and coalesces rapid token storms.
     emit fakeSess->outputTranscriptDelta(u"I see a laptop and notebook."_s);
     CHECK(livePage->tickerText() == u"I see a laptop and notebook."_s);
+
+    QSignalSpy stateSpy(f.window.phoneLiveController(), &PhoneLiveController::stateChanged);
+    for (int i = 0; i < 60; ++i) {
+        emit fakeSess->outputTranscriptDelta(u" word"_s);
+    }
+    CHECK(stateSpy.count() <= 2); // throttled instead of 60 full UI repaints
+    REQUIRE(QTest::qWaitFor([&] { return livePage->tickerText().endsWith(u"word word"_s); }, 2'000));
 
     // Bilingual voice pause/resume controls work identically on Android.
     emit fakeSess->inputTranscriptReceived(u"zara ruko"_s);
@@ -789,9 +797,15 @@ TEST_CASE("PhoneWindow runs direct on-device Gemini Live session on Android with
     f.window.phoneLiveController()->resume();
     CHECK_FALSE(f.window.phoneLiveController()->isPaused());
 
-    // Exiting Direct Phone Live cleans up session and returns to PairPage.
+    // Failure signal inside ILiveSession safely defers session teardown without use-after-free.
+    emit fakeSess->failed(Error{ErrorCode::Network, u"socket reset"_s});
+    REQUIRE(QTest::qWaitFor([&] { return !f.window.phoneLiveController()->isActive(); }, 2'000));
+
+    // Restart via Start Live button and verify Exit returns cleanly to PairPage.
     auto *exitBtn = livePage->findChild<QPushButton *>(u"liveExitButton"_s);
     REQUIRE(exitBtn != nullptr);
+    QTest::mouseClick(exitBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&] { return f.window.phoneLiveController()->isActive(); }, 2'000));
     QTest::mouseClick(exitBtn, Qt::LeftButton);
     CHECK_FALSE(f.window.phoneLiveController()->isActive());
     CHECK(f.pages->currentWidget() == f.pair);

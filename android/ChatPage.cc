@@ -19,6 +19,7 @@
 #include <QMenu>
 #include <QPushButton>
 #include <QScroller>
+#include <QScrollerProperties>
 #include <QStyle>
 #include <QToolButton>
 #include <QUrl>
@@ -170,7 +171,18 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     messages_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     messages_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     QScroller::grabGesture(messages_->viewport(), QScroller::TouchGesture);
+    {
+        QScroller *sc = QScroller::scroller(messages_->viewport());
+        QScrollerProperties props = sc->scrollerProperties();
+        props.setScrollMetric(QScrollerProperties::MousePressEventDelay, 0.05);
+        props.setScrollMetric(QScrollerProperties::DragStartDistance, 0.008);
+        sc->setScrollerProperties(props);
+    }
     layout->addWidget(messages_, 1);
+
+    replyLayoutTimer_.setSingleShot(true);
+    replyLayoutTimer_.setInterval(60); // coalesce streamed token relayouts to <= 16 Hz
+    connect(&replyLayoutTimer_, &QTimer::timeout, this, &ChatPage::flushReplyLayout);
 
     fileStrip_ = new QWidget(this);
     fileStrip_->setObjectName(u"fileStrip"_s);
@@ -211,6 +223,7 @@ ChatPage::ChatPage(QWidget *parent) : QWidget(parent), tokens_(NexaTheme::tokens
     talk_ = new NexaCoreButton(talkRow_);
     talk_->setObjectName(u"talk"_s);
     talk_->setDiameter(76);
+    talk_->setAnimated(false); // only animates while recording so ChatPage never runs 2 concurrent core timers
     talk_->setAccessibleName(tr("Talk"));
     talkHint_ = new QLabel(tr("Tap to talk. Hold for push-to-talk."), talkRow_);
     talkHint_->setObjectName(u"talkHint"_s);
@@ -327,9 +340,15 @@ void ChatPage::setCore(CoreMode mode, CoreNodes nodes, const QString &hint) {
     core_->setLitNodes(nodes);
     talk_->setMode(mode);
     brandCore_->setMode(mode);
-    title_->setText(mode == CoreMode::Idle ? tr("Ready") : mode == CoreMode::WakeWord ? tr("Wake word on") : coreModeName(mode));
-    title_->setStyleSheet(u"color: %1;"_s.arg(core_->colorFor(mode).name()));
-    hint_->setText(hint);
+    const QString titleText =
+        mode == CoreMode::Idle ? tr("Ready") : mode == CoreMode::WakeWord ? tr("Wake word on") : coreModeName(mode);
+    if (title_->text() != titleText) title_->setText(titleText);
+    const QColor titleCol = core_->colorFor(mode);
+    if (titleCol != lastTitleColor_) {
+        lastTitleColor_ = titleCol;
+        title_->setStyleSheet(u"color: %1;"_s.arg(titleCol.name()));
+    }
+    if (hint_->text() != hint) hint_->setText(hint);
 }
 
 void ChatPage::setLevel(double level) {
@@ -362,18 +381,30 @@ void ChatPage::layoutPresence() {
 }
 
 void ChatPage::addMessage(Kind kind, const QString &text, const QString &attachments) {
+    if (replyLayoutTimer_.isActive()) flushReplyLayout();
     const QString shown = attachments.isEmpty() ? text : (text + u"\n📎 "_s + attachments);
     auto *item = new QListWidgetItem(shown);
     item->setData(MessageDelegate::KindRole, static_cast<int>(kind));
     messages_->addItem(item);
+    constexpr int kMaxMessages = 250;
+    while (messages_->count() > kMaxMessages) {
+        QListWidgetItem *oldest = messages_->takeItem(0);
+        if (oldest == reply_) reply_ = nullptr;
+        delete oldest;
+    }
     messages_->scrollToBottom();
     if (kind == Kind::Nexa) reply_ = item;
     layoutPresence();
 }
 
 void ChatPage::chooseFiles() {
-    const QStringList picked = QFileDialog::getOpenFileNames(this, tr("Attach files"), QDir::homePath());
-    if (!picked.isEmpty()) addPendingFiles(picked);
+    auto *dlg = new QFileDialog(this, tr("Attach files"), QDir::homePath());
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setFileMode(QFileDialog::ExistingFiles);
+    connect(dlg, &QFileDialog::filesSelected, this, [this](const QStringList &picked) {
+        if (!picked.isEmpty()) addPendingFiles(picked);
+    });
+    dlg->open();
 }
 
 void ChatPage::addPendingFiles(const QStringList &paths) {
@@ -426,11 +457,18 @@ void ChatPage::appendReply(const QString &text) {
         return;
     }
     reply_->setText(reply_->text() + text);
-    messages_->doItemsLayout();     // the line grew: its bubble-less row needs its new height
+    if (!replyLayoutTimer_.isActive()) replyLayoutTimer_.start();
+}
+
+void ChatPage::flushReplyLayout() {
+    replyLayoutTimer_.stop();
+    if (!messages_) return;
+    messages_->doItemsLayout();
     messages_->scrollToBottom();
 }
 
 void ChatPage::endReply() {
+    if (replyLayoutTimer_.isActive()) flushReplyLayout();
     reply_ = nullptr;
 }
 
@@ -449,6 +487,7 @@ void ChatPage::setVoiceAvailable(bool available) {
 
 void ChatPage::setRecording(bool recording) {
     recording_ = recording;
+    if (talk_) talk_->setAnimated(recording);
     talkHint_->setText(recording    ? tr("Listening… let go, or tap, to send")
                        : handsFree_ ? tr("Hands-free on · listens after each spoken reply.")
                                     : tr("Tap to talk. Hold for push-to-talk."));

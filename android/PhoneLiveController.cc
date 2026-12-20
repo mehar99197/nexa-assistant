@@ -8,14 +8,20 @@
 #include <QBuffer>
 #include <QCamera>
 #include <QCameraDevice>
+#include <QCameraFormat>
 #include <QCoreApplication>
 #include <QMediaCaptureSession>
 #include <QMediaDevices>
+#include <QMetaObject>
 #include <QPermissions>
+#include <QPointer>
+#include <QScopeGuard>
+#include <QThreadPool>
 #include <QVideoFrame>
 #include <QVideoSink>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 using namespace Qt::StringLiterals;
@@ -25,21 +31,42 @@ namespace nexa {
 namespace {
 
 constexpr int kCameraFrameIntervalMs = 1'000;
-constexpr int kMaxCameraSide = 768;
-constexpr int kCameraJpegQuality = 70;
+constexpr int kMaxCameraSide = 640;
+constexpr int kCameraJpegQuality = 68;
+constexpr int kTickerCoalesceMs = 80;
 
-QByteArray encodeCameraJpeg(const QImage &image) {
+QImage downscaleCameraImage(const QImage &image) {
     if (image.isNull()) return {};
-    QImage scaled = image;
-    if (image.width() > kMaxCameraSide || image.height() > kMaxCameraSide) {
-        scaled = image.scaled(kMaxCameraSide, kMaxCameraSide, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (image.width() <= kMaxCameraSide && image.height() <= kMaxCameraSide) {
+        return image.convertToFormat(QImage::Format_RGB888);
     }
-    scaled = scaled.convertToFormat(QImage::Format_RGB888);
+    return image.scaled(kMaxCameraSide, kMaxCameraSide, Qt::KeepAspectRatio, Qt::FastTransformation)
+        .convertToFormat(QImage::Format_RGB888);
+}
+
+QByteArray encodeCameraJpeg(const QImage &scaledRgb) {
+    if (scaledRgb.isNull()) return {};
     QByteArray jpeg;
     QBuffer buf(&jpeg);
     buf.open(QIODevice::WriteOnly);
-    scaled.save(&buf, "JPEG", kCameraJpegQuality);
+    scaledRgb.save(&buf, "JPEG", kCameraJpegQuality);
     return jpeg;
+}
+
+QCameraFormat pickEfficientCameraFormat(const QCameraDevice &device) {
+    const QList<QCameraFormat> formats = device.videoFormats();
+    QCameraFormat best;
+    int bestPixels = std::numeric_limits<int>::max();
+    for (const QCameraFormat &fmt : formats) {
+        const QSize res = fmt.resolution();
+        if (res.width() < 480 || res.height() < 360) continue;
+        const int px = res.width() * res.height();
+        if (px < bestPixels) {
+            bestPixels = px;
+            best = fmt;
+        }
+    }
+    return best;
 }
 
 } // namespace
@@ -49,6 +76,14 @@ PhoneLiveController::PhoneLiveController(Recorder *recorder, QObject *parent)
       recorder_(recorder),
       audioPlayer_(std::make_unique<LiveAudioPlayer>(this)),
       sessionFactory_([]() -> std::unique_ptr<ILiveSession> { return std::make_unique<GeminiLiveSession>(); }) {
+    tickerTimer_.setSingleShot(true);
+    tickerTimer_.setInterval(kTickerCoalesceMs);
+    connect(&tickerTimer_, &QTimer::timeout, this, [this] {
+        if (!tickerDirty_) return;
+        tickerDirty_ = false;
+        emit stateChanged();
+    });
+
     connect(audioPlayer_.get(), &LiveAudioPlayer::levelChanged, this, [this](double lvl) {
         if (state_.isActive()) emit levelChanged(lvl);
     });
@@ -107,7 +142,7 @@ void PhoneLiveController::start(const QString &apiKey, const QString &model, con
     connect(sess, &ILiveSession::outputTranscriptDelta, this, [this](const QString &delta) {
         if (!state_.isActive()) return;
         transcript_ += delta;
-        setTicker(transcript_.right(220));
+        setTicker(transcript_.right(220), false); // coalesce streamed token UI updates to <= 12.5 Hz
     });
     connect(sess, &ILiveSession::inputTranscriptReceived, this, [this](const QString &text) {
         if (!state_.isActive()) return;
@@ -144,16 +179,21 @@ void PhoneLiveController::start(const QString &apiKey, const QString &model, con
             setPhase(LivePhase::Watching);
         }
     });
-    connect(sess, &ILiveSession::failed, this, [this](const Error &err) {
-        if (tearingDown_ || !state_.isActive()) return;
+    connect(sess, &ILiveSession::failed, this, [this, sess](const Error &err) {
+        if (tearingDown_ || session_.get() != sess || !state_.isActive()) return;
         setTicker(err.message);
         emit errorOccurred(err.message);
-        stop();
+        // Defer teardown out of ILiveSession::failed so QWebSocket unwinds safely on Android.
+        QMetaObject::invokeMethod(this, [this, sess] {
+            if (!tearingDown_ && session_.get() == sess) stop();
+        }, Qt::QueuedConnection);
     });
     connect(sess, &ILiveSession::disconnected, this, [this, sess] {
         if (tearingDown_ || session_.get() != sess || !state_.isActive()) return;
         setTicker(tr("Disconnected"));
-        stop();
+        QMetaObject::invokeMethod(this, [this, sess] {
+            if (!tearingDown_ && session_.get() == sess) stop();
+        }, Qt::QueuedConnection);
     });
 
     LiveSessionConfig cfg;
@@ -170,6 +210,7 @@ void PhoneLiveController::start(const QString &apiKey, const QString &model, con
 }
 
 void PhoneLiveController::stop() {
+    tickerTimer_.stop();
     stopMic();
     stopCamera();
     if (audioPlayer_) audioPlayer_->flush();
@@ -177,6 +218,7 @@ void PhoneLiveController::stop() {
         std::unique_ptr<ILiveSession> old = std::move(session_);
         old->disconnect(this);
         old->disconnectSession();
+        if (!tearingDown_) old.release()->deleteLater();
     }
     transcript_.clear();
     const bool wasActive = state_.isActive();
@@ -344,18 +386,25 @@ void PhoneLiveController::startCamera() {
 
     captureSession_ = std::make_unique<QMediaCaptureSession>();
     camera_ = std::make_unique<QCamera>(chosen);
+    if (const QCameraFormat efficient = pickEfficientCameraFormat(chosen); !efficient.isNull()) {
+        camera_->setCameraFormat(efficient);
+    }
     videoSink_ = std::make_unique<QVideoSink>();
     captureSession_->setCamera(camera_.get());
     captureSession_->setVideoSink(videoSink_.get());
     lastFrameClock_.invalidate();
 
+    QCamera *rawCamera = camera_.get();
     connect(videoSink_.get(), &QVideoSink::videoFrameChanged, this, &PhoneLiveController::onCameraFrame);
-    connect(camera_.get(), &QCamera::errorOccurred, this, [this](QCamera::Error err, const QString &msg) {
-        if (err == QCamera::NoError) return;
+    connect(rawCamera, &QCamera::errorOccurred, this, [this, rawCamera](QCamera::Error err, const QString &msg) {
+        if (err == QCamera::NoError || camera_.get() != rawCamera) return;
         cameraEnabled_ = false;
-        stopCamera();
-        emit errorOccurred(msg.isEmpty() ? tr("Camera could not be opened.") : msg);
-        emit stateChanged();
+        const QString text = msg.isEmpty() ? tr("Camera could not be opened.") : msg;
+        QMetaObject::invokeMethod(this, [this, text] {
+            stopCamera();
+            emit errorOccurred(text);
+            emit stateChanged();
+        }, Qt::QueuedConnection);
     });
     camera_->start();
 }
@@ -370,33 +419,80 @@ void PhoneLiveController::stopCamera() {
         captureSession_->setVideoSink(nullptr);
         captureSession_->setCamera(nullptr);
     }
-    videoSink_.reset();
-    camera_.reset();
-    captureSession_.reset();
+    if (tearingDown_) {
+        videoSink_.reset();
+        camera_.reset();
+        captureSession_.reset();
+    } else {
+        if (videoSink_) videoSink_.release()->deleteLater();
+        if (camera_) camera_.release()->deleteLater();
+        if (captureSession_) captureSession_.release()->deleteLater();
+    }
 }
 
 void PhoneLiveController::onCameraFrame(const QVideoFrame &frame) {
     if (!cameraEnabled_ || !frame.isValid()) return;
     if (lastFrameClock_.isValid() && lastFrameClock_.elapsed() < kCameraFrameIntervalMs) return;
-    const QImage image = frame.toImage();
-    if (image.isNull()) return;
-    lastFrameClock_.restart();
-    emit framePreviewReady(image);
+    // Drop frames while a worker encode is already in flight so Android UI thread & RAM never back up.
+    if (frameEncodeInFlight_->exchange(true)) return;
 
-    if (state_.isActive() && state_.screenWatchActive() && session_
-        && session_->status() == LiveSessionStatus::Ready) {
-        const QByteArray jpeg = encodeCameraJpeg(image);
-        if (!jpeg.isEmpty()) session_->sendVideoFrameJpeg(jpeg);
+    // Convert GPU/SurfaceTexture-backed QVideoFrame to CPU QImage on the GUI thread where Qt's
+    // Android EGL/RHI context is valid (pickEfficientCameraFormat keeps this small ~640x480),
+    // then offload RGB conversion, scaling, and libjpeg encoding to QThreadPool.
+    const QImage raw = frame.toImage();
+    if (raw.isNull()) {
+        frameEncodeInFlight_->store(false);
+        return;
     }
+    lastFrameClock_.restart();
+
+    const QPointer<PhoneLiveController> self(this);
+    const std::shared_ptr<std::atomic<bool>> inFlight = frameEncodeInFlight_;
+    const bool wantJpeg = state_.isActive() && state_.screenWatchActive() && session_
+                          && session_->status() == LiveSessionStatus::Ready;
+
+    QThreadPool::globalInstance()->start([self, inFlight, raw, wantJpeg] {
+        const auto resetFlag = qScopeGuard([inFlight] { inFlight->store(false); });
+        const QImage scaled = downscaleCameraImage(raw);
+        if (scaled.isNull()) return;
+        const QByteArray jpeg = wantJpeg ? encodeCameraJpeg(scaled) : QByteArray();
+        if (!self) return;
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, scaled, jpeg] {
+                if (!self || !self->cameraEnabled_) return;
+                emit self->framePreviewReady(scaled);
+                if (!jpeg.isEmpty() && self->state_.isActive() && self->state_.screenWatchActive() && self->session_
+                    && self->session_->status() == LiveSessionStatus::Ready) {
+                    self->session_->sendVideoFrameJpeg(jpeg);
+                }
+            },
+            Qt::QueuedConnection);
+    });
 }
 
-void PhoneLiveController::setTicker(const QString &text) {
+void PhoneLiveController::setTicker(const QString &text, bool immediate) {
     ticker_ = text;
-    emit stateChanged();
+    if (immediate) {
+        tickerTimer_.stop();
+        tickerDirty_ = false;
+        emit stateChanged();
+        return;
+    }
+    if (!tickerTimer_.isActive()) {
+        // Leading-edge immediate update for zero first-token latency, then 80 ms coalesce window.
+        tickerDirty_ = false;
+        tickerTimer_.start();
+        emit stateChanged();
+    } else {
+        tickerDirty_ = true;
+    }
 }
 
 void PhoneLiveController::setPhase(LivePhase phase) {
     if (state_.phase() == phase) return;
+    tickerTimer_.stop();
+    tickerDirty_ = false;
     state_.setPhase(phase);
     emit stateChanged();
 }

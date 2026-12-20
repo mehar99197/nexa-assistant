@@ -14,14 +14,17 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QGuiApplication>
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QPermissions>
 #include <QPointer>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -287,6 +290,22 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(player_, &SpeechPlayer::failed, this, [this](const QString &reason) {
         chat_->addMessage(ChatPage::Kind::Error, reason);
     });
+    frameFetchTimer_.setSingleShot(true);
+    connect(&frameFetchTimer_, &QTimer::timeout, this, [this] {
+        if (pages_->currentWidget() == live_ && live_->target() == LivePage::Target::PcLive
+            && live_->isPreviewEnabled() && pcLiveState_.active) {
+            fetchPcLiveFrameNow();
+        }
+    });
+#ifdef Q_OS_ANDROID
+    if (qGuiApp) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state != Qt::ApplicationActive && phoneLive_ && phoneLive_->isCameraEnabled()) {
+                phoneLive_->setCameraEnabled(false);
+            }
+        });
+    }
+#endif
 }
 
 PhoneWindow::~PhoneWindow() = default;
@@ -358,23 +377,26 @@ void PhoneWindow::openPhoneLive(bool autoStart) {
 }
 
 void PhoneWindow::showPhoneLiveSetup() {
-    QDialog dlg(this);
-    dlg.setWindowTitle(tr("Direct Phone Nexa Live (Gemini Live)"));
-    auto *lay = new QVBoxLayout(&dlg);
+    // Non-blocking dialog (open() instead of exec()): nested event loops freeze/ANR Qt on Android.
+    auto *dlg = new QDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowModality(Qt::WindowModal);
+    dlg->setWindowTitle(tr("Direct Phone Nexa Live (Gemini Live)"));
+    auto *lay = new QVBoxLayout(dlg);
     auto *note = new QLabel(
         tr("Connect directly from Android to Gemini Live over WebSockets with live microphone audio and optional "
            "phone camera vision. Your API key stays only in this phone's private settings."),
-        &dlg);
+        dlg);
     note->setWordWrap(true);
     lay->addWidget(note);
 
     auto *form = new QFormLayout;
-    auto *keyEdit = new QLineEdit(settings_->geminiApiKey(), &dlg);
+    auto *keyEdit = new QLineEdit(settings_->geminiApiKey(), dlg);
     keyEdit->setEchoMode(QLineEdit::Password);
     keyEdit->setPlaceholderText(tr("AIza… Gemini API key"));
     form->addRow(tr("Gemini API key:"), keyEdit);
 
-    auto *modelBox = new QComboBox(&dlg);
+    auto *modelBox = new QComboBox(dlg);
     modelBox->setEditable(true);
     modelBox->addItems({
         u"gemini-2.5-flash-native-audio-preview-12-2025"_s,
@@ -384,7 +406,7 @@ void PhoneWindow::showPhoneLiveSetup() {
     modelBox->setCurrentText(settings_->geminiModel());
     form->addRow(tr("Model:"), modelBox);
 
-    auto *voiceBox = new QComboBox(&dlg);
+    auto *voiceBox = new QComboBox(dlg);
     for (const QString &v : {u"Aoede"_s, u"Puck"_s, u"Charon"_s, u"Kore"_s, u"Fenrir"_s}) {
         voiceBox->addItem(v, v);
     }
@@ -393,18 +415,20 @@ void PhoneWindow::showPhoneLiveSetup() {
     form->addRow(tr("Voice:"), voiceBox);
     lay->addLayout(form);
 
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dlg);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dlg);
+    connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
     lay->addWidget(buttons);
 
-    if (dlg.exec() != QDialog::Accepted) return;
-    settings_->setGeminiApiKey(keyEdit->text());
-    settings_->setGeminiModel(modelBox->currentText());
-    settings_->setGeminiVoice(voiceBox->currentData().toString());
-    if (!settings_->geminiApiKey().isEmpty() && live_->target() == LivePage::Target::PhoneLive) {
-        phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
-    }
+    connect(dlg, &QDialog::accepted, this, [this, keyEdit, modelBox, voiceBox] {
+        settings_->setGeminiApiKey(keyEdit->text());
+        settings_->setGeminiModel(modelBox->currentText());
+        settings_->setGeminiVoice(voiceBox->currentData().toString());
+        if (!settings_->geminiApiKey().isEmpty() && live_->target() == LivePage::Target::PhoneLive) {
+            phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
+        }
+    });
+    dlg->open();
 }
 
 void PhoneWindow::syncPhoneLiveView() {
@@ -414,17 +438,62 @@ void PhoneWindow::syncPhoneLiveView() {
 }
 
 void PhoneWindow::fetchPcLiveFrameNow() {
-    if (frameFetchInFlight_ || !client_->isOnline() || !pcLiveState_.active) return;
+    if (!client_->isOnline() || !pcLiveState_.active) return;
+#ifdef Q_OS_ANDROID
+    if (qGuiApp && qGuiApp->applicationState() != Qt::ApplicationActive) return;
+    constexpr qint64 kMinFrameFetchMs = 200; // cap Android PC screen preview to <= 5 fps
+    if (lastFrameFetchClock_.isValid()) {
+        const qint64 elapsed = lastFrameFetchClock_.elapsed();
+        if (elapsed < kMinFrameFetchMs) {
+            if (!frameFetchTimer_.isActive()) frameFetchTimer_.start(int(kMinFrameFetchMs - elapsed));
+            return;
+        }
+    }
+#endif
+    if (frameFetchInFlight_) {
+        frameFetchPending_ = true;
+        return;
+    }
+    frameFetchTimer_.stop();
+    lastFrameFetchClock_.restart();
     frameFetchInFlight_ = true;
+    frameFetchPending_ = false;
     const QPointer<PhoneWindow> self(this);
     client_->fetchLiveFrame([self](Result<QByteArray> res) {
         if (!self) return;
-        self->frameFetchInFlight_ = false;
-        if (!res || self->live_->target() != LivePage::Target::PcLive) return;
-        QImage img;
-        if (img.loadFromData(res.value(), "JPEG")) {
-            self->live_->setPreviewFrame(img);
+        if (!res || self->live_->target() != LivePage::Target::PcLive) {
+            self->frameFetchInFlight_ = false;
+            return;
         }
+        const QByteArray bytes = res.value();
+        // Decode and pre-scale JPEG off the UI thread so Android touch/scrolling never janks.
+        QThreadPool::globalInstance()->start([self, bytes] {
+            QImage img;
+            if (img.loadFromData(bytes, "JPEG")) {
+                constexpr int kMaxPreviewWidth = 800;
+                if (img.width() > kMaxPreviewWidth) {
+                    img = img.scaledToWidth(kMaxPreviewWidth, Qt::FastTransformation);
+                }
+            }
+            if (!self) return;
+            QMetaObject::invokeMethod(
+                self.data(),
+                [self, img] {
+                    if (!self) return;
+                    self->frameFetchInFlight_ = false;
+                    if (!img.isNull() && self->live_->target() == LivePage::Target::PcLive
+                        && self->pcLiveState_.active) {
+                        self->live_->setPreviewFrame(img);
+                    }
+                    if (self->frameFetchPending_ && self->pages_->currentWidget() == self->live_
+                        && self->live_->target() == LivePage::Target::PcLive && self->live_->isPreviewEnabled()
+                        && self->pcLiveState_.active) {
+                        self->frameFetchPending_ = false;
+                        self->fetchPcLiveFrameNow();
+                    }
+                },
+                Qt::QueuedConnection);
+        });
     });
 }
 
@@ -498,50 +567,61 @@ void PhoneWindow::onPairRequested(const QString &address, const QString &code, c
 // Nexa's certificate is its own, so no authority vouches for it: the user does, once, by comparing
 // the fingerprint with the one Settings → Remote shows. The same fingerprint again needs no asking.
 void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &code, const QString &name) {
-    client_->probe([this, endpoint, code, name](Result<RemoteClient::Certificate> probed) {
+    const QPointer<PhoneWindow> self(this);
+    client_->probe([self, endpoint, code, name](Result<RemoteClient::Certificate> probed) {
+        if (!self) return;
         if (!probed) {
-            showPairPage(tr("Nexa could not be reached at %1: %2").arg(endpoint.host, probed.error().message));
+            self->showPairPage(tr("Nexa could not be reached at %1: %2").arg(endpoint.host, probed.error().message));
             return;
         }
         const RemoteClient::Certificate &certificate = probed.value();
-        if (certificate.trusted || certificate.fingerprint == settings_->fingerprint()) {
-            client_->setPinnedFingerprint(certificate.fingerprint);
-            pairNow(endpoint, code, name);
+        if (certificate.trusted || certificate.fingerprint == self->settings_->fingerprint()) {
+            self->client_->setPinnedFingerprint(certificate.fingerprint);
+            self->pairNow(endpoint, code, name);
             return;
         }
-        QMessageBox ask(this);
-        ask.setIcon(QMessageBox::Question);
-        ask.setWindowTitle(tr("Is this your Nexa?"));
-        ask.setText(tr("Nexa at %1 shows this certificate:").arg(endpoint.host));
-        ask.setInformativeText(certificate.fingerprint + u"\n\n"_s
-                               + tr("Settings → Remote on the PC shows the fingerprint of the real one. "
-                                    "Trust it only if the two are the same."));
-        QPushButton *trust = ask.addButton(tr("They match — trust it"), QMessageBox::AcceptRole);
-        ask.addButton(QMessageBox::Cancel);
-        ask.exec();
-        if (ask.clickedButton() != trust) {
-            showPairPage();
-            return;
-        }
-        client_->setPinnedFingerprint(certificate.fingerprint);
-        pairNow(endpoint, code, name);
+        // Non-blocking modal dialog (open() instead of exec()) so Android never runs a nested event loop.
+        auto *ask = new QMessageBox(self.data());
+        ask->setAttribute(Qt::WA_DeleteOnClose);
+        ask->setWindowModality(Qt::ApplicationModal);
+        ask->setIcon(QMessageBox::Question);
+        ask->setWindowTitle(tr("Is this your Nexa?"));
+        ask->setText(tr("Nexa at %1 shows this certificate:").arg(endpoint.host));
+        ask->setInformativeText(certificate.fingerprint + u"\n\n"_s
+                                + tr("Settings → Remote on the PC shows the fingerprint of the real one. "
+                                     "Trust it only if the two are the same."));
+        QPushButton *trust = ask->addButton(tr("They match — trust it"), QMessageBox::AcceptRole);
+        ask->addButton(QMessageBox::Cancel);
+        const QString fp = certificate.fingerprint;
+        connect(ask, &QMessageBox::finished, self.data(), [self, ask, trust, fp, endpoint, code, name](int) {
+            if (!self) return;
+            if (ask->clickedButton() != trust) {
+                self->showPairPage();
+                return;
+            }
+            self->client_->setPinnedFingerprint(fp);
+            self->pairNow(endpoint, code, name);
+        });
+        ask->open();
     });
 }
 
 void PhoneWindow::pairNow(const RemoteEndpoint &endpoint, const QString &code, const QString &name) {
     qWarning().noquote() << "nexa pairing: asking" << endpoint.url(u"/api/pair"_s);
-    client_->pair(code, name, [this, endpoint](Result<QString> token) {
+    const QPointer<PhoneWindow> self(this);
+    client_->pair(code, name, [self, endpoint](Result<QString> token) {
+        if (!self) return;
         if (!token) {
-            showPairPage(token.error().message);
+            self->showPairPage(token.error().message);
             return;
         }
         qWarning().noquote() << "nexa pairing: paired with" << endpoint.host;
-        settings_->save(endpoint, token.value(), client_->pinnedFingerprint());
-        pair_->setBusy(false);
-        pair_->setError({});
-        chat_->clear();
-        pages_->setCurrentWidget(chat_);
-        client_->connectToNexa();
+        self->settings_->save(endpoint, token.value(), self->client_->pinnedFingerprint());
+        self->pair_->setBusy(false);
+        self->pair_->setError({});
+        self->chat_->clear();
+        self->pages_->setCurrentWidget(self->chat_);
+        self->client_->connectToNexa();
     });
 }
 
@@ -607,11 +687,13 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         chat_->addMessage(ChatPage::Kind::Heard, u"“%1”"_s.arg(message.text));
         if (localMode_ == CoreMode::Transcribing) setLocalMode(std::nullopt);
         break;
-    case Type::Speech:
-        client_->fetch(message.url, [this](Result<QByteArray> wav) {
-            if (wav) player_->play(wav.value());
+    case Type::Speech: {
+        const QPointer<PhoneWindow> self(this);
+        client_->fetch(message.url, [self](Result<QByteArray> wav) {
+            if (self && wav) self->player_->play(wav.value());
         });
         break;
+    }
     case Type::Busy:
         chat_->setBusy(message.busy);
         break;
@@ -661,8 +743,9 @@ void PhoneWindow::onAsk(const QString &text) {
 }
 
 void PhoneWindow::onAskWithFiles(const QString &text, const QStringList &filePaths) {
-    client_->uploadAsk(text, filePaths, [this](Result<void> res) {
-        if (!res) chat_->addMessage(ChatPage::Kind::Error, res.error().message);
+    const QPointer<PhoneWindow> self(this);
+    client_->uploadAsk(text, filePaths, [self](Result<void> res) {
+        if (self && !res) self->chat_->addMessage(ChatPage::Kind::Error, res.error().message);
     });
 }
 
