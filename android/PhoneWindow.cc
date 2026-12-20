@@ -476,20 +476,20 @@ void PhoneWindow::fetchPcLiveFrameNow() {
                 }
             }
             if (!self) return;
+            PhoneWindow *win = self.data();
             QMetaObject::invokeMethod(
-                self.data(),
-                [self, img] {
-                    if (!self) return;
-                    self->frameFetchInFlight_ = false;
-                    if (!img.isNull() && self->live_->target() == LivePage::Target::PcLive
-                        && self->pcLiveState_.active) {
-                        self->live_->setPreviewFrame(img);
+                win,
+                [win, img] {
+                    win->frameFetchInFlight_ = false;
+                    if (!img.isNull() && win->live_->target() == LivePage::Target::PcLive
+                        && win->pcLiveState_.active) {
+                        win->live_->setPreviewFrame(img);
                     }
-                    if (self->frameFetchPending_ && self->pages_->currentWidget() == self->live_
-                        && self->live_->target() == LivePage::Target::PcLive && self->live_->isPreviewEnabled()
-                        && self->pcLiveState_.active) {
-                        self->frameFetchPending_ = false;
-                        self->fetchPcLiveFrameNow();
+                    if (win->frameFetchPending_ && win->pages_->currentWidget() == win->live_
+                        && win->live_->target() == LivePage::Target::PcLive && win->live_->isPreviewEnabled()
+                        && win->pcLiveState_.active) {
+                        win->frameFetchPending_ = false;
+                        win->fetchPcLiveFrameNow();
                     }
                 },
                 Qt::QueuedConnection);
@@ -593,14 +593,14 @@ void PhoneWindow::pairAfterTrust(const RemoteEndpoint &endpoint, const QString &
         QPushButton *trust = ask->addButton(tr("They match — trust it"), QMessageBox::AcceptRole);
         ask->addButton(QMessageBox::Cancel);
         const QString fp = certificate.fingerprint;
-        connect(ask, &QMessageBox::finished, self.data(), [self, ask, trust, fp, endpoint, code, name](int) {
-            if (!self) return;
+        PhoneWindow *win = self.data();
+        connect(ask, &QMessageBox::finished, win, [win, ask, trust, fp, endpoint, code, name](int) {
             if (ask->clickedButton() != trust) {
-                self->showPairPage();
+                win->showPairPage();
                 return;
             }
-            self->client_->setPinnedFingerprint(fp);
-            self->pairNow(endpoint, code, name);
+            win->client_->setPinnedFingerprint(fp);
+            win->pairNow(endpoint, code, name);
         });
         ask->open();
     });

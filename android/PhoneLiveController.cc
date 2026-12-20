@@ -457,14 +457,15 @@ void PhoneLiveController::onCameraFrame(const QVideoFrame &frame) {
         if (scaled.isNull()) return;
         const QByteArray jpeg = wantJpeg ? encodeCameraJpeg(scaled) : QByteArray();
         if (!self) return;
+        PhoneLiveController *ctrl = self.data();
         QMetaObject::invokeMethod(
-            self.data(),
-            [self, scaled, jpeg] {
-                if (!self || !self->cameraEnabled_) return;
-                emit self->framePreviewReady(scaled);
-                if (!jpeg.isEmpty() && self->state_.isActive() && self->state_.screenWatchActive() && self->session_
-                    && self->session_->status() == LiveSessionStatus::Ready) {
-                    self->session_->sendVideoFrameJpeg(jpeg);
+            ctrl,
+            [ctrl, scaled, jpeg] {
+                if (!ctrl->cameraEnabled_) return;
+                emit ctrl->framePreviewReady(scaled);
+                if (!jpeg.isEmpty() && ctrl->state_.isActive() && ctrl->state_.screenWatchActive() && ctrl->session_
+                    && ctrl->session_->status() == LiveSessionStatus::Ready) {
+                    ctrl->session_->sendVideoFrameJpeg(jpeg);
                 }
             },
             Qt::QueuedConnection);
