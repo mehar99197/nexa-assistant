@@ -84,11 +84,13 @@ void TaskRunner::runAgent(const QString &systemPrompt) {
     agent_.run(provider_.get(), &conversation_, model_, source_);
 }
 
-void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text, const IntentMatch &match) {
-    startFastPath([systemPrompt] { return systemPrompt; }, text, match);
+void TaskRunner::startFastPath(const QString &systemPrompt, const QString &text, const IntentMatch &match,
+                               const QList<ImageAttachment> &fallbackImages) {
+    startFastPath([systemPrompt] { return systemPrompt; }, text, match, fallbackImages);
 }
 
-void TaskRunner::startFastPath(PromptProvider systemPrompt, const QString &text, const IntentMatch &match) {
+void TaskRunner::startFastPath(PromptProvider systemPrompt, const QString &text, const IntentMatch &match,
+                               const QList<ImageAttachment> &fallbackImages) {
     running_ = true;
     fastPath_ = true;
     hasContent_ = false;
@@ -106,7 +108,8 @@ void TaskRunner::startFastPath(PromptProvider systemPrompt, const QString &text,
     qCDebug(lcApp) << "fast path:" << toolName << match.arguments;
     const QPointer<TaskRunner> self(this);
     executor_->execute(toolName, match.arguments, ToolContext{source_, id_},
-                       [self, generation, timer, systemPrompt = std::move(systemPrompt), text, match, toolName](
+                       [self, generation, timer, systemPrompt = std::move(systemPrompt), text, match, toolName,
+                        fallbackImages](
                            Result<ToolResult> result) {
         if (!self || generation != self->generation_) return;     // paused or stopped meanwhile
         TaskRunner *runner = self.data();
@@ -115,10 +118,11 @@ void TaskRunner::startFastPath(PromptProvider systemPrompt, const QString &text,
             runner->end(FinishReason::Cancelled);
             return;
         }
-        // The fast path could not resolve it (an app name it does not know, say): the model tries.
+        // The fast path could not resolve it (an app name it does not know, say): the model tries
+        // (preserving any live screen frame attached by Live Mode so the agent never runs blind).
         if (!result && result.error().code == ErrorCode::NotFound && !match.forwardToAgent && runner->hasProvider()) {
             qCDebug(lcApp) << "fast path missed, asking the model:" << result.error().message;
-            runner->conversation_.addUser(markedForModel(text, runner->source_));
+            runner->conversation_.addUser(markedForModel(text, runner->source_), fallbackImages);
             runner->runAgent(systemPrompt ? systemPrompt() : QString());
             return;
         }
@@ -180,6 +184,7 @@ void TaskRunner::startPipeline(PromptProvider systemPrompt, const QString &text,
         quint64 generation{0};
         QStringList outputs;
         QList<ImageAttachment> images;
+        QList<TaskStepItem> checklist;
     };
 
     auto state = std::make_shared<PipelineState>();
@@ -188,6 +193,27 @@ void TaskRunner::startPipeline(PromptProvider systemPrompt, const QString &text,
     state->steps = std::move(steps);
     state->agentTail = agentTail;
     state->generation = ++generation_;
+    if (state->steps.size() >= 2 || !state->agentTail.isEmpty()) {
+        for (const PipelineStep &s : std::as_const(state->steps)) {
+            QString label = s.primary.toolName;
+            for (const QString &k : {u"name"_s, u"url"_s, u"command"_s, u"action"_s, u"level"_s}) {
+                if (s.primary.arguments.contains(k)) {
+                    const QJsonValue v = s.primary.arguments.value(k);
+                    const QString val = v.isDouble() ? QString::number(v.toInt()) : v.toString().simplified();
+                    if (!val.isEmpty()) {
+                        label += u" ("_s + (val.size() > 32 ? val.left(31) + u"…"_s : val) + u")"_s;
+                        break;
+                    }
+                }
+            }
+            state->checklist.append(TaskStepItem{.title = label, .status = u"pending"_s});
+        }
+        if (!state->agentTail.isEmpty()) {
+            state->checklist.append(
+                TaskStepItem{.title = titleFor(state->agentTail), .status = u"pending"_s});
+        }
+        emit checklistUpdated(state->checklist);
+    }
 
     // Self-passing lambda (no shared_ptr stored inside PipelineState) so cancelling mid-step cannot leak.
     auto runStep = std::make_shared<std::function<void(qsizetype, bool)>>();
@@ -207,6 +233,10 @@ void TaskRunner::startPipeline(PromptProvider systemPrompt, const QString &text,
             if (!runner->hasProvider()) {
                 runner->end(FinishReason::Stop);
                 return;
+            }
+            if (!state->checklist.isEmpty()) {
+                state->checklist.last().status = u"in_progress"_s;
+                emit runner->checklistUpdated(state->checklist);
             }
             // Evaluate systemPrompt AFTER pre-steps finish so AppContext and browserTarget reflect them.
             const QString sys = state->systemPrompt ? state->systemPrompt() : QString();
@@ -230,6 +260,10 @@ void TaskRunner::startPipeline(PromptProvider systemPrompt, const QString &text,
         QElapsedTimer timer;
         timer.start();
         qCDebug(lcApp) << "pipeline step" << index << (useFallback ? "(fallback):" : ":") << toolName << chosen.arguments;
+        if (index < state->checklist.size()) {
+            state->checklist[index].status = u"in_progress"_s;
+            emit runner->checklistUpdated(state->checklist);
+        }
         if (!state->agentTail.isEmpty()) emit runner->toolStarted(toolName, chosen.arguments);
         auto keepRun = weakRun.lock();
         runner->executor_->execute(toolName, chosen.arguments, ToolContext{runner->source_, runner->id_},
@@ -252,6 +286,10 @@ void TaskRunner::startPipeline(PromptProvider systemPrompt, const QString &text,
                 state->outputs.append(u"- %1 (failed: %2)"_s.arg(toolName, summarize(result.error().message)));
                 if (keepRun && *keepRun) (*keepRun)(index, true);
                 return;
+            }
+            if (index < state->checklist.size()) {
+                state->checklist[index].status = result ? u"done"_s : u"skipped"_s;
+                emit r->checklistUpdated(state->checklist);
             }
             const QString summary = result ? summarize(result.value().text) : summarize(result.error().message);
             r->hasContent_ = true;

@@ -26,6 +26,7 @@ QJsonObject string(const QString &description);
 QJsonObject integer(const QString &description, int minimum, int maximum);
 QJsonObject boolean(const QString &description);
 QJsonObject choice(const QString &description, const QStringList &values);
+QJsonObject array(const QString &description, const QJsonObject &items);
 QJsonObject object(const QJsonObject &properties = {}, const QStringList &required = {});
 
 } // namespace schema

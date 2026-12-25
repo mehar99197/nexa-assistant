@@ -215,6 +215,7 @@ Result<QList<AtspiApp>> fetchApps(const QString &connectionName, const QString &
 
     const QString normScope = scope.trimmed().toLower();
     const bool allScope = normScope == u"all"_s;
+    const bool windowsOnly = normScope == u"windows"_s;
     const bool activeOnly = normScope.isEmpty() || normScope == u"active"_s;
 
     struct Candidate {
@@ -244,7 +245,7 @@ Result<QList<AtspiApp>> fetchApps(const QString &connectionName, const QString &
         if (!allScope) {
             cand.app.nodes = probeTopWindows(bus, child, &cand.hasActive, &cand.hasVisible);
             if (cand.hasActive) anyActive = true;
-            if (!activeOnly) {
+            if (!activeOnly && !windowsOnly) {
                 cand.matchesWord = appName.toLower().contains(normScope)
                                    || std::any_of(cand.app.nodes.cbegin(), cand.app.nodes.cend(),
                                                   [&normScope](const atspi::Node &w) {
@@ -258,8 +259,9 @@ Result<QList<AtspiApp>> fetchApps(const QString &connectionName, const QString &
     QList<AtspiApp> apps;
     apps.reserve(candidates.size());
     for (Candidate &cand : candidates) {
-        const bool needFull = allScope
-                              || (activeOnly ? (anyActive ? cand.hasActive : cand.hasVisible) : cand.matchesWord);
+        const bool needFull =
+            !windowsOnly
+            && (allScope || (activeOnly ? (anyActive ? cand.hasActive : cand.hasVisible) : cand.matchesWord));
         if (needFull) {
             cand.app.nodes.clear();
             fetchAppTree(bus, cand.wire, cand.app);

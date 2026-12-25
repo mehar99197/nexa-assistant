@@ -100,6 +100,19 @@ void RemoteSession::onText(const QString &frame) {
         }
         emit liveActionRequested(message->action, message->arg, message->id, message->allow);
         return;
+    case remote::ClientMessage::Type::SessionAction:
+        emit sessionActionRequested(message->action, message->target, message->arg, message->allow);
+        return;
+    case remote::ClientMessage::Type::MissionAction:
+        if (message->action == u"add" && !allowRequest()) {
+            send(remote::error(u"too-fast"_s, u"That is a lot of requests at once; wait a moment."_s));
+            return;
+        }
+        emit missionActionRequested(message->action, message->id, message->arg);
+        return;
+    case remote::ClientMessage::Type::ProactiveAction:
+        emit proactiveActionRequested(message->action, message->target, message->arg, message->allow);
+        return;
     case remote::ClientMessage::Type::Text:
         if (!allowRequest()) {
             send(remote::error(u"too-fast"_s, u"That is a lot of requests at once; wait a moment."_s));

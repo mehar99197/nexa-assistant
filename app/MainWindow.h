@@ -51,7 +51,9 @@ class ProviderRegistry;
 class MicButton;
 class NexaCoreWidget;
 class PhonePanel;
+class SessionHistoryDrawer;
 class ToolExecutor;
+struct ChatSession;
 
 // The desktop window: a toolbar of pills (provider, model, policy, Stop all, the theme), the Nexa
 // core with the state's name and a hint beside it, the transcript, the input bar with Share screen
@@ -83,12 +85,15 @@ public:
     // Asked when the window is closed: true means "hidden to the tray, keep running".
     void setCloseToTray(std::function<bool()> hide) { closeToTray_ = std::move(hide); }
     NexaCoreWidget *presence() const { return presence_; }    // the core beside the chat (the tray copies it)
+    SessionHistoryDrawer *sessionHistoryDrawer() const { return sessionHistory_; }
+    void restoreSessionTranscript(const ChatSession &session);
     const ThemePack &theme() const { return pack_; }
     const DesignSpec &design() const { return design_; }
 
 signals:
     void visualChanged();
     void liveModeRequested();
+    void quickAssistRequested();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -174,6 +179,7 @@ private:
     DesignSpec design_;             // the design on: layout, core shape, corners, type
     ChatView *chatView_{nullptr};
     ActionLogDock *actionLog_{nullptr};
+    SessionHistoryDrawer *sessionHistory_{nullptr};
     PhonePanel *phonePanel_{nullptr};
     NexaCoreWidget *presence_{nullptr};
     MicButton *micButton_{nullptr};
@@ -253,6 +259,7 @@ private:
     QAction *uptimeAction_{nullptr};    // the first pills to go when the toolbar runs out of room
     QAction *slotsAction_{nullptr};
     QAction *refreshAction_{nullptr};
+    QAction *historyAction_{nullptr};
     QAction *phonePanelAction_{nullptr};   // the toolbar's Phone panel button (Ctrl+P works without it)
     bool compactBar_{false};            // short words on the chip, the policy and Stop all: a narrow window
     int missionColumns_{3};             // agents | centre | activity; 2 without the agents; 1, the centre alone

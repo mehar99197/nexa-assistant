@@ -20,31 +20,48 @@ class QVideoSink;
 
 namespace nexa {
 
+class AccountManager;
 class LiveAudioPlayer;
 class Recorder;
 
+enum class DirectLiveEngine { NexaAi, GeminiLive };
+
 // On-device Direct Nexa Live controller for Android (and desktop phone preview).
-// Uses the exact same GeminiLiveSession + LiveAudioPlayer + LiveSessionState + LiveVoiceControl
-// modules as Linux/Windows Nexa Live, streaming live 16 kHz phone mic PCM and optional 1 fps phone
-// camera JPEG frames directly over WebSockets when the user wants standalone mobile Live Mode.
+// Supports two standalone engines:
+//   - DirectLiveEngine::NexaAi: Nexa's managed AI relay (/api/assistant/v1) using the user's
+//     verified Pro/Team Ed25519 licence token — zero third-party API keys needed (fail-closed).
+//   - DirectLiveEngine::GeminiLive: direct Gemini Live WebSocket using the user's Gemini API key.
+// Both share 16 kHz phone mic capture, 24 kHz LiveAudioPlayer output, optional 1 fps camera
+// vision, and bilingual EN/Urdu LiveVoiceControl.
 class PhoneLiveController : public QObject {
     Q_OBJECT
 public:
-    PhoneLiveController(Recorder *recorder, QObject *parent = nullptr);
+    PhoneLiveController(Recorder *recorder, AccountManager *account = nullptr, QObject *parent = nullptr);
     ~PhoneLiveController() override;
 
-    // Optional session factory override for deterministic unit testing.
+    // Optional session factory overrides for deterministic unit testing.
     void setSessionFactory(std::function<std::unique_ptr<ILiveSession>()> factory);
+    void setNexaAiSessionFactory(std::function<std::unique_ptr<ILiveSession>()> factory);
 
     bool isActive() const { return state_.isActive(); }
     LivePhase phase() const { return state_.phase(); }
+    DirectLiveEngine activeEngine() const { return activeEngine_; }
+    QString engineKey() const;
+    QString engineLabel() const;
+    bool hasProEntitlement() const;
+    bool isNexaAiReady() const;
+
     bool isMicMuted() const { return state_.isMicMuted(); }
     bool isPaused() const { return state_.phase() == LivePhase::PausedByUser; }
     bool isCameraEnabled() const { return cameraEnabled_; }
+    bool isCapturingSpeech() const;
     QString pauseReason() const { return state_.pauseReason(); }
     QString ticker() const { return ticker_; }
     QString voiceName() const { return voiceName_; }
 
+    // Start Direct Phone Live via Nexa AI (strictly requires verified Pro/Team `nexaAi` entitlement).
+    void startNexaAi(const QString &model, const QString &voice);
+    // Start Direct Phone Live via Gemini Live (requires user's Gemini API key).
     void start(const QString &apiKey, const QString &model, const QString &voice);
     void stop();
     void setMicMuted(bool muted);
@@ -53,6 +70,7 @@ public:
     void pause(const QString &reason = {});
     void resume();
     void interrupt();
+    void flushSpeech();
     void submitText(const QString &text);
 
 signals:
@@ -62,6 +80,11 @@ signals:
     void errorOccurred(const QString &message);
 
 private:
+    void launchNexaAiSession();
+    void teardownSession(const QString &preservedErrorTicker = {});
+    void wireSessionSignals(ILiveSession *sess);
+    void onAccountEntitlementUpdated();
+    void onAccountValidationSettled();
     void startMic();
     void stopMic();
     void startCamera();
@@ -71,10 +94,13 @@ private:
     void setPhase(LivePhase phase);
 
     Recorder *recorder_{nullptr};
+    AccountManager *account_{nullptr};
     std::unique_ptr<LiveAudioPlayer> audioPlayer_;
     std::function<std::unique_ptr<ILiveSession>()> sessionFactory_;
+    std::function<std::unique_ptr<ILiveSession>()> nexaAiSessionFactory_;
     std::unique_ptr<ILiveSession> session_;
     LiveSessionState state_;
+    DirectLiveEngine activeEngine_{DirectLiveEngine::GeminiLive};
 
     std::unique_ptr<QMediaCaptureSession> captureSession_;
     std::unique_ptr<QCamera> camera_;
@@ -82,8 +108,13 @@ private:
     QElapsedTimer lastFrameClock_;
     std::shared_ptr<std::atomic<bool>> frameEncodeInFlight_{std::make_shared<std::atomic<bool>>(false)};
     QTimer tickerTimer_;
+    QTimer tokenWaitTimer_;
     bool tickerDirty_{false};
+    bool waitingForToken_{false};
 
+    QString pendingNexaModel_;
+    QString pendingNexaVoice_;
+    QString pendingSubmitText_;
     QString voiceName_{QStringLiteral("Aoede")};
     QString ticker_;
     QString transcript_;

@@ -20,9 +20,11 @@
 #include "app/GlobalShortcuts.h"
 #include "app/MicButton.h"
 #include "app/PhonePanel.h"
+#include "app/SessionHistoryDrawer.h"
 #include "app/SettingsDialog.h"
 #include "core/agent/Persona.h"
 #include "core/mission/MissionControl.h"
+#include "core/session/SessionStore.h"
 #include "core/tools/ToolExecutor.h"
 #include "remote/RemoteServer.h"
 #include "system/android/AndroidDevice.h"
@@ -195,7 +197,23 @@ void MainWindow::buildToolbar() {
     auto *newChat = new QAction(tr("New chat"), this);
     newChat->setShortcut(QKeySequence::New);
     connect(newChat, &QAction::triggered, controller_, &AppController::newConversation);
-    chatBar_.append(toolbar->addWidget(makeIconButton(NexaIcons::Kind::NewChat, u"iconButton"_s, newChat)));
+    toolbar->addWidget(makeIconButton(NexaIcons::Kind::NewChat, u"iconButton"_s, newChat));
+
+    sessionHistory_ = new SessionHistoryDrawer(controller_->sessions(), this);
+    addDockWidget(Qt::LeftDockWidgetArea, sessionHistory_);
+    resizeDocks({sessionHistory_}, {280}, Qt::Horizontal);
+    sessionHistory_->hide();
+    QAction *showHistory = sessionHistory_->toggleViewAction();
+    showHistory->setText(tr("Chat history"));
+    showHistory->setToolTip(tr("Searchable multi-chat session history · Ctrl+H"));
+    showHistory->setShortcut(QKeySequence(u"Ctrl+H"_s));
+    historyAction_ = toolbar->addWidget(makeIconButton(NexaIcons::Kind::History, u"iconButton"_s, showHistory));
+
+    auto *quickAssistAct = new QAction(tr("Quick Assist"), this);
+    quickAssistAct->setToolTip(tr("Quick Assist on selected/clipboard text · Ctrl+Shift+A"));
+    quickAssistAct->setShortcut(QKeySequence(u"Ctrl+Shift+A"_s));
+    connect(quickAssistAct, &QAction::triggered, this, &MainWindow::quickAssistRequested);
+    toolbar->addWidget(makeIconButton(NexaIcons::Kind::Sparkle, u"iconButton"_s, quickAssistAct));
 
     actionLog_ = new ActionLogDock(auditPath_, this);
     addDockWidget(Qt::RightDockWidgetArea, actionLog_);
@@ -634,6 +652,7 @@ void MainWindow::rebuildCentral() {
     updateHelperAccessBar();
 
     // The Actions panel: on a side, along the bottom, or out of sight until asked (Ctrl+L).
+    const bool historyWasOpen = sessionHistory_ && !sessionHistory_->isHidden();
     const Qt::DockWidgetArea area = (layout == WindowLayout::Console || layout == WindowLayout::Bottom)
                                         ? Qt::BottomDockWidgetArea
                                         : layout == WindowLayout::Sidebar ? Qt::LeftDockWidgetArea : Qt::RightDockWidgetArea;
@@ -646,6 +665,17 @@ void MainWindow::rebuildCentral() {
         resizeDocks({actionLog_}, {180}, Qt::Vertical);
     } else {
         resizeDocks({actionLog_}, {340}, Qt::Horizontal);
+    }
+
+    // Session History drawer: preserved cleanly across all 8 window designs on the left dock area.
+    if (sessionHistory_) {
+        removeDockWidget(sessionHistory_);
+        addDockWidget(Qt::LeftDockWidgetArea, sessionHistory_);
+        if (shown && area == Qt::LeftDockWidgetArea) {
+            splitDockWidget(sessionHistory_, actionLog_, Qt::Vertical);
+        }
+        sessionHistory_->setVisible(historyWasOpen);
+        if (historyWasOpen) resizeDocks({sessionHistory_}, {280}, Qt::Horizontal);
     }
 
     // The Phone panel: on the right, outside the Actions panel when that is there too; in view
@@ -1029,6 +1059,31 @@ void MainWindow::connectController() {
     // A task's question (the confirm-risky policy's): asked without blocking, so the other tasks stay in reach.
     connect(controller_->mission(), &MissionControl::approvalRequested, this, &MainWindow::askApproval);
     connect(controller_, &AppController::conversationCleared, chatView_, &ChatView::clearTranscript);
+    connect(controller_, &AppController::sessionRestored, this, &MainWindow::restoreSessionTranscript);
+    connect(controller_, &AppController::sessionListRequested, this, [this] {
+        if (sessionHistory_) sessionHistory_->focusSearch();
+    });
+    connect(controller_, &AppController::quickAssistRequested, this, &MainWindow::quickAssistRequested);
+    if (sessionHistory_) {
+        connect(sessionHistory_, &SessionHistoryDrawer::newChatRequested, controller_, &AppController::newConversation);
+        connect(sessionHistory_, &SessionHistoryDrawer::sessionActivated, this, [this](const QString &id) {
+            const Result<ChatSession> res = controller_->switchSession(id);
+            if (!res) showStatus(res.error().message, true);
+        });
+        connect(sessionHistory_, &SessionHistoryDrawer::pinRequested, this, [this](const QString &id, bool pinned) {
+            const Result<ChatSession> res = controller_->pinSession(id, pinned);
+            if (!res) showStatus(res.error().message, true);
+        });
+        connect(sessionHistory_, &SessionHistoryDrawer::renameRequested, this,
+                [this](const QString &id, const QString &title) {
+                    const Result<ChatSession> res = controller_->renameSession(id, title);
+                    if (!res) showStatus(res.error().message, true);
+                });
+        connect(sessionHistory_, &SessionHistoryDrawer::deleteRequested, this, [this](const QString &id) {
+            const Result<void> res = controller_->deleteSession(id);
+            if (!res) showStatus(res.error().message, true);
+        });
+    }
     connect(controller_, &AppController::coreModeChanged, this, &MainWindow::showCoreMode);
     connect(controller_, &AppController::litNodesChanged, this, [this](unsigned nodes) {
         presence_->setLitNodes(nodes);
@@ -1298,6 +1353,29 @@ void MainWindow::askApproval(quint64 task, quint64 actionId) {
         box->close();
     });
     box->show();
+}
+
+void MainWindow::restoreSessionTranscript(const ChatSession &session) {
+    if (!chatView_) return;
+    chatView_->clearTranscript();
+    for (const SessionTurn &turn : session.turns) {
+        if (turn.role == u"user"_s) {
+            chatView_->addUserMessage(turn.text, turn.source, turn.attachments);
+        } else if (turn.role == u"assistant"_s) {
+            chatView_->beginAssistantMessage();
+            if (!turn.route.isEmpty()) chatView_->setReplyRoute(turn.route);
+            if (!turn.via.isEmpty()) chatView_->setReplyVia(turn.via);
+            for (const SessionStep &st : turn.steps) {
+                chatView_->addAction(st.tool, st.ok, st.summary, st.elapsedMs);
+            }
+            if (!turn.text.isEmpty()) chatView_->appendAssistantDelta(turn.text);
+            chatView_->endAssistantMessage();
+        } else if (turn.role == u"error"_s) {
+            chatView_->addError(turn.text);
+        } else if (turn.role == u"notice"_s) {
+            chatView_->addNotice(turn.text);
+        }
+    }
 }
 
 void MainWindow::toggleTheme() {

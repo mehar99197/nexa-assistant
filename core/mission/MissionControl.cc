@@ -44,6 +44,8 @@ MissionControl::MissionControl(ToolExecutor *executor, ToolRegistry *registry, I
       environment_(environment),
       config_(std::move(config)) {
     registry_->add(std::make_unique<DelegateTool>(this));
+    registry_->add(std::make_unique<DelegateParallelTool>(this));
+    registry_->add(std::make_unique<TaskChecklistTool>(this));
     ticker_.setInterval(kTickMs);
     connect(&ticker_, &QTimer::timeout, this, &MissionControl::tick);
 }
@@ -53,6 +55,8 @@ MissionControl::~MissionControl() {
     for (auto &[id, runner] : runners_) runner->disconnect(this);
     runners_.clear();
     registry_->remove(QString(DelegateTool::kName));
+    registry_->remove(QString(DelegateParallelTool::kName));
+    registry_->remove(QString(TaskChecklistTool::kName));
 }
 
 void MissionControl::setConfig(const MissionConfig &config) {
@@ -133,6 +137,8 @@ TaskId MissionControl::add(const TaskRequest &request) {
                 }
             }
         }
+    } else if (!request.seedMessages.isEmpty()) {
+        runner->conversation().setMessages(request.seedMessages);
     }
     emit taskAdded(id);
     note(added, ActivityKind::TaskState, u"new task: %1"_s.arg(added.title));
@@ -166,12 +172,19 @@ TaskRunner *MissionControl::makeRunner(Task &task) {
     runner->setAutoContinue(environment_->autoContinue());
     runner->setMaxContinuations(environment_->maxContinuations());
     if (task.depth >= 1) {
-        runner->setHiddenTools({QString(DelegateTool::kName)}, u"a sub-task cannot hand its work on again"_s);
+        runner->setHiddenTools({QString(DelegateTool::kName), QString(DelegateParallelTool::kName)},
+                               u"a sub-task cannot hand its work on again"_s);
     }
     TaskRunner *raw = runner.get();
     runners_[task.id] = std::move(runner);
     connectRunner(raw);
     return raw;
+}
+
+int MissionControl::computeTaskProgress(const Task &task) const {
+    const int fromChecklist = checklistProgress(task.checklist, task.state);
+    if (fromChecklist >= 0) return fromChecklist;
+    return estimateProgress(task.steps, task.toolCalls, task.state);
 }
 
 void MissionControl::connectRunner(TaskRunner *runner) {
@@ -180,9 +193,14 @@ void MissionControl::connectRunner(TaskRunner *runner) {
         Task *task = find(id);
         if (!task) return;
         task->steps = step;
-        task->progress = std::max(task->progress, estimateProgress(task->steps, task->toolCalls, task->state));
-        task->subStatus = step == 1 ? u"Thinking"_s : u"Thinking · step %1"_s.arg(step);
+        task->progress = std::max(task->progress, computeTaskProgress(*task));
+        const QString clStatus = checklistSubStatus(task->checklist);
+        task->subStatus = !clStatus.isEmpty() ? clStatus
+                        : (step == 1 ? u"Thinking"_s : u"Thinking · step %1"_s.arg(step));
         emit taskChanged(id);
+    });
+    connect(runner, &TaskRunner::checklistUpdated, this, [this, id](const QList<TaskStepItem> &steps) {
+        (void)updateChecklist(id, steps);
     });
     connect(runner, &TaskRunner::route, this, [this, id](const QString &route) {
         transcripts_[id].append({TranscriptEvent::Kind::Route, route});
@@ -212,7 +230,7 @@ void MissionControl::connectRunner(TaskRunner *runner) {
         ++task->toolCalls;
         activityThisSecond_[id] += 3;
         task->subStatus = describeCall(tool, arguments);
-        task->progress = std::max(task->progress, estimateProgress(task->steps, task->toolCalls, task->state));
+        task->progress = std::max(task->progress, computeTaskProgress(*task));
         note(*task, ActivityKind::ToolStarted, describeCall(tool, arguments));
         emit taskChanged(id);
     });
@@ -329,8 +347,8 @@ void MissionControl::dispatch(TaskId id, Pending pending) {
         transcripts_[id].append({TranscriptEvent::Kind::Delta, pending.shownFirst});
         emit taskReplyDelta(id, pending.shownFirst);
     }
-    const TaskRunner::PromptProvider promptFn = [this, source = task->source, role = task->role] {
-        return environment_->systemPrompt(source, role);
+    const TaskRunner::PromptProvider promptFn = [this, source = task->source, role = task->role, query = pending.text] {
+        return environment_->systemPromptForRequest(source, role, query);
     };
     switch (pending.kind) {
     case Pending::Kind::Start:
@@ -339,7 +357,7 @@ void MissionControl::dispatch(TaskId id, Pending pending) {
         } else if (!pending.pipeline.isEmpty()) {
             runner->startPipeline(promptFn, pending.text, std::move(pending.pipeline), pending.pipelineAgentTail);
         } else if (pending.match) {
-            runner->startFastPath(promptFn, pending.text, *pending.match);
+            runner->startFastPath(promptFn, pending.text, *pending.match, pending.images);
         } else {
             runner->start(promptFn(), pending.text, pending.images);
         }
@@ -461,6 +479,11 @@ void MissionControl::haltChildren(TaskId id) {
         const TaskId child = it.key();
         QTimer::singleShot(0, this, [this, child] { stop(child); });    // after the lead's own state is settled
     }
+    for (auto it = parallelDelegations_.cbegin(); it != parallelDelegations_.cend(); ++it) {
+        if (!it.value() || it.value()->parent != id) continue;
+        const TaskId child = it.key();
+        QTimer::singleShot(0, this, [this, child] { stop(child); });
+    }
 }
 
 void MissionControl::onFinished(TaskId id, FinishReason reason, bool empty) {
@@ -481,6 +504,9 @@ void MissionControl::onFinished(TaskId id, FinishReason reason, bool empty) {
             task->subStatus = u"Stopped"_s;
         } else {
             setState(*task, TaskState::Done);
+            for (TaskStepItem &item : task->checklist) {
+                if (item.status == u"in_progress"_s || item.status == u"pending"_s) item.status = u"done"_s;
+            }
             task->progress = 100;
             task->subStatus = u"Done"_s;
             const QDate today = QDate::currentDate();
@@ -529,6 +555,7 @@ void MissionControl::conclude(TaskId id) {
     }
     emit taskChanged(id);
     if (delegations_.contains(id)) returnToParent(id);
+    if (parallelDelegations_.contains(id)) onParallelChildConcluded(id);
     updateCounts();
     drain();
 }
@@ -599,6 +626,127 @@ void MissionControl::delegate(TaskId parent, AgentRole role, const QString &text
         }
         emit taskChanged(parent);
     }
+}
+
+void MissionControl::delegateParallel(TaskId parent, const QList<DelegatedSubTask> &subTasks, ITool::Done done) {
+    Task *lead = find(parent);
+    if (!lead || isFinished(lead->state)) {
+        done(Error{ErrorCode::NotFound, u"The task that asked is no longer on the board"_s});
+        return;
+    }
+    if (lead->depth >= 1) {
+        done(Error{ErrorCode::NotSupported, u"delegate_parallel is not available in a sub-task"_s});
+        return;
+    }
+    if (subTasks.isEmpty()) {
+        done(Error{ErrorCode::InvalidArgument, u"delegate_parallel needs at least one sub-task"_s});
+        return;
+    }
+
+    auto group = std::make_shared<ParallelDelegationGroup>();
+    group->parent = parent;
+    group->remaining = int(subTasks.size());
+    group->spawning = true;
+    group->done = std::move(done);
+
+    // Yield the parent's slot before adding children so sub-agents can immediately occupy all slots.
+    setState(*lead, TaskState::Delegating);
+    for (const DelegatedSubTask &spec : subTasks) {
+        TaskRequest request;
+        request.text = spec.context.isEmpty()
+                           ? spec.task
+                           : u"%1\n\nWhat the task that asked knows:\n%2"_s.arg(spec.task, spec.context);
+        request.source = kSubTaskSource;
+        request.role = spec.role;
+        request.parent = parent;
+        const TaskId predictedChild = nextId_;
+        group->children.append(predictedChild);
+        parallelDelegations_.insert(predictedChild, group);
+        const TaskId actualChild = add(request);
+        if (Task *waiting = find(parent)) {
+            if (const Task *sub = task(actualChild)) {
+                note(*waiting, ActivityKind::TaskState, u"parallel fan-out → %1: %2"_s.arg(sub->agentId, sub->title));
+            }
+        }
+    }
+    group->spawning = false;
+    if (group->remaining == 0) {
+        finalizeParallelGroup(group);
+        return;
+    }
+    if (Task *waiting = find(parent)) {
+        waiting->subStatus = u"Waiting for %1 of %2 sub-tasks"_s.arg(group->remaining).arg(group->children.size());
+        emit taskChanged(parent);
+    }
+}
+
+void MissionControl::onParallelChildConcluded(TaskId child) {
+    const std::shared_ptr<ParallelDelegationGroup> group = parallelDelegations_.take(child);
+    if (!group) return;
+    const Task *sub = find(child);
+    QString summary;
+    if (sub && sub->state == TaskState::Done) {
+        ++group->succeeded;
+        const QString reply = transcripts_.value(child).lastReply();
+        summary = u"%1 (done):\n%2"_s.arg(sub->agentId,
+                                          reply.isEmpty() ? u"(finished without text output)"_s : reply);
+    } else if (sub && sub->state == TaskState::Failed) {
+        summary = u"%1 (failed): %2"_s.arg(sub->agentId, sub->lastError);
+    } else {
+        summary = u"%1 (stopped)"_s.arg(sub ? sub->agentId : u"SUBTASK"_s);
+    }
+    group->childSummaries.insert(child, summary);
+    group->remaining = std::max(0, group->remaining - 1);
+    if (group->remaining == 0) {
+        if (!group->spawning) finalizeParallelGroup(group);
+        return;
+    }
+    if (!group->spawning) {
+        if (Task *waiting = find(group->parent); waiting && waiting->state == TaskState::Delegating) {
+            waiting->subStatus =
+                u"Waiting for %1 of %2 sub-tasks"_s.arg(group->remaining).arg(group->children.size());
+            emit taskChanged(group->parent);
+        }
+    }
+}
+
+void MissionControl::finalizeParallelGroup(const std::shared_ptr<ParallelDelegationGroup> &group) {
+    if (!group || group->returned) return;
+    group->returned = true;
+    QStringList blocks;
+    blocks.reserve(group->children.size());
+    for (qsizetype i = 0; i < group->children.size(); ++i) {
+        const TaskId childId = group->children.at(i);
+        blocks.append(u"[%1/%2] %3"_s.arg(i + 1).arg(group->children.size()).arg(group->childSummaries.value(childId)));
+    }
+    Result<ToolResult> aggregated = ToolResult{
+        u"Parallel sub-tasks completed (%1 of %2 succeeded):\n\n%3"_s.arg(group->succeeded)
+            .arg(group->children.size())
+            .arg(blocks.join(u"\n\n"_s)),
+        std::nullopt};
+    Task *lead = find(group->parent);
+    if (!lead || lead->state != TaskState::Delegating) {
+        if (group->done) group->done(std::move(aggregated));
+        return;
+    }
+    enqueue(group->parent,
+            Pending{Pending::Kind::ReturnToParent, {}, {}, {}, std::nullopt, std::nullopt, {}, {}, {},
+                    std::move(aggregated), std::exchange(group->done, {})},
+            true);
+}
+
+Result<QString> MissionControl::updateChecklist(TaskId id, const QList<TaskStepItem> &steps) {
+    Task *task = find(id);
+    if (!task) return Error{ErrorCode::NotFound, u"Task %1 is no longer on the board"_s.arg(id)};
+    task->checklist = steps;
+    task->progress = computeTaskProgress(*task);
+    const QString statusLine = checklistSubStatus(task->checklist);
+    if (!statusLine.isEmpty() && !isFinished(task->state)) {
+        task->subStatus = statusLine;
+    }
+    emit taskChecklistChanged(id);
+    emit taskChanged(id);
+    return u"Checklist updated (%1):\n%2"_s.arg(statusLine, formatChecklistLines(task->checklist));
 }
 
 void MissionControl::confirm(const ConfirmRequest &request, std::function<void(bool)> answer) {
@@ -687,7 +835,7 @@ void MissionControl::note(const Task &task, ActivityKind kind, const QString &te
 void MissionControl::setState(Task &task, TaskState state) {
     if (task.state == state) return;
     task.state = state;
-    task.progress = std::max(task.progress, estimateProgress(task.steps, task.toolCalls, state));
+    task.progress = std::max(task.progress, computeTaskProgress(task));
     emit taskChanged(task.id);
 }
 

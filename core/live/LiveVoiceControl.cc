@@ -112,6 +112,23 @@ VoiceControlResult LiveVoiceControl::parse(const QString &rawText) {
     };
     if (kResume.contains(bareLower)) return {VoiceControlKind::Resume, {}};
 
+    // 4b. Live Privacy Shield quick screen blind / restore (keeps audio/text live while hiding screen).
+    static const QSet<QString> kHideScreen{
+        u"hide my screen"_s, u"hide screen"_s, u"pause screen"_s, u"pause screen sharing"_s,
+        u"stop watching screen"_s, u"stop watching my screen"_s, u"blind screen"_s, u"privacy shield on"_s,
+        u"screen chhupao"_s, u"screen chupao"_s, u"screen dekhna band karo"_s,
+        u"اسکرین چھپاؤ"_s, u"سکرین چھپاؤ"_s,
+    };
+    if (kHideScreen.contains(bareLower)) return {VoiceControlKind::HideScreen, {}};
+
+    static const QSet<QString> kShowScreen{
+        u"show my screen"_s, u"show screen"_s, u"resume screen"_s, u"resume screen sharing"_s,
+        u"watch my screen"_s, u"unhide screen"_s, u"privacy shield off"_s,
+        u"screen dikhao"_s, u"screen dobara dikhao"_s,
+        u"اسکرین دکھاؤ"_s, u"سکرین دکھاؤ"_s,
+    };
+    if (kShowScreen.contains(bareLower)) return {VoiceControlKind::ShowScreen, {}};
+
     // 5. Compound Preempt-and-Run: explicit stop/cancel/pivot prefix followed by a new command.
     // Preserves the original case of `noLeadRaw` when extracting `newCommand`.
     static const QRegularExpression kCompoundEn(

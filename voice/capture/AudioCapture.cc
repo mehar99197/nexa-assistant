@@ -32,8 +32,19 @@ Result<void> AudioCapture::start() {
     const QAudioFormat format = device.isFormatSupported(wanted) ? wanted : device.preferredFormat();
 
     source_ = std::make_unique<QAudioSource>(device, format);
-    source_->setBufferSize(format.bytesForDuration(100'000));
+#ifdef Q_OS_ANDROID
+    source_->setBufferSize(format.bytesForDuration(60'000));
+#else
+    // 25 ms mic ring cuts ~75 ms of audio input latency across Gemini Live, OpenAI Realtime, and VAD.
+    source_->setBufferSize(format.bytesForDuration(25'000));
+#endif
     io_ = source_->start();
+    if (!io_ || source_->error() != QAudio::NoError) {
+        // Strict Bluetooth HFP or legacy audio drivers can reject small custom buffer sizes; retry once
+        // with the backend's default period before reporting an open error.
+        source_ = std::make_unique<QAudioSource>(device, format);
+        io_ = source_->start();
+    }
     if (!io_ || source_->error() != QAudio::NoError) {
         source_.reset();
         io_ = nullptr;

@@ -11,7 +11,7 @@ bool LiveSessionState::isActive() const {
 }
 
 bool LiveSessionState::screenWatchActive() const {
-    return isActive() && phase_ != LivePhase::PausedByUser;
+    return isActive() && phase_ != LivePhase::PausedByUser && !screenBlinded_;
 }
 
 bool LiveSessionState::micActive() const {
@@ -27,6 +27,7 @@ void LiveSessionState::enter(LiveModeKind mode, LiveEngineKind engine) {
     engine_ = engine;
     phase_ = LivePhase::Watching;
     micMuted_ = false;
+    screenBlinded_ = false;
     pauseReason_.clear();
     lastEscapeMs_.reset();
 }
@@ -34,6 +35,7 @@ void LiveSessionState::enter(LiveModeKind mode, LiveEngineKind engine) {
 void LiveSessionState::exit() {
     phase_ = LivePhase::Off;
     micMuted_ = false;
+    screenBlinded_ = false;
     pauseReason_.clear();
     lastEscapeMs_.reset();
 }
@@ -58,6 +60,10 @@ void LiveSessionState::setInputMode(LiveInputMode input) {
 
 void LiveSessionState::setMicMuted(bool muted) {
     micMuted_ = muted;
+}
+
+void LiveSessionState::setScreenBlinded(bool blinded) {
+    screenBlinded_ = blinded;
 }
 
 void LiveSessionState::pauseByUser(const QString &reason) {

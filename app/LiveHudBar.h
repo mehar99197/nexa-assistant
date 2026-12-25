@@ -47,8 +47,12 @@ public:
     LiveInputMode inputMode() const { return inputMode_; }
     void setMicMuted(bool muted);
     bool isMicMuted() const { return micMuted_; }
+    void setScreenBlinded(bool blinded);
+    bool isScreenBlinded() const { return screenBlinded_; }
     void setAudioLevel(double level);
     double audioLevel() const { return audioLevel_; }
+    void setLatencyMetrics(const QString &badgeText, const QString &tooltip = {});
+    QString latencyBadgeText() const;
 
     // Live single-line elided transcript or action ticker (empty hides the strip).
     void setTranscriptTicker(const QString &text);
@@ -83,6 +87,7 @@ signals:
     void expandRequested();
     void escapePressed();
     void doItForMeRequested();
+    void screenBlindedToggled(bool blinded);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -112,6 +117,7 @@ private:
     QString providerLabel_;
     LiveInputMode inputMode_{LiveInputMode::Voice};
     bool micMuted_{false};
+    bool screenBlinded_{false};
     double audioLevel_{0.0};
 
     QString tickerFullText_;
@@ -123,6 +129,7 @@ private:
     // Main row widgets.
     NexaCoreWidget *core_{nullptr};
     QLabel *phaseLabel_{nullptr};
+    QLabel *latencyBadge_{nullptr};
     detail::LiveWaveformWidget *waveform_{nullptr};
     QFrame *modePill_{nullptr};
     QPushButton *actButton_{nullptr};
@@ -131,6 +138,7 @@ private:
     QToolButton *inputModeButton_{nullptr};
     QLineEdit *textInput_{nullptr};
     QPushButton *doItButton_{nullptr};
+    QToolButton *privacyButton_{nullptr};
     QPushButton *stopButton_{nullptr};
     QToolButton *expandButton_{nullptr};
 

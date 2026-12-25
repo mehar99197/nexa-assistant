@@ -35,6 +35,9 @@ const state = {
   localMode: null,      // what this phone itself is doing (recording, waiting, playing)
   speaking: null,       // the <audio> reading a reply
   files: [],            // queued File objects for /api/upload
+  sessions: { activeId: '', activeTitle: '', list: [] },
+  mission: { running: 0, queued: 0, awaiting: 0, slotsTotal: 0, doneToday: 0, tasks: [] },
+  proactive: [],
 };
 
 const COLOR_VARS = {
@@ -81,6 +84,7 @@ function applyTheme(theme) {
 function show(view) {
   $('pair').hidden = view !== 'pair';
   $('chat').hidden = view !== 'chat';
+  if ($('hub-open')) $('hub-open').hidden = view !== 'chat';
 }
 
 function setStatus(text, kind = '') {
@@ -494,6 +498,18 @@ function handle(message) {
       if (state.localMode === 'stt') setLocalMode(null);
       addMessage('error', message.text);
       break;
+    case 'sessions_state':
+      applySessionsState(message);
+      break;
+    case 'mission_state':
+      applyMissionState(message);
+      break;
+    case 'proactive_state':
+      applyProactiveState(message);
+      break;
+    case 'proactive_alert':
+      showProactiveAlert(message);
+      break;
     default:
       break;
   }
@@ -773,6 +789,373 @@ for (const type of ['pointerup', 'pointercancel']) {
 }
 // A long press must not open Android's context menu over the button.
 talk.addEventListener('contextmenu', (event) => event.preventDefault());
+
+// ---------------------------------------------------------------- Continuity Hub (<dialog> drawer & sync)
+
+const hubDrawer = $('hub-drawer');
+const hubOpenBtn = $('hub-open');
+const hubCloseBtn = $('hub-close');
+const hubScroller = hubDrawer ? hubDrawer.querySelector('.Drawer-scroller') : null;
+const hubSheet = hubDrawer ? hubDrawer.querySelector('.Drawer-sheet') : null;
+
+async function openHubDrawer() {
+  if (!hubDrawer || !hubScroller) return;
+  if (!hubDrawer.open) hubDrawer.showModal();
+  if (!window.CSS || !CSS.supports('scroll-initial-target', 'nearest')) {
+    hubScroller.scrollTo({ left: hubScroller.offsetWidth, behavior: 'instant' });
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  }
+  hubScroller.scrollTo({ left: 0, behavior: 'auto' });
+}
+
+function closeHubDrawer() {
+  if (!hubDrawer || !hubDrawer.open || !hubScroller) return;
+  hubScroller.scrollTo({ left: hubScroller.offsetWidth, behavior: 'auto' });
+}
+
+if (hubDrawer && hubScroller && hubSheet && hubOpenBtn && hubCloseBtn) {
+  if (!window.CSS || !CSS.supports('animation-timeline: scroll()')) {
+    hubScroller.addEventListener('scroll', () => {
+      const ratio = 1 - hubScroller.scrollLeft / Math.max(1, hubSheet.offsetWidth);
+      hubDrawer.style.setProperty('--drawer-backdrop', String(Math.max(0, Math.min(1, ratio))));
+    });
+  }
+  const visibleThreshold = 1 / Math.max(320, window.innerWidth || 320);
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry || !hubDrawer.open) return;
+      if (entry.intersectionRatio < visibleThreshold) {
+        hubDrawer.close();
+        hubOpenBtn.setAttribute('aria-expanded', 'false');
+      } else if (entry.intersectionRatio >= 0.99) {
+        hubOpenBtn.setAttribute('aria-expanded', 'true');
+      }
+    },
+    { root: hubDrawer, threshold: [visibleThreshold, 1] },
+  );
+  observer.observe(hubSheet);
+  hubOpenBtn.addEventListener('click', openHubDrawer);
+  hubCloseBtn.addEventListener('click', closeHubDrawer);
+  hubDrawer.addEventListener('click', (event) => {
+    if (!hubSheet.contains(event.target)) closeHubDrawer();
+  });
+  hubDrawer.addEventListener('cancel', (event) => {
+    if (event.cancelable) {
+      event.preventDefault();
+      closeHubDrawer();
+    }
+  });
+}
+
+function selectHubTab(which) {
+  for (const key of ['chats', 'mission', 'proactive']) {
+    const tab = $(`tab-${key}`);
+    const panel = $(`panel-${key}`);
+    const active = key === which;
+    if (tab) {
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    if (panel) panel.hidden = !active;
+  }
+}
+
+for (const key of ['chats', 'mission', 'proactive']) {
+  const tab = $(`tab-${key}`);
+  if (tab) tab.addEventListener('click', () => selectHubTab(key));
+}
+
+function updateHubTriggerBadge() {
+  if (!hubOpenBtn) return;
+  const activeTimers = state.proactive.filter((it) => it && it.enabled !== false).length;
+  const running = Number(state.mission.running) || 0;
+  hubOpenBtn.textContent = running > 0 || activeTimers > 0 ? `Hub · ${running}/${activeTimers}` : 'Hub';
+}
+
+function renderSessionsList() {
+  const listEl = $('sessions-list');
+  if (!listEl) return;
+  listEl.replaceChildren();
+  const query = ($('session-search') ? $('session-search').value : '').trim().toLowerCase();
+  const filtered = state.sessions.list.filter((s) => {
+    if (!query) return true;
+    return String(s.title || '').toLowerCase().includes(query) || String(s.preview || '').toLowerCase().includes(query);
+  });
+  if (filtered.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'hub-empty';
+    empty.textContent = 'No saved chat sessions yet.';
+    listEl.append(empty);
+    return;
+  }
+  for (const s of filtered) {
+    const isActive = s.id === state.sessions.activeId;
+    const card = document.createElement('li');
+    card.className = isActive ? 'hub-card active-session' : 'hub-card';
+    const title = document.createElement('p');
+    title.className = 'hub-card-title';
+    title.textContent = `${s.pinned ? '📌 ' : ''}${s.title || s.id} (${Number(s.turnCount) || 0})`;
+    card.append(title);
+    if (s.preview) {
+      const sub = document.createElement('p');
+      sub.className = 'hub-card-sub';
+      sub.textContent = s.preview;
+      card.append(sub);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'hub-card-actions';
+
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.textContent = isActive ? 'Active' : 'Open';
+    openBtn.disabled = isActive;
+    openBtn.addEventListener('click', () => {
+      if (send({ t: 'session_action', action: 'switch', target: s.id })) closeHubDrawer();
+    });
+
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.textContent = s.pinned ? 'Unpin' : 'Pin';
+    pinBtn.addEventListener('click', () => {
+      send({ t: 'session_action', action: 'pin', target: s.id, allow: !s.pinned });
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', () => {
+      send({ t: 'session_action', action: 'delete', target: s.id });
+    });
+
+    actions.append(openBtn, pinBtn, delBtn);
+    card.append(actions);
+    listEl.append(card);
+  }
+}
+
+function applySessionsState(msg) {
+  state.sessions.activeId = String(msg.activeId || '');
+  state.sessions.activeTitle = String(msg.activeTitle || '');
+  state.sessions.list = Array.isArray(msg.sessions) ? msg.sessions : [];
+  if (msg.includeTurns && Array.isArray(msg.turns)) {
+    $('messages').replaceChildren();
+    state.reply = null;
+    state.replyMeta = null;
+    if (msg.turns.length === 0) {
+      $('chat').classList.remove('has-messages');
+    } else {
+      for (const turn of msg.turns) {
+        if (Array.isArray(turn.steps)) {
+          for (const st of turn.steps) {
+            const str = String(st || '');
+            const failed = str.startsWith('[failed] ');
+            addMessage(failed ? 'step failed' : 'step', failed ? str.slice(9) : str);
+          }
+        }
+        if (turn.role === 'user') {
+          const src = String(turn.source || '');
+          const fromPhone = src.startsWith('phone');
+          addMeta('You', fromPhone ? (src === 'phone-voice' ? 'voice' : '') : 'PC', true);
+          addMessage(fromPhone ? 'user' : 'user from-pc', String(turn.text || ''), String(turn.attachments || ''));
+        } else if (turn.role === 'error') {
+          addMessage('error', String(turn.text || ''));
+        } else if (turn.text) {
+          addMeta('Nexa', '', false);
+          addMessage('nexa', String(turn.text));
+        }
+      }
+    }
+  }
+  renderSessionsList();
+  updateHubTriggerBadge();
+}
+
+function applyMissionState(msg) {
+  state.mission = {
+    running: Number(msg.running) || 0,
+    queued: Number(msg.queued) || 0,
+    awaiting: Number(msg.awaiting) || 0,
+    slotsTotal: Number(msg.slotsTotal) || 0,
+    doneToday: Number(msg.doneToday) || 0,
+    tasks: Array.isArray(msg.tasks) ? msg.tasks : [],
+  };
+  const sumEl = $('mission-summary');
+  if (sumEl) {
+    sumEl.textContent = `${state.mission.running} running · ${state.mission.queued} queued · ${state.mission.doneToday} done today`;
+  }
+  const listEl = $('mission-list');
+  if (listEl) {
+    listEl.replaceChildren();
+    if (state.mission.tasks.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'hub-empty';
+      empty.textContent = 'Mission Control board is clear.';
+      listEl.append(empty);
+    } else {
+      for (const t of state.mission.tasks.slice().reverse()) {
+        const card = document.createElement('li');
+        card.className = 'hub-card';
+        const hdr = document.createElement('p');
+        hdr.className = 'hub-card-title';
+        hdr.textContent = `${t.agentId || 'TASK'} · ${t.state || ''} (${Number(t.progress) || 0}%)`;
+        const title = document.createElement('p');
+        title.className = 'hub-card-sub';
+        title.textContent = String(t.title || '');
+        card.append(hdr, title);
+        if (t.subStatus) {
+          const sub = document.createElement('p');
+          sub.className = 'hub-card-sub';
+          sub.textContent = String(t.subStatus);
+          card.append(sub);
+        }
+        if (Array.isArray(t.checklist) && t.checklist.length > 0) {
+          const chk = document.createElement('p');
+          chk.className = 'hub-card-sub';
+          chk.textContent = t.checklist.join('\n');
+          card.append(chk);
+        }
+        const actions = document.createElement('div');
+        actions.className = 'hub-card-actions';
+        const id = Number(t.id);
+        const done = t.state === 'DONE' || t.state === 'FAILED' || t.state === 'STOPPED';
+        if (!done && Number.isSafeInteger(id) && id > 0) {
+          const paused = t.state === 'PAUSED';
+          const prBtn = document.createElement('button');
+          prBtn.type = 'button';
+          prBtn.textContent = paused ? 'Resume' : 'Pause';
+          prBtn.addEventListener('click', () => send({ t: 'mission_action', action: paused ? 'resume' : 'pause', id }));
+          const stopBtn = document.createElement('button');
+          stopBtn.type = 'button';
+          stopBtn.textContent = 'Stop';
+          stopBtn.addEventListener('click', () => send({ t: 'mission_action', action: 'stop', id }));
+          actions.append(prBtn, stopBtn);
+        } else if (Number.isSafeInteger(id) && id > 0) {
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.textContent = 'Remove';
+          rmBtn.addEventListener('click', () => send({ t: 'mission_action', action: 'remove', id }));
+          actions.append(rmBtn);
+        }
+        card.append(actions);
+        listEl.append(card);
+      }
+    }
+  }
+  updateHubTriggerBadge();
+}
+
+function applyProactiveState(msg) {
+  state.proactive = Array.isArray(msg.items) ? msg.items : [];
+  const listEl = $('proactive-list');
+  if (listEl) {
+    listEl.replaceChildren();
+    if (state.proactive.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'hub-empty';
+      empty.textContent = 'No active timers, reminders, or watchers.';
+      listEl.append(empty);
+    } else {
+      for (const it of state.proactive) {
+        const card = document.createElement('li');
+        card.className = 'hub-card';
+        const hdr = document.createElement('p');
+        hdr.className = 'hub-card-title';
+        hdr.textContent = `[${String(it.kind || 'item').toUpperCase()}] ${it.label || it.id}`;
+        card.append(hdr);
+        if (it.detail) {
+          const det = document.createElement('p');
+          det.className = 'hub-card-sub';
+          det.textContent = String(it.detail);
+          card.append(det);
+        }
+        const actions = document.createElement('div');
+        actions.className = 'hub-card-actions';
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.textContent = it.enabled === false ? 'Enable' : 'Pause';
+        toggleBtn.addEventListener('click', () => {
+          send({ t: 'proactive_action', action: 'toggle', target: String(it.id), allow: it.enabled === false });
+        });
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.textContent = it.kind === 'timer' ? 'Cancel' : 'Remove';
+        rmBtn.addEventListener('click', () => {
+          send({ t: 'proactive_action', action: it.kind === 'timer' ? 'cancel_timer' : 'remove', target: String(it.id) });
+        });
+        actions.append(toggleBtn, rmBtn);
+        card.append(actions);
+        listEl.append(card);
+      }
+    }
+  }
+  updateHubTriggerBadge();
+}
+
+function showProactiveAlert(msg) {
+  const title = String(msg.title || '').trim();
+  const body = String(msg.message || '').trim();
+  const line = title ? `⏰ ${title} — ${body}` : `⏰ ${body}`;
+  const banner = $('proactive-banner');
+  const bannerText = $('proactive-banner-text');
+  if (banner && bannerText) {
+    bannerText.textContent = line;
+    banner.hidden = false;
+  }
+  addMessage('step', line);
+  if (navigator.vibrate) navigator.vibrate([140, 70, 140]);
+}
+
+if ($('proactive-dismiss')) {
+  $('proactive-dismiss').addEventListener('click', () => {
+    $('proactive-banner').hidden = true;
+  });
+}
+if ($('session-search')) $('session-search').addEventListener('input', renderSessionsList);
+if ($('session-new')) {
+  $('session-new').addEventListener('click', () => {
+    if (send({ t: 'session_action', action: 'new' })) closeHubDrawer();
+  });
+}
+if ($('mission-pause-all')) {
+  $('mission-pause-all').addEventListener('click', () => send({ t: 'mission_action', action: 'pause_all' }));
+}
+if ($('mission-stop-all')) {
+  $('mission-stop-all').addEventListener('click', () => send({ t: 'mission_action', action: 'stop_all' }));
+}
+if ($('mission-add-form')) {
+  $('mission-add-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const input = $('mission-add-input');
+    const prompt = (input ? input.value : '').trim();
+    if (!prompt) return;
+    if (send({ t: 'mission_action', action: 'add', arg: prompt })) input.value = '';
+  });
+}
+for (const btn of document.querySelectorAll('.timer-preset')) {
+  btn.addEventListener('click', () => {
+    const label = ($('timer-label-input') ? $('timer-label-input').value : '').trim();
+    send({ t: 'proactive_action', action: 'add_timer', arg: btn.dataset.sec || '300', target: label });
+  });
+}
+if ($('proactive-cancel-all')) {
+  $('proactive-cancel-all').addEventListener('click', () => {
+    send({ t: 'proactive_action', action: 'cancel_timer', target: 'all' });
+  });
+}
+if ($('timer-add-form')) {
+  $('timer-add-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const durEl = $('timer-dur-input');
+    const lblEl = $('timer-label-input');
+    const dur = (durEl ? durEl.value : '').trim();
+    if (!dur) return;
+    if (send({ t: 'proactive_action', action: 'add_timer', arg: dur, target: (lblEl ? lblEl.value : '').trim() })) {
+      durEl.value = '';
+      if (lblEl) lblEl.value = '';
+    }
+  });
+}
 
 // ---------------------------------------------------------------- start
 

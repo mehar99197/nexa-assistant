@@ -3,16 +3,19 @@
 #include "core/Result.h"
 #include "core/ai/ILiveSession.h"
 #include "core/config/Config.h"
+#include "core/live/LiveMetrics.h"
 #include "core/live/LiveSessionState.h"
 #include "system/a11y/OverlayTools.h"
 #include "ui/NexaThemes.h"
 #include "voice/tts/SentenceChunker.h"
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QList>
 #include <QObject>
 #include <QPoint>
 #include <QSet>
+#include <QSize>
 #include <QString>
 
 #include <functional>
@@ -43,6 +46,7 @@ struct LiveModeDeps {
     LiveOverlayWindow *overlay{nullptr};
     LiveHudBar *hud{nullptr};
     std::function<std::unique_ptr<ILiveSession>()> createLiveSession;
+    std::function<std::unique_ptr<ILiveSession>()> createOpenAiRealtimeSession;
     LiveAudioPlayer *audioPlayer{nullptr};
     // true = collapse/hide MainWindow into the floating HUD; false = restore MainWindow.
     std::function<void(bool)> onMainWindowToggle;
@@ -75,12 +79,15 @@ public:
     LiveEngineKind engine() const { return state_.engine(); }
     LivePhase phase() const { return state_.phase(); }
 
-    // Pure engine-routing decision helper: selects GeminiLive when configured as "auto" or
-    // "gemini-live" and a Gemini provider has a non-empty API key (plus a session factory exists);
-    // otherwise selects Universal.
-    static LiveEngineKind resolveEngine(const Config &config, bool hasGeminiSessionFactory);
+    // Pure engine-routing decision helper: selects GeminiLive or OpenAiRealtime when configured
+    // and API key + factory exist; otherwise selects Universal.
+    static LiveEngineKind resolveEngine(const Config &config, bool hasGeminiSessionFactory,
+                                        bool hasOpenAiSessionFactory = false);
     static bool hasGeminiApiKey(const Config &config);
+    static bool hasOpenAiApiKey(const Config &config);
+    static bool isRealtimeEngine(LiveEngineKind engine);
     static bool isDesktopInputTool(const QString &toolName);
+    static bool isScreenAccessTool(const QString &toolName);
 
     // Optional config override when running standalone without an AppController (e.g. unit tests).
     void setConfigOverride(const Config &config);
@@ -89,9 +96,11 @@ public:
     void applyTheme(const ThemePack &pack);
 
     // Inline Smart Live Safeguards approval forwarding. `answerCallback` is guaranteed to be called
-    // at most once (and denied cleanly if Live Mode exits before the user responds).
+    // at most once (and denied cleanly if Live Mode exits before the user responds). Optional
+    // `targetPoint` / `targetRefSize` highlights the exact on-screen target being confirmed.
     void presentApproval(quint64 actionId, const QString &tool, const QString &summary, const QString &risk,
-                         std::function<void(bool)> answerCallback);
+                         std::function<void(bool)> answerCallback,
+                         std::optional<QPoint> targetPoint = std::nullopt, QSize targetRefSize = {});
     void cancelApproval(quint64 actionId);
     void answerApproval(quint64 actionId, bool approved);
     bool hasPendingApproval() const { return !pendingApprovals_.isEmpty(); }
@@ -106,6 +115,9 @@ public:
     QString currentTicker() const;
     QString engineLabel() const;
     bool geminiAvailable() const;
+    bool openAiRealtimeAvailable() const;
+    LiveMetrics::Snapshot metrics() const { return metrics_.snapshot(); }
+    void noteActionMetrics(qint64 actionMs, qint64 settleMs, double visualChangeScore);
 
     // Records the most recent Guide-mode visual annotation so "do it for me" knows where to act.
     void noteGuidedTarget(const LastGuidedTarget &target);
@@ -122,6 +134,8 @@ public slots:
     void toggleEngine();
     void setInputMode(nexa::LiveInputMode inputMode);
     void setMicMuted(bool muted);
+    void setScreenBlinded(bool blinded);
+    void toggleScreenBlinded();
 
     void pauseByUser(const QString &reason);
     void resumeFromPause();
@@ -155,27 +169,33 @@ private:
         QString summary;
         QString risk;
         std::function<void(bool)> answer;
+        std::optional<QPoint> targetPoint;
+        QSize targetRefSize;
     };
 
     void connectDeps();
     Config currentConfig() const;
     const ProviderConfig *findGeminiProvider(const Config &config) const;
+    const ProviderConfig *findOpenAiProvider(const Config &config) const;
     QString activeProviderLabel(const Config &config) const;
     QString watchBadgeText() const;
     QString buildLiveSystemInstruction(const Config &config) const;
     bool isHardcoreLocked() const;
     bool isUniversalTaskRunning() const;
 
+    void startRealtimeSession(LiveEngineKind engine, const Config &config);
     void startGeminiLiveSession(const Config &config);
-    void stopGeminiLiveSession();
+    void stopRealtimeSession();
     void fallbackToUniversal(const QString &reason);
     void onLiveToolCall(const LiveToolCall &call);
     void cancelActiveWorkForPreempt();
+    void clearApprovalPreviewOverlay();
 
     void syncMicCapture();
     void stopMicCapture();
     void syncWatchBorder(const Config &config);
     void syncHud();
+    void syncMetricsHud();
     void setPhaseAndSync(LivePhase phase);
     void applyConfigLive(const Config &config);
 
@@ -187,6 +207,7 @@ private:
 
     LiveModeDeps deps_;
     LiveSessionState state_;
+    LiveMetrics metrics_;
     std::optional<Config> configOverride_;
 
     std::unique_ptr<ILiveSession> liveSession_;
@@ -196,8 +217,16 @@ private:
     bool audioInputStartedByLive_{false};
     bool wasScreenSharedBeforeLive_{false};
     bool tearingDown_{false};
-    bool geminiStartedInGuide_{false};
+    bool realtimeStartedInGuide_{false};
     bool pendingUniversalDispatch_{false};
+    bool sentInitialVideoFrame_{false};
+    bool forceNextVideoFrame_{false};
+    bool pendingGoAwayReconnect_{false};
+    bool awaitingFirstResponse_{false};
+    bool universalRouteFast_{false};
+    qint64 lastVideoSentMs_{0};
+    QElapsedTimer responseClock_;
+    QString approvalPreviewColor_{QStringLiteral("#f43f5e")};
     quint64 dispatchGeneration_{0};
     qint64 guidedTargetNotedMs_{0};
 

@@ -45,6 +45,15 @@ ErrorCode mapSocketError(QAbstractSocket::SocketError error, QWebSocketProtocol:
     }
 }
 
+struct SocketCallbackGuard {
+    QPointer<GeminiLiveSession> obj;
+    int *depth{nullptr};
+    SocketCallbackGuard(GeminiLiveSession *o, int *d) : obj(o), depth(d) { ++(*depth); }
+    ~SocketCallbackGuard() {
+        if (obj) --(*depth);
+    }
+};
+
 } // namespace
 
 GeminiLiveSession::GeminiLiveSession(QObject *parent) : ILiveSession(parent) {
@@ -186,6 +195,10 @@ void GeminiLiveSession::sendVideoFrameJpeg(const QByteArray &jpegBytes) {
     sendJson(GeminiLiveProtocol::buildVideoFrameMessage(jpegBytes));
 }
 
+void GeminiLiveSession::clearScreenContext() {
+    pendingVideoFrame_.clear();
+}
+
 void GeminiLiveSession::sendUserText(const QString &text, bool endOfTurn) {
     if (text.isEmpty()) return;
 
@@ -238,7 +251,13 @@ void GeminiLiveSession::tearDownSocket() {
     if (!socket_) return;
     socket_->disconnect(this);
     socket_->abort();
-    socket_.reset();
+    // Never delete QWebSocket synchronously while unwinding inside one of its own signals
+    // (causes QWebSocketPrivate UAF / SIGSEGV when a slot destroys or reconnects the session).
+    if (socketCallbackDepth_ > 0) {
+        socket_.release()->deleteLater();
+    } else {
+        socket_.reset();
+    }
 }
 
 void GeminiLiveSession::clearPendingQueues() {
@@ -298,12 +317,14 @@ void GeminiLiveSession::failSession(ErrorCode code, const QString &rawMessage) {
 }
 
 void GeminiLiveSession::onSocketConnected() {
+    SocketCallbackGuard cbGuard(this, &socketCallbackDepth_);
     if (closingIntentional_ || !socket_) return;
     qCDebug(lcAi) << "gemini-live: WebSocket connected; sending setup to" << redactedEndpoint_;
     sendJson(GeminiLiveProtocol::buildSetupMessage(config_));
 }
 
 void GeminiLiveSession::onSocketDisconnected() {
+    SocketCallbackGuard cbGuard(this, &socketCallbackDepth_);
     setupTimer_.stop();
     clearPendingQueues();
 
@@ -324,6 +345,7 @@ void GeminiLiveSession::onSocketDisconnected() {
         (closeCode != QWebSocketProtocol::CloseCodeNormal && closeCode != 0)
         || status_ == LiveSessionStatus::Connecting;
 
+    const QPointer<GeminiLiveSession> guard(this);
     if (abnormalClose && !failedEmitted_) {
         const QAbstractSocket::SocketError sockErr =
             socket_ ? socket_->error() : QAbstractSocket::UnknownSocketError;
@@ -343,14 +365,16 @@ void GeminiLiveSession::onSocketDisconnected() {
         setStatus(LiveSessionStatus::Disconnected);
     }
 
-    emit disconnected();
+    if (guard) emit disconnected();
 }
 
 void GeminiLiveSession::onTextMessage(const QString &message) {
+    SocketCallbackGuard cbGuard(this, &socketCallbackDepth_);
     handleServerPayload(message.toUtf8());
 }
 
 void GeminiLiveSession::onBinaryMessage(const QByteArray &message) {
+    SocketCallbackGuard cbGuard(this, &socketCallbackDepth_);
     // Google's Gemini Live endpoint delivers UTF-8 JSON payloads in WebSocket binary frames.
     handleServerPayload(message);
 }
@@ -358,6 +382,7 @@ void GeminiLiveSession::onBinaryMessage(const QByteArray &message) {
 void GeminiLiveSession::handleServerPayload(const QByteArray &payload) {
     if (closingIntentional_) return;
 
+    const QPointer<GeminiLiveSession> guard(this);
     const Result<QList<GeminiLiveEvent>> parsed = GeminiLiveProtocol::parseServerEvents(payload);
     if (!parsed) {
         if (parsed.error().code == ErrorCode::Parse) {
@@ -365,14 +390,13 @@ void GeminiLiveSession::handleServerPayload(const QByteArray &payload) {
             return;
         }
         failSession(parsed.error().code, parsed.error().message);
-        if (socket_ && socket_->state() != QAbstractSocket::UnconnectedState) {
+        if (guard && socket_ && socket_->state() != QAbstractSocket::UnconnectedState) {
             closingIntentional_ = true;
             socket_->close();
         }
         return;
     }
 
-    const QPointer<GeminiLiveSession> guard(this);
     for (const GeminiLiveEvent &event : parsed.value()) {
         if (!guard || closingIntentional_) return;
 
@@ -443,6 +467,7 @@ void GeminiLiveSession::handleServerPayload(const QByteArray &payload) {
 }
 
 void GeminiLiveSession::onSocketError(QAbstractSocket::SocketError error) {
+    SocketCallbackGuard cbGuard(this, &socketCallbackDepth_);
     if (closingIntentional_) return;
 
     const QWebSocketProtocol::CloseCode closeCode =
@@ -461,6 +486,7 @@ void GeminiLiveSession::onSocketError(QAbstractSocket::SocketError error) {
 }
 
 void GeminiLiveSession::onSslErrors(const QList<QSslError> &errors) {
+    SocketCallbackGuard cbGuard(this, &socketCallbackDepth_);
     if (closingIntentional_) return;
     QStringList reasons;
     reasons.reserve(errors.size());
@@ -470,14 +496,16 @@ void GeminiLiveSession::onSslErrors(const QList<QSslError> &errors) {
     const QString detail = reasons.isEmpty()
                                ? u"TLS handshake failed."_s
                                : u"TLS handshake failed: %1"_s.arg(reasons.join(u"; "_s));
+    const QPointer<GeminiLiveSession> guard(this);
     failSession(ErrorCode::Network, detail);
-    if (socket_) {
+    if (guard && socket_) {
         closingIntentional_ = true;
         socket_->abort();
     }
 }
 
 void GeminiLiveSession::onBytesWritten(qint64) {
+    SocketCallbackGuard cbGuard(this, &socketCallbackDepth_);
     if (status_ == LiveSessionStatus::Ready) {
         flushPendingVideoFrame();
     }
@@ -485,8 +513,9 @@ void GeminiLiveSession::onBytesWritten(qint64) {
 
 void GeminiLiveSession::onSetupTimeout() {
     if (status_ != LiveSessionStatus::Connecting) return;
+    const QPointer<GeminiLiveSession> guard(this);
     failSession(ErrorCode::Timeout, u"Gemini Live setup handshake timed out."_s);
-    if (socket_) {
+    if (guard && socket_) {
         closingIntentional_ = true;
         socket_->abort();
         closingIntentional_ = false;

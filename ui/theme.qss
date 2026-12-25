@@ -514,3 +514,37 @@ QFrame#lockBar { background: @errorSoft@; border: 1px solid @errorLine@; border-
 QLabel#lockText { color: @text@; font-weight: 600; background: transparent; }
 QPushButton#unlockButton { background: @error@; color: @ground@; border: 0; padding: 8px 14px; font-weight: 700; }
 QPushButton#unlockButton:disabled { background: @errorSoft2@; color: @muted@; }
+
+/* Assistant 2.0: Session History Drawer & Floating Quick-Assist Palette */
+QWidget#sessionHistoryBody { background: @ground@; border-right: 1px solid @line@; }
+QListWidget#sessionHistoryList { background: @ground@; border: 0; outline: 0; }
+QListWidget#sessionHistoryList::item {
+    border-bottom: 1px solid @line@;
+    padding: 8px 10px;
+}
+QListWidget#sessionHistoryList::item:selected {
+    background: @accentSoft@;
+    color: @text@;
+    border-left: 3px solid @idle@;
+}
+QListWidget#sessionHistoryList::item:hover { background: @panel@; }
+
+QDialog#quickAssistPalette {
+    background: @ground@;
+    border: 1px solid @idle@;
+    border-radius: @radius@px;
+}
+QFrame#quickAssistCard {
+    background: @panel@;
+    border: 1px solid @line@;
+    border-radius: @radius@px;
+}
+QLabel#quickAssistTitle { font-size: 15px; font-weight: 700; color: @idle@; background: transparent; }
+QLabel#quickAssistWarn {
+    background: @errorSoft@;
+    color: @act@;
+    border: 1px solid @act@;
+    border-radius: @radiusSmall@px;
+    padding: 6px 10px;
+    font-size: 12px;
+}

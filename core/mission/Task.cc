@@ -56,4 +56,47 @@ int estimateProgress(int steps, int toolCalls, TaskState state) {
     return std::clamp(int(progress), 5, 97);
 }
 
+int checklistProgress(const QList<TaskStepItem> &checklist, TaskState state) {
+    if (state == TaskState::Done) return 100;
+    if (checklist.isEmpty()) return -1;
+    double completed = 0.0;
+    for (const TaskStepItem &item : checklist) {
+        if (item.status == u"done"_s || item.status == u"skipped"_s) {
+            completed += 1.0;
+        } else if (item.status == u"in_progress"_s) {
+            completed += 0.5;
+        }
+    }
+    const int pct = int(std::lround((100.0 * completed) / double(checklist.size())));
+    return state == TaskState::Queued ? 0 : std::clamp(pct, 5, 99);
+}
+
+QString checklistSubStatus(const QList<TaskStepItem> &checklist) {
+    if (checklist.isEmpty()) return {};
+    int doneCount = 0;
+    for (qsizetype i = 0; i < checklist.size(); ++i) {
+        const TaskStepItem &item = checklist.at(i);
+        if (item.status == u"done"_s || item.status == u"skipped"_s) {
+            ++doneCount;
+        } else if (item.status == u"in_progress"_s) {
+            return u"[%1/%2] %3"_s.arg(i + 1).arg(checklist.size()).arg(item.title);
+        }
+    }
+    return u"[%1/%2 steps done]"_s.arg(doneCount).arg(checklist.size());
+}
+
+QString formatChecklistLines(const QList<TaskStepItem> &checklist) {
+    QStringList lines;
+    lines.reserve(checklist.size());
+    for (qsizetype i = 0; i < checklist.size(); ++i) {
+        const TaskStepItem &item = checklist.at(i);
+        const QString glyph = item.status == u"done"_s        ? u"✓"_s
+                            : item.status == u"in_progress"_s ? u"●"_s
+                            : item.status == u"skipped"_s     ? u"–"_s
+                                                              : u"○"_s;
+        lines.append(u"%1 %2. %3"_s.arg(glyph).arg(i + 1).arg(item.title));
+    }
+    return lines.join(u'\n');
+}
+
 } // namespace nexa

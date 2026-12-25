@@ -56,6 +56,8 @@ public:
         update();
     }
 
+    bool hasFrame() const { return !frame_.isNull(); }
+
     void setOverlayJson(const QString &json) {
         if (json == overlayJson_) return;
         overlayJson_ = json;
@@ -350,7 +352,7 @@ void LivePage::buildUi() {
 
     targetButton_ = new QPushButton(tr("PC Live"), this);
     targetButton_->setObjectName(u"liveTargetSwitch"_s);
-    targetButton_->setToolTip(tr("Switch between PC Nexa Live and direct Phone Gemini Live"));
+    targetButton_->setToolTip(tr("Switch between PC Nexa Live and direct Phone Live"));
     connect(targetButton_, &QPushButton::clicked, this, [this] {
         emit targetSwitchRequested(target_ == Target::PcLive ? Target::PhoneLive : Target::PcLive);
     });
@@ -359,7 +361,7 @@ void LivePage::buildUi() {
     setupButton_ = new QToolButton(this);
     setupButton_->setObjectName(u"liveSetupButton"_s);
     setupButton_->setText(tr("⚙"));
-    setupButton_->setToolTip(tr("Direct Gemini Live settings"));
+    setupButton_->setToolTip(tr("Direct Phone Live & Nexa Account settings"));
     setupButton_->setMinimumSize(40, 40);
     connect(setupButton_, &QToolButton::clicked, this, &LivePage::setupRequested);
     header->addWidget(setupButton_);
@@ -656,10 +658,18 @@ void LivePage::applyPcLiveState(const remote::LiveState &state) {
     liveActive_ = state.active;
     phaseKey_ = state.phase.isEmpty() ? (state.active ? u"watching"_s : u"off"_s) : state.phase;
     mode_ = state.mode == u"guide"_s ? u"guide"_s : u"act"_s;
-    engine_ = state.engine == u"gemini-live"_s ? u"gemini-live"_s : u"universal"_s;
+    const QString normalizedEngine = state.engine.trimmed().toLower();
+    if (normalizedEngine == u"gemini-live"_s) {
+        engine_ = u"gemini-live"_s;
+    } else if (normalizedEngine == u"openai-realtime"_s) {
+        engine_ = u"openai-realtime"_s;
+    } else {
+        engine_ = u"universal"_s;
+    }
     engineLabel_ = state.engineLabel;
     inputMode_ = state.inputMode == u"text"_s ? u"text"_s : u"voice"_s;
     micMuted_ = state.micMuted;
+    screenBlinded_ = state.screenBlinded;
     tickerText_ = state.ticker.trimmed();
     paused_ = state.paused || phaseKey_ == u"paused"_s;
     pauseReason_ = state.pauseReason.trimmed();
@@ -676,20 +686,29 @@ void LivePage::applyPcLiveState(const remote::LiveState &state) {
         approvalSummary_.clear();
         approvalRisk_.clear();
     }
-    if (!liveActive_) clearPreview();
+    if (!liveActive_ || screenBlinded_) clearPreview();
     syncControls();
 }
 
 void LivePage::setPhoneLiveState(bool active, const QString &phaseKey, const QString &ticker,
                                  bool paused, const QString &pauseReason, bool micMuted,
-                                 bool cameraOn, const QString &voiceLabel) {
+                                 bool cameraOn, const QString &voiceLabel,
+                                 const QString &engineKey, const QString &engineLabel) {
     if (target_ != Target::PhoneLive) return;
     liveActive_ = active;
     phaseKey_ = phaseKey.isEmpty() ? (active ? u"watching"_s : u"off"_s) : phaseKey;
     mode_ = u"act"_s;
-    engine_ = u"gemini-live"_s;
-    engineLabel_ = voiceLabel.isEmpty() ? tr("Gemini Live") : voiceLabel;
+    const QString norm = engineKey.trimmed().toLower();
+    engine_ = (norm == u"nexa-ai"_s) ? u"nexa-ai"_s : u"gemini-live"_s;
+    if (!engineLabel.trimmed().isEmpty()) {
+        engineLabel_ = engineLabel.trimmed();
+    } else if (engine_ == u"nexa-ai"_s) {
+        engineLabel_ = tr("Nexa AI");
+    } else {
+        engineLabel_ = voiceLabel.isEmpty() ? tr("Gemini Live") : voiceLabel;
+    }
     micMuted_ = micMuted;
+    screenBlinded_ = false;
     cameraOn_ = cameraOn;
     tickerText_ = ticker.trimmed();
     paused_ = paused;
@@ -701,7 +720,12 @@ void LivePage::setPhoneLiveState(bool active, const QString &phaseKey, const QSt
 }
 
 void LivePage::setPreviewFrame(const QImage &frame) {
+    if (target_ == Target::PcLive && screenBlinded_) return;
     if (previewCanvas_) previewCanvas_->setFrame(frame);
+}
+
+bool LivePage::hasPreviewFrame() const {
+    return previewCanvas_ && previewCanvas_->hasFrame();
 }
 
 void LivePage::setOverlaySceneJson(const QString &json) {
@@ -813,11 +837,25 @@ void LivePage::syncControls() {
     }
 
     if (engineButton_) {
-        engineButton_->setVisible(pcMode);
-        if (engine_ == u"gemini-live"_s) {
+        engineButton_->setVisible(true);
+        if (!pcMode) {
+            if (engine_ == u"nexa-ai"_s) {
+                engineButton_->setText(tr("Nexa AI"));
+                engineButton_->setToolTip(tr("Nexa AI (Pro) — tap to switch direct Live engine"));
+            } else {
+                engineButton_->setText(tr("Gemini"));
+                engineButton_->setToolTip(tr("Gemini Live — tap to switch direct Live engine"));
+            }
+        } else if (engine_ == u"gemini-live"_s) {
             engineButton_->setText(tr("Gemini"));
+            engineButton_->setToolTip(engineLabel_.isEmpty() ? tr("Gemini Live") : engineLabel_);
+        } else if (engine_ == u"openai-realtime"_s) {
+            engineButton_->setText(tr("OpenAI"));
+            engineButton_->setToolTip(engineLabel_.isEmpty() ? tr("OpenAI Realtime") : engineLabel_);
         } else {
-            engineButton_->setText(engineLabel_.isEmpty() ? tr("Universal") : engineLabel_);
+            const QString label = engineLabel_.isEmpty() ? tr("Universal") : engineLabel_;
+            engineButton_->setText(label);
+            engineButton_->setToolTip(label);
         }
     }
 
@@ -836,8 +874,10 @@ void LivePage::syncControls() {
     }
     if (previewCanvas_) {
         previewCanvas_->setPlaceholder(
-            pcMode ? (liveActive_ ? tr("Watching your PC screen live…")
-                                  : tr("Tap Live or speak to start Nexa Live on your PC"))
+            pcMode ? (!liveActive_
+                          ? tr("Tap Live or speak to start Nexa Live on your PC")
+                          : (screenBlinded_ ? tr("Screen hidden (Privacy Shield ON)")
+                                            : tr("Watching your PC screen live…")))
                    : (cameraOn_ ? tr("Starting phone camera…") : tr("Camera off — tap Camera to share live video")));
     }
 
@@ -891,7 +931,8 @@ void LivePage::syncControls() {
             if (!pcMode) {
                 talkHint_->setText(liveActive_ ? (micMuted_ ? tr("Mic muted · tap to unmute or type")
                                                             : tr("Live voice active · tap to interrupt"))
-                                               : tr("Tap to start direct Gemini Live"));
+                                               : (engine_ == u"nexa-ai"_s ? tr("Tap to start Nexa AI Live")
+                                                                          : tr("Tap to start direct Phone Live")));
             } else {
                 talkHint_->setText(recording_ ? tr("Listening… tap or pause to steer live")
                                               : tr("Tap to talk · Hold for push-to-talk"));

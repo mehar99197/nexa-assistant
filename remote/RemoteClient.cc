@@ -357,6 +357,18 @@ void RemoteClient::onTextMessage(const QString &text) {
     case remote::ServerMessage::Type::LiveOverlay:
         emit liveOverlayChanged(message->overlayJson);
         return;
+    case remote::ServerMessage::Type::SessionsState:
+        if (message->sessions) emit sessionsStateChanged(*message->sessions);
+        return;
+    case remote::ServerMessage::Type::MissionState:
+        if (message->mission) emit missionStateChanged(*message->mission);
+        return;
+    case remote::ServerMessage::Type::ProactiveState:
+        emit proactiveStateChanged(message->proactiveItems);
+        return;
+    case remote::ServerMessage::Type::ProactiveAlert:
+        if (message->proactiveAlert) emit proactiveAlertReceived(*message->proactiveAlert);
+        return;
     case remote::ServerMessage::Type::Pong:
         return;
     case remote::ServerMessage::Type::Error:
@@ -511,6 +523,24 @@ bool RemoteClient::answer(quint64 id, bool allow) {
 bool RemoteClient::sendLiveAction(const QString &action, const QString &arg, quint64 id, bool allow) {
     if (!welcomed_ || action.trimmed().isEmpty()) return false;
     socket_->sendTextMessage(QString::fromUtf8(remote::liveAction(action, arg, id, allow)));
+    return true;
+}
+
+bool RemoteClient::sendSessionAction(const QString &action, const QString &target, const QString &arg, bool allow) {
+    if (!welcomed_ || action.trimmed().isEmpty()) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::sessionAction(action, target, arg, allow)));
+    return true;
+}
+
+bool RemoteClient::sendMissionAction(const QString &action, quint64 id, const QString &arg) {
+    if (!welcomed_ || action.trimmed().isEmpty()) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::missionAction(action, id, arg)));
+    return true;
+}
+
+bool RemoteClient::sendProactiveAction(const QString &action, const QString &target, const QString &arg, bool allow) {
+    if (!welcomed_ || action.trimmed().isEmpty()) return false;
+    socket_->sendTextMessage(QString::fromUtf8(remote::proactiveAction(action, target, arg, allow)));
     return true;
 }
 

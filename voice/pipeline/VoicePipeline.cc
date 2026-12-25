@@ -34,10 +34,23 @@ constexpr qint64 kCutBeforePhrase = 16'000 * 3 / 10;    // …and 0.3 s before t
 constexpr qint64 kBareNameWindow = 16'000 / 2;  // the bare name must open what is being said: within 0.5 s of it
 constexpr int kSelfGuardMs = 3'000;             // after Nexa said its own name
 constexpr qint64 kLiveEchoGuardSamples = 16'000 * 650 / 1000;       // 650 ms post-TTS reverb guard at 16 kHz
-constexpr qsizetype kMinLiveUtteranceBytes = 16'000 * 2 * 45 / 100; // 450 ms minimum speech in Live Mode
+constexpr qsizetype kMinLiveUtteranceBytes = 16'000 * 2 * 24 / 100; // 240 ms minimum speech in Live Mode (allows "stop"/"yes"/"haan" while dropping clicks)
+constexpr int kLiveEndPauseCapMs = 550;                             // snappy end-of-utterance detection in Live Mode (saves ~850 ms vs 1.4 s default)
 constexpr double kMinLiveLevelDb = -42.0;       // drop faint room clicks / speaker bleed in Live Mode
 constexpr int kFollowUpDelayMs = 150;           // the follow-up window opens this long after the speech
 constexpr double kFollowUpQuieterDb = 8.0;      // a follow-up quieter than the request by more is someone else
+constexpr double kFollowUpQuestionQuieterDb = 12.0; // softer affirmative/short answers ("yes", "haan") after a direct question
+constexpr int kQuestionFollowUpPauseCapMs = 1'000;  // snappier end-of-speech pause when answering a direct question
+
+bool endsWithQuestionMark(QStringView text) {
+    qsizetype i = text.size();
+    while (i > 0 && (text[i - 1].isSpace() || QStringView(u"\"'”’)]}*_`»").contains(text[i - 1]))) {
+        --i;
+    }
+    if (i <= 0) return false;
+    const QChar last = text[i - 1];
+    return last == u'?' || last == u'\u061F' || last == u'\uFF1F';
+}
 
 EnergyVad::Settings vadSettings() {
     EnergyVad::Settings settings;
@@ -172,6 +185,12 @@ void VoicePipeline::setLiveHandsFree(bool active) {
     updateMicrophone();
 }
 
+void VoicePipeline::setLiveLowLatency(bool enabled) {
+    if (liveLowLatency_ == enabled) return;
+    liveLowLatency_ = enabled;
+    applyPauses();
+}
+
 void VoicePipeline::setSuspended(bool suspended) {
     if (suspended_ == suspended) return;
     suspended_ = suspended;
@@ -243,9 +262,15 @@ void VoicePipeline::toggleListening() {
     }
 }
 
+int VoicePipeline::effectiveFollowUpMs() const {
+    return replyAskedQuestion_ ? (settings_.followUpMs + settings_.followUpMs / 2) : settings_.followUpMs;
+}
+
 void VoicePipeline::startListening(bool hold) {
     ownerHeard_ = false;            // a key press: nobody asks whose voice it is
     fromRecording_ = false;
+    suppressNextFollowUp_ = false;
+    transcribingFollowUp_ = false;
     if (!recognizer_) {
         emit notice(tr("Speech recognition is not set up — see Settings → Voice."), true);
         return;
@@ -309,6 +334,10 @@ void VoicePipeline::cancel() {
     awaitingCommand_ = false;
     wakeBusy_ = false;
     replySaysName_ = false;
+    replyAskedQuestion_ = false;
+    questionFollowUpRetried_ = false;
+    transcribingFollowUp_ = false;
+    suppressNextFollowUp_ = false;
     pendingLiveUtterance_.clear();
     if (recognizer_) recognizer_->cancel();
     if (wakeRecognizer_) wakeRecognizer_->cancel();
@@ -334,6 +363,10 @@ void VoicePipeline::stopSpeaking() {
 
 void VoicePipeline::endConversation() {
     conversing_ = false;
+    suppressNextFollowUp_ = true;   // also suppresses follow-up after a closing acknowledgement ("Okay.")
+    replyAskedQuestion_ = false;
+    questionFollowUpRetried_ = false;
+    transcribingFollowUp_ = false;
     followUpOpener_.stop();
     if (followUp_) closeFollowUp();
     if (std::exchange(awaitingCommand_, false) && state_ == VoiceState::Listening && fromVad_) {
@@ -411,16 +444,25 @@ void VoicePipeline::onSpeechEnded(qint64 start, qint64 end) {
     if (followUp_) {
         if (std::exchange(followUpIgnoring_, false) || !std::exchange(followUpCounting_, false)) return;
         // Someone across the room — a TV — is quieter than the owner at the laptop.
-        if (ring_.levelDb(start, end) < lastRequestLevelDb_ - kFollowUpQuieterDb) {
+        // Direct questions tolerate slightly softer replies ("yes", "haan").
+        const double maxQuieterDb = replyAskedQuestion_ ? kFollowUpQuestionQuieterDb : kFollowUpQuieterDb;
+        if (ring_.levelDb(start, end) < lastRequestLevelDb_ - maxQuieterDb) {
             if (!conversing_ && !followUpWindow_.isActive()) closeFollowUp();     // a conversation listens on
             return;
         }
         followUp_ = false;
         followUpWindow_.stop();
         fromVad_ = false;
+        transcribingFollowUp_ = true;
         const QByteArray followUp = ring_.slice(start, end);
         setState(VoiceState::Transcribing);
-        fromOwner(followUp, [this, followUp] { transcribeRequest(followUp, QString()); });     // said to Nexa, no name
+        fromOwner(followUp, [this, followUp] { transcribeRequest(followUp, QString()); },
+                  [this] {
+                      transcribingFollowUp_ = false;
+                      if (state_ == VoiceState::Transcribing || state_ == VoiceState::Listening) {
+                          setState(VoiceState::Idle);
+                      }
+                  });     // said to Nexa, no name
         return;
     }
     if (state_ == VoiceState::Listening && !fromVad_) {
@@ -518,6 +560,8 @@ void VoicePipeline::onWakeHeard(const QString &label, qint64 phraseStart, qint64
         return;
     }
     fromRecording_ = false;
+    suppressNextFollowUp_ = false;
+    transcribingFollowUp_ = false;
     qCDebug(lcVoice).nospace() << "spotter heard " << label << " at " << phraseStart / 16 << " ms (noticed at "
                                << heardAt / 16 << " ms): listening for the request";
     // The second net may be checking the same sentence: this hit is first.
@@ -593,19 +637,21 @@ void VoicePipeline::resetHearing() {
 
 void VoicePipeline::maybeOpenFollowUp() {
     if (state_ != VoiceState::Idle || liveHandsFree_) return;
+    if (std::exchange(suppressNextFollowUp_, false)) return;
     if (conversing_ || (settings_.followUps && replyFromVoice_ && spokeReply_)) followUpOpener_.start();
 }
 
 void VoicePipeline::openFollowUp() {
-    if (state_ != VoiceState::Idle) return;
+    if (state_ != VoiceState::Idle || suppressNextFollowUp_) return;
     followUp_ = true;
     followUpCounting_ = false;
     fromVad_ = true;
     hold_ = false;
     listenClock_.restart();
     setState(VoiceState::Listening);        // opens the microphone if the wake word had not
+    applyPauses();                          // apply snappier question follow-up pause if replyAskedQuestion_
     followUpIgnoring_ = inSpeech_;          // speech already going on is not a follow-up
-    if (!conversing_) followUpWindow_.start(settings_.followUpMs);     // a conversation has no time limit
+    if (!conversing_) followUpWindow_.start(effectiveFollowUpMs());     // a conversation has no time limit
 }
 
 void VoicePipeline::closeFollowUp() {
@@ -648,6 +694,7 @@ void VoicePipeline::transcribeRequest(const QByteArray &pcm, const QString &fall
     recognizer_->transcribe(pcm, sttPrompt, [this, generation, fallback, needsName](Result<QString> text) {
         if (generation != generation_) return;
         if (!text) {
+            transcribingFollowUp_ = false;
             if (text.error().code != ErrorCode::Cancelled && !fallback.isEmpty()) {
                 submit(fallback);       // the offline recogniser understood it already
                 drainPendingLiveUtterance();
@@ -686,6 +733,7 @@ void VoicePipeline::transcribeRequest(const QByteArray &pcm, const QString &fall
             return;
         }
         // "Hey Nexa, open Firefox": the name is not part of the request.
+        const bool wasFollowUp = std::exchange(transcribingFollowUp_, false);
         const QString command = wake_.commandOf(heard);
         if (command.isEmpty()) {
             if (!fallback.isEmpty()) {
@@ -695,6 +743,12 @@ void VoicePipeline::transcribeRequest(const QByteArray &pcm, const QString &fall
             }
             setState(VoiceState::Idle);
             emit notice(tr("I didn't catch that."), false);
+            // If Nexa just asked a direct question and a brief cough/blank clip interrupted the follow-up,
+            // reopen the follow-up window once so the user can still answer hands-free without the wake word.
+            if (wasFollowUp && replyAskedQuestion_ && !questionFollowUpRetried_ && settings_.followUps && !conversing_) {
+                questionFollowUpRetried_ = true;
+                maybeOpenFollowUp();
+            }
             drainPendingLiveUtterance();
             return;
         }
@@ -780,6 +834,8 @@ void VoicePipeline::handleWakeTranscript(const QByteArray &utterance, const Time
 
 void VoicePipeline::awaitRequest() {
     if (speech_) speech_->stop();
+    suppressNextFollowUp_ = false;
+    transcribingFollowUp_ = false;
     if (settings_.conversation) conversing_ = true;
     awaitingCommand_ = true;
     fromVad_ = true;
@@ -793,6 +849,8 @@ void VoicePipeline::awaitRequest() {
 
 void VoicePipeline::submit(const QString &text) {
     qCDebug(lcVoice) << "request:" << text;
+    suppressNextFollowUp_ = false;
+    transcribingFollowUp_ = false;
     // In Live Mode hands-free listening, speaking mid-task steers the running agent instead of cancelling it.
     if (replyActive_ && !liveHandsFree_) emit interruptRequested();
     setState(VoiceState::Thinking);
@@ -808,6 +866,8 @@ void VoicePipeline::onReplyStarted(const QString &source) {
     replyActive_ = true;
     chunker_.reset();
     spokeReply_ = false;
+    replyAskedQuestion_ = false;
+    questionFollowUpRetried_ = false;
     const bool fromVoice = source == u"voice"_s || source == u"live-voice"_s || source == u"live-guide-handoff"_s;
     replyFromVoice_ = fromVoice;
     speakReply_ = speech_ && (settings_.speak == SpeakMode::Always
@@ -822,6 +882,7 @@ void VoicePipeline::onReplyDelta(const QString &delta) {
 void VoicePipeline::onReplyFinished(FinishReason reason, bool empty) {
     replyActive_ = false;
     if (!std::exchange(speakReply_, false)) {
+        suppressNextFollowUp_ = false;
         if (state_ == VoiceState::Thinking) setState(VoiceState::Idle);
         return;
     }
@@ -858,6 +919,7 @@ void VoicePipeline::onReplyFailed(const QString &message) {
 void VoicePipeline::say(const QString &sentence) {
     if (!speech_ || sentence.trimmed().isEmpty()) return;
     if (wake_.mentions(sentence)) replySaysName_ = true;    // the spotter will hear it: not the owner
+    replyAskedQuestion_ = endsWithQuestionMark(sentence);
     if (liveHandsFree_) liveMuteUntilSample_ = std::max(liveMuteUntilSample_, ring_.end() + kLiveEchoGuardSamples);
     speech_->speak(sentence);
     spokeReply_ = true;
@@ -887,9 +949,17 @@ void VoicePipeline::setState(VoiceState state) {
 
 void VoicePipeline::applyPauses() {
     // A request ends at the owner's pause (push-to-talk is capped by its own timer); room speech is cut into
-    // sentences for the name. In Live Mode hands-free listening, use the owner's request pause directly.
+    // sentences for the name. In Live Mode hands-free listening with low-latency enabled, cap the
+    // end-of-speech pause at 550 ms so commands dispatch nearly 1 second faster while remaining natural.
+    // During a hands-free follow-up to a direct question, cap at 1000 ms for snappier conversational turns.
     const bool request = state_ == VoiceState::Listening || liveHandsFree_;
-    front_->setEndPauseMs(request ? settings_.endPauseMs : kWakePauseMs);
+    int endPause = (liveHandsFree_ && liveLowLatency_ && state_ != VoiceState::Listening)
+                       ? std::min(settings_.endPauseMs, kLiveEndPauseCapMs)
+                       : (request ? settings_.endPauseMs : kWakePauseMs);
+    if (followUp_ && replyAskedQuestion_ && state_ == VoiceState::Listening) {
+        endPause = std::min(endPause, kQuestionFollowUpPauseCapMs);
+    }
+    front_->setEndPauseMs(endPause);
     front_->setMaxUtteranceMs(!request ? kWakeUtteranceMs : (fromVad_ || liveHandsFree_) ? kWakeRequestMaxMs : kMaxListenMs);
 }
 

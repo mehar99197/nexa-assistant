@@ -20,8 +20,10 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QTimer>
+#include <QUrl>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 using namespace Qt::StringLiterals;
@@ -29,6 +31,10 @@ using namespace Qt::StringLiterals;
 namespace nexa {
 
 namespace {
+
+constexpr double kVideoStreamChangeThreshold = 0.005;
+constexpr qint64 kVideoKeyframeIntervalMs = 5'000;
+const QString kApprovalPreviewOverlayId = QStringLiteral("nexa-approval-preview");
 
 LiveModeKind modeFromSetting(const QString &setting) {
     return setting.trimmed().compare(u"guide"_s, Qt::CaseInsensitive) == 0 ? LiveModeKind::Guide : LiveModeKind::Act;
@@ -51,7 +57,7 @@ LiveModeController::LiveModeController(LiveModeDeps deps, QObject *parent)
 LiveModeController::~LiveModeController() {
     tearingDown_ = true;
     if (state_.isActive() || liveSession_ || !pendingApprovals_.isEmpty()) {
-        stopGeminiLiveSession();
+        stopRealtimeSession();
         if (deps_.audioPlayer) deps_.audioPlayer->flush();
         stopMicCapture();
         if (deps_.voice) {
@@ -67,10 +73,20 @@ LiveModeController::~LiveModeController() {
     }
 }
 
-LiveEngineKind LiveModeController::resolveEngine(const Config &config, bool hasGeminiSessionFactory) {
+LiveEngineKind LiveModeController::resolveEngine(const Config &config, bool hasGeminiSessionFactory,
+                                                 bool hasOpenAiSessionFactory) {
     const QString pref = config.live.engine.trimmed().toLower();
     if (pref == u"active-provider"_s) return LiveEngineKind::Universal;
+    if (pref == u"gemini-live"_s) {
+        return (hasGeminiSessionFactory && hasGeminiApiKey(config)) ? LiveEngineKind::GeminiLive
+                                                                    : LiveEngineKind::Universal;
+    }
+    if (pref == u"openai-realtime"_s) {
+        return (hasOpenAiSessionFactory && hasOpenAiApiKey(config)) ? LiveEngineKind::OpenAiRealtime
+                                                                    : LiveEngineKind::Universal;
+    }
     if (hasGeminiSessionFactory && hasGeminiApiKey(config)) return LiveEngineKind::GeminiLive;
+    if (hasOpenAiSessionFactory && hasOpenAiApiKey(config)) return LiveEngineKind::OpenAiRealtime;
     return LiveEngineKind::Universal;
 }
 
@@ -79,6 +95,19 @@ bool LiveModeController::hasGeminiApiKey(const Config &config) {
         if (provider.kind == kKindGemini && !provider.apiKey.trimmed().isEmpty()) return true;
     }
     return false;
+}
+
+bool LiveModeController::hasOpenAiApiKey(const Config &config) {
+    for (const ProviderConfig &provider : config.providers) {
+        if (provider.kind != kKindOpenAiCompatible || provider.apiKey.trimmed().isEmpty()) continue;
+        if (provider.id == u"openai"_s) return true;
+        if (QUrl(provider.baseUrl).host().compare(u"api.openai.com"_s, Qt::CaseInsensitive) == 0) return true;
+    }
+    return false;
+}
+
+bool LiveModeController::isRealtimeEngine(LiveEngineKind engine) {
+    return engine == LiveEngineKind::GeminiLive || engine == LiveEngineKind::OpenAiRealtime;
 }
 
 bool LiveModeController::isDesktopInputTool(const QString &toolName) {
@@ -93,24 +122,38 @@ bool LiveModeController::isDesktopInputTool(const QString &toolName) {
     return kInputTools.contains(toolName);
 }
 
+bool LiveModeController::isScreenAccessTool(const QString &toolName) {
+    static const QSet<QString> kScreenAccessTools{
+        u"take_screenshot"_s,        u"browser_take_screenshot"_s,
+        u"screen_snapshot"_s,        u"screen_read"_s,
+        u"screen_wait_for"_s,        u"screen_act"_s,
+        u"screen_click"_s,           u"screen_type"_s,
+        u"overlay_annotate"_s,       u"overlay_clear"_s,
+    };
+    return kScreenAccessTools.contains(toolName);
+}
+
 void LiveModeController::setConfigOverride(const Config &config) {
     configOverride_ = config;
     if (state_.isActive()) applyConfigLive(config);
 }
 
 void LiveModeController::applyTheme(const ThemePack &pack) {
+    approvalPreviewColor_ = pack.tokens.error.name();
     if (deps_.hud) deps_.hud->applyTheme(pack);
     if (deps_.overlay) deps_.overlay->setTheme(pack.tokens);
 }
 
 void LiveModeController::presentApproval(quint64 actionId, const QString &tool, const QString &summary,
-                                         const QString &risk, std::function<void(bool)> answerCallback) {
+                                         const QString &risk, std::function<void(bool)> answerCallback,
+                                         std::optional<QPoint> targetPoint, QSize targetRefSize) {
     if (!answerCallback) return;
     if (!state_.isActive()) {
         answerCallback(false);
         return;
     }
-    pendingApprovals_.append(PendingApproval{actionId, tool, summary, risk, std::move(answerCallback)});
+    pendingApprovals_.append(
+        PendingApproval{actionId, tool, summary, risk, std::move(answerCallback), targetPoint, targetRefSize});
     if (pendingApprovals_.size() == 1) {
         showCurrentApproval();
     }
@@ -122,6 +165,7 @@ void LiveModeController::cancelApproval(quint64 actionId) {
         const bool wasFront = (i == 0);
         pendingApprovals_.removeAt(i);
         if (wasFront) {
+            clearApprovalPreviewOverlay();
             if (pendingApprovals_.isEmpty()) {
                 if (deps_.hud) deps_.hud->clearApproval();
                 if (state_.phase() == LivePhase::AwaitingApproval) {
@@ -153,11 +197,21 @@ QString LiveModeController::currentTicker() const {
 
 QString LiveModeController::engineLabel() const {
     if (state_.engine() == LiveEngineKind::GeminiLive) return tr("Gemini Live");
+    if (state_.engine() == LiveEngineKind::OpenAiRealtime) return tr("OpenAI Realtime");
     return activeProviderLabel(currentConfig());
 }
 
 bool LiveModeController::geminiAvailable() const {
     return static_cast<bool>(deps_.createLiveSession) && hasGeminiApiKey(currentConfig());
+}
+
+bool LiveModeController::openAiRealtimeAvailable() const {
+    return static_cast<bool>(deps_.createOpenAiRealtimeSession) && hasOpenAiApiKey(currentConfig());
+}
+
+void LiveModeController::noteActionMetrics(qint64 actionMs, qint64 settleMs, double visualChangeScore) {
+    metrics_.recordActionLatency(actionMs, settleMs, visualChangeScore);
+    syncMetricsHud();
 }
 
 void LiveModeController::noteGuidedTarget(const LastGuidedTarget &target) {
@@ -186,19 +240,33 @@ void LiveModeController::enter(LiveModeKind mode) {
         return;
     }
 
-    const LiveEngineKind chosenEngine = resolveEngine(cfg, static_cast<bool>(deps_.createLiveSession));
+    const LiveEngineKind chosenEngine =
+        resolveEngine(cfg, static_cast<bool>(deps_.createLiveSession),
+                      static_cast<bool>(deps_.createOpenAiRealtimeSession));
     state_.enter(mode, chosenEngine);
+    metrics_.reset();
     lastGuidedTarget_.reset();
+    guidedTargetNotedMs_ = 0;
     universalTaskId_.reset();
     currentOutputTranscript_.clear();
     outputChunker_.reset();
+    sentInitialVideoFrame_ = false;
+    forceNextVideoFrame_ = true;
+    pendingGoAwayReconnect_ = false;
+    awaitingFirstResponse_ = false;
+    universalRouteFast_ = false;
+    lastVideoSentMs_ = 0;
 
     qCInfo(lcApp).noquote() << "live: entering mode=" << (mode == LiveModeKind::Guide ? "guide" : "act")
-                            << "engine=" << (chosenEngine == LiveEngineKind::GeminiLive ? "gemini-live" : "universal");
+                            << "engine="
+                            << (chosenEngine == LiveEngineKind::GeminiLive       ? "gemini-live"
+                                : chosenEngine == LiveEngineKind::OpenAiRealtime ? "openai-realtime"
+                                                                                 : "universal");
 
     // 1. Enforce Guide mode tool withholding and Smart Live Safeguards before anything runs.
     if (deps_.onGuideInputWithhold) deps_.onGuideInputWithhold(mode == LiveModeKind::Guide);
     if (deps_.onSmartSafeguardsChanged) deps_.onSmartSafeguardsChanged(cfg.live.smartSafeguards);
+    if (deps_.voice) deps_.voice->setLiveLowLatency(cfg.live.lowLatencyMode);
 
     // 2. Session-scoped screen sharing consent + fresh Live sliding-window conversation.
     wasScreenSharedBeforeLive_ = deps_.app ? deps_.app->isScreenShared() : false;
@@ -233,6 +301,8 @@ void LiveModeController::enter(LiveModeKind mode) {
         deps_.hud->clearPaused();
         deps_.hud->setTranscriptTicker({});
         deps_.hud->setGuidedTargetAvailable(false);
+        deps_.hud->setScreenBlinded(false);
+        deps_.hud->setLatencyMetrics({}, {});
         deps_.hud->setAudioLevel(0.0);
         syncHud();
         deps_.hud->anchorToTopCenter();
@@ -244,14 +314,20 @@ void LiveModeController::enter(LiveModeKind mode) {
     emit activeChanged(true);
 
     // 7. Start selected engine & ready voice/text input.
-    if (chosenEngine == LiveEngineKind::GeminiLive) {
-        startGeminiLiveSession(cfg);
+    if (isRealtimeEngine(chosenEngine)) {
+        startRealtimeSession(chosenEngine, cfg);
     } else {
         setPhaseAndSync(LivePhase::Watching);
         if (cfg.live.engine.trimmed().compare(u"gemini-live"_s, Qt::CaseInsensitive) == 0 && !hasGeminiApiKey(cfg)) {
             if (deps_.hud) {
                 deps_.hud->setTranscriptTicker(
                     tr("No Gemini API key configured — using %1").arg(activeProviderLabel(cfg)));
+            }
+        } else if (cfg.live.engine.trimmed().compare(u"openai-realtime"_s, Qt::CaseInsensitive) == 0
+                   && !hasOpenAiApiKey(cfg)) {
+            if (deps_.hud) {
+                deps_.hud->setTranscriptTicker(
+                    tr("No OpenAI API key configured — using %1").arg(activeProviderLabel(cfg)));
             }
         }
     }
@@ -282,7 +358,7 @@ void LiveModeController::exit() {
     }
 
     // Stop active AI / audio / voice / stream / overlay / guard strictly and completely.
-    stopGeminiLiveSession();
+    stopRealtimeSession();
     if (deps_.audioPlayer) deps_.audioPlayer->flush();
     stopMicCapture();
     if (deps_.voice) {
@@ -300,8 +376,8 @@ void LiveModeController::exit() {
     // Restore Guide input tools, disable Smart Live Safeguards, and restore prior screen-share state.
     if (deps_.onGuideInputWithhold) deps_.onGuideInputWithhold(false);
     if (deps_.onSmartSafeguardsChanged) deps_.onSmartSafeguardsChanged(false);
-    if (deps_.app && !wasScreenSharedBeforeLive_) {
-        deps_.app->setScreenShared(false);
+    if (deps_.app) {
+        deps_.app->setScreenShared(wasScreenSharedBeforeLive_);
     }
     wasScreenSharedBeforeLive_ = false;
 
@@ -310,12 +386,15 @@ void LiveModeController::exit() {
         deps_.hud->clearPaused();
         deps_.hud->setTranscriptTicker({});
         deps_.hud->setGuidedTargetAvailable(false);
+        deps_.hud->setScreenBlinded(false);
+        deps_.hud->setLatencyMetrics({}, {});
         deps_.hud->setAudioLevel(0.0);
         deps_.hud->hide();
     }
     if (deps_.onMainWindowToggle) deps_.onMainWindowToggle(false);
 
     lastGuidedTarget_.reset();
+    guidedTargetNotedMs_ = 0;
     universalTaskId_.reset();
     currentOutputTranscript_.clear();
     outputChunker_.reset();
@@ -360,11 +439,11 @@ void LiveModeController::setMode(LiveModeKind mode) {
         syncWatchBorder(currentConfig());
         syncHud();
 
-        // If Gemini Live started in Guide mode (without desktop input tool declarations in its setup),
-        // reconnect cleanly on Guide → Act so Gemini Live receives the full Act tool declarations.
-        if (state_.engine() == LiveEngineKind::GeminiLive && liveSession_) {
-            if (mode == LiveModeKind::Act && geminiStartedInGuide_) {
-                startGeminiLiveSession(currentConfig());
+        // If a realtime session started in Guide mode (without desktop input tool declarations in setup),
+        // reconnect cleanly on Guide → Act so it receives the full Act tool declarations.
+        if (isRealtimeEngine(state_.engine()) && liveSession_) {
+            if (mode == LiveModeKind::Act && realtimeStartedInGuide_) {
+                startRealtimeSession(state_.engine(), currentConfig());
             } else if (liveSession_->status() == LiveSessionStatus::Ready) {
                 const QString notice =
                     mode == LiveModeKind::Guide
@@ -383,38 +462,42 @@ void LiveModeController::setMode(LiveModeKind mode) {
 void LiveModeController::toggleEngine() {
     if (!state_.isActive()) return;
     const Config cfg = currentConfig();
+    const bool hasGemini = hasGeminiApiKey(cfg) && static_cast<bool>(deps_.createLiveSession);
+    const bool hasOpenAi = hasOpenAiApiKey(cfg) && static_cast<bool>(deps_.createOpenAiRealtimeSession);
 
-    if (state_.engine() == LiveEngineKind::GeminiLive) {
-        stopGeminiLiveSession();
-        if (deps_.audioPlayer) deps_.audioPlayer->flush();
-        state_.setEngine(LiveEngineKind::Universal);
+    QList<LiveEngineKind> cycle;
+    if (hasGemini) cycle.append(LiveEngineKind::GeminiLive);
+    if (hasOpenAi) cycle.append(LiveEngineKind::OpenAiRealtime);
+    cycle.append(LiveEngineKind::Universal);
+
+    if (cycle.size() <= 1) {
+        if (deps_.hud) {
+            deps_.hud->setTranscriptTicker(
+                tr("Add a Gemini or OpenAI API key in Settings → Providers for native realtime"));
+        }
+        return;
+    }
+
+    const qsizetype currentIdx = cycle.indexOf(state_.engine());
+    const LiveEngineKind next = cycle.at((currentIdx + 1) % cycle.size());
+    if (next == state_.engine()) return;
+
+    stopRealtimeSession();
+    if (deps_.audioPlayer) deps_.audioPlayer->flush();
+
+    state_.setEngine(next);
+    if (isRealtimeEngine(next)) {
+        startRealtimeSession(next, cfg);
+    } else {
         if (state_.phase() == LivePhase::Starting) state_.setPhase(LivePhase::Watching);
-        syncMicCapture();
-        syncWatchBorder(cfg);
-        syncHud();
         if (deps_.hud) {
             deps_.hud->setTranscriptTicker(tr("Switched to %1").arg(activeProviderLabel(cfg)));
         }
-        emit engineChanged(LiveEngineKind::Universal);
-        emit stateChanged();
-        return;
     }
-
-    // Switching Universal -> Gemini Live requires a configured Gemini API key and session factory.
-    if (!hasGeminiApiKey(cfg) || !deps_.createLiveSession) {
-        if (deps_.hud) {
-            deps_.hud->setTranscriptTicker(
-                tr("Add a Gemini API key in Settings → Providers to use Gemini Live"));
-        }
-        return;
-    }
-
-    state_.setEngine(LiveEngineKind::GeminiLive);
-    startGeminiLiveSession(cfg);
     syncMicCapture();
     syncWatchBorder(cfg);
     syncHud();
-    emit engineChanged(LiveEngineKind::GeminiLive);
+    emit engineChanged(next);
     emit stateChanged();
 }
 
@@ -436,6 +519,48 @@ void LiveModeController::setMicMuted(bool muted) {
         syncHud();
     }
     emit stateChanged();
+}
+
+void LiveModeController::setScreenBlinded(bool blinded) {
+    if (state_.isScreenBlinded() == blinded) return;
+    state_.setScreenBlinded(blinded);
+    if (!state_.isActive()) return;
+
+    const Config cfg = currentConfig();
+    if (blinded) {
+        if (deps_.screenStream) {
+            // Clear cached frames BEFORE stop() so synchronous waiter cancellation callbacks
+            // inside stop() can never fall back to reading a stale unblinded frame.
+            deps_.screenStream->clearCachedFrame();
+            deps_.screenStream->stop();
+        }
+        if (liveSession_) liveSession_->clearScreenContext();
+        sentInitialVideoFrame_ = false;
+        forceNextVideoFrame_ = false;
+        if (deps_.app) deps_.app->setScreenShared(false);
+        if (deps_.overlay) deps_.overlay->setWatchBorder(false);
+        if (deps_.hud) {
+            deps_.hud->setScreenBlinded(true);
+            deps_.hud->setTranscriptTicker(tr("Privacy Shield ON — screen hidden (voice & text still live)"));
+        }
+    } else {
+        if (deps_.app) deps_.app->setScreenShared(true);
+        if (state_.phase() != LivePhase::PausedByUser) {
+            if (deps_.screenStream) deps_.screenStream->start(std::clamp(cfg.live.maxFps, 1, 5));
+            forceNextVideoFrame_ = true;
+        }
+        syncWatchBorder(cfg);
+        if (deps_.hud) {
+            deps_.hud->setScreenBlinded(false);
+            deps_.hud->setTranscriptTicker(tr("Screen watching resumed"));
+        }
+    }
+    syncHud();
+    emit stateChanged();
+}
+
+void LiveModeController::toggleScreenBlinded() {
+    setScreenBlinded(!state_.isScreenBlinded());
 }
 
 void LiveModeController::pauseByUser(const QString &reason) {
@@ -484,7 +609,10 @@ void LiveModeController::resumeFromPause() {
 
     state_.resumeFromPause();
 
-    if (deps_.screenStream) deps_.screenStream->start(std::clamp(cfg.live.maxFps, 1, 5));
+    if (!state_.isScreenBlinded()) {
+        if (deps_.screenStream) deps_.screenStream->start(std::clamp(cfg.live.maxFps, 1, 5));
+        forceNextVideoFrame_ = true;
+    }
     syncWatchBorder(cfg);
     if (deps_.takeoverGuard) {
         deps_.takeoverGuard->setEnabled(cfg.live.mouseTakeover);
@@ -543,6 +671,11 @@ void LiveModeController::stopActiveWork() {
     }
 
     if (deps_.overlay) deps_.overlay->clearAnnotations();
+    if (lastGuidedTarget_.has_value()) {
+        lastGuidedTarget_.reset();
+        guidedTargetNotedMs_ = 0;
+        if (deps_.hud) deps_.hud->setGuidedTargetAvailable(false);
+    }
 
     if (state_.phase() == LivePhase::PausedByUser) {
         // Stopping a takeover-paused session exits cleanly back to the user.
@@ -582,6 +715,11 @@ void LiveModeController::cancelActiveWorkForPreempt() {
         universalTaskId_.reset();
     }
     if (deps_.overlay) deps_.overlay->clearAnnotations();
+    if (lastGuidedTarget_.has_value()) {
+        lastGuidedTarget_.reset();
+        guidedTargetNotedMs_ = 0;
+        if (deps_.hud) deps_.hud->setGuidedTargetAvailable(false);
+    }
     if (deps_.hud) {
         deps_.hud->clearApproval();
         deps_.hud->clearPaused();
@@ -658,7 +796,10 @@ void LiveModeController::submitUserText(const QString &text, const QString &sour
         deps_.hud->setTranscriptTicker(tr("You: %1").arg(trimmed));
     }
 
-    if (state_.engine() == LiveEngineKind::GeminiLive && liveSession_
+    responseClock_.start();
+    awaitingFirstResponse_ = true;
+
+    if (isRealtimeEngine(state_.engine()) && liveSession_
         && liveSession_->status() == LiveSessionStatus::Ready) {
         if (deps_.audioPlayer) deps_.audioPlayer->flush();
         if (deps_.voice) deps_.voice->stopSpeaking();
@@ -691,7 +832,7 @@ void LiveModeController::submitUserText(const QString &text, const QString &sour
         if (deps_.app) {
             QList<ImageAttachment> images;
             QString frameContext;
-            if (deps_.screenStream) {
+            if (deps_.screenStream && state_.screenWatchActive()) {
                 buildFramePayload(deps_.screenStream->latestFrame(), images, frameContext);
             }
             deps_.app->steerActiveTask(trimmed, source, images, frameContext);
@@ -705,16 +846,19 @@ void LiveModeController::submitUserText(const QString &text, const QString &sour
     }
 
     if (deps_.app) {
-        // Supersede any in-flight 1.2s fresh-frame wait so rapid utterances never double-submit.
+        // Supersede any in-flight fresh-frame wait so rapid utterances never double-submit.
         const quint64 gen = ++dispatchGeneration_;
         pendingUniversalDispatch_ = true;
+        universalRouteFast_ = false;
         setPhaseAndSync(LivePhase::Thinking);
         const auto dispatchUniversal = [this, gen, trimmed, source, buildFramePayload](const std::optional<ScreenFrame> &frame) {
             if (gen != dispatchGeneration_ || !state_.isActive() || !deps_.app) return;
             pendingUniversalDispatch_ = false;
             QList<ImageAttachment> images;
             QString frameContext;
-            buildFramePayload(frame, images, frameContext);
+            if (state_.screenWatchActive()) {
+                buildFramePayload(frame, images, frameContext);
+            }
             const quint64 taskId = deps_.app->submitLive(trimmed, source, images, frameContext);
             if (taskId != 0) {
                 universalTaskId_ = taskId;
@@ -723,17 +867,28 @@ void LiveModeController::submitUserText(const QString &text, const QString &sour
             }
         };
 
-        if (deps_.screenStream && deps_.screenStream->isRunning()) {
+        // Zero-AI C++ fast path: never stall waiting for a fresh screenshot before executing
+        // instant local commands (volume, media, open/close app, memory); attach cached frame if any
+        // so any NotFound fallback still has vision context.
+        if (deps_.app->canRunLiveFastPath(trimmed)) {
+            const std::optional<ScreenFrame> cached =
+                (deps_.screenStream && state_.screenWatchActive()) ? deps_.screenStream->latestFrame() : std::nullopt;
+            dispatchUniversal(cached);
+            return;
+        }
+
+        if (deps_.screenStream && deps_.screenStream->isRunning() && state_.screenWatchActive()) {
             const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
             if (const std::optional<ScreenFrame> cached = deps_.screenStream->latestFrame();
                 cached && !cached->jpeg.isEmpty() && (nowMs - cached->timestampMs) <= 1500) {
                 dispatchUniversal(cached);
                 return;
             }
-            // No fresh cached frame yet: grab one live frame (bounded to 1200 ms so it never stalls).
+            // No fresh cached frame yet: grab one live frame (bounded to 600 ms in low-latency mode).
             auto dispatched = std::make_shared<bool>(false);
             const QPointer<LiveModeController> self(this);
-            QTimer::singleShot(1200, this, [self, dispatched, dispatchUniversal]() mutable {
+            const int waitCapMs = currentConfig().live.lowLatencyMode ? 600 : 1200;
+            QTimer::singleShot(waitCapMs, this, [self, dispatched, dispatchUniversal]() mutable {
                 if (!self || *dispatched) return;
                 *dispatched = true;
                 const std::optional<ScreenFrame> fallback =
@@ -781,7 +936,7 @@ void LiveModeController::feedAudioPcm16k(const QByteArray &pcm16k) {
         deps_.hud->setAudioLevel(level);
     }
 
-    if (state_.engine() == LiveEngineKind::GeminiLive && liveSession_
+    if (isRealtimeEngine(state_.engine()) && liveSession_
         && liveSession_->status() == LiveSessionStatus::Ready) {
         liveSession_->sendAudioPcm16k(pcm16k);
     }
@@ -811,6 +966,7 @@ void LiveModeController::connectDeps() {
         connect(deps_.hud, &LiveHudBar::expandRequested, this, &LiveModeController::expandToMainWindow);
         connect(deps_.hud, &LiveHudBar::escapePressed, this, [this] { handleEscapePress(); });
         connect(deps_.hud, &LiveHudBar::doItForMeRequested, this, &LiveModeController::doItForMe);
+        connect(deps_.hud, &LiveHudBar::screenBlindedToggled, this, &LiveModeController::setScreenBlinded);
     }
 
     if (deps_.screenStream) {
@@ -818,16 +974,40 @@ void LiveModeController::connectDeps() {
             if (deps_.takeoverGuard && frame.realSize.isValid()) {
                 deps_.takeoverGuard->setPhysicalScreenSize(frame.realSize);
             }
+            metrics_.recordFrame(frame.encodeMs, frame.jpegReused, frame.jpeg.size(), frame.changeScore);
+            if (frame.privacyRedacted) metrics_.recordPrivacyRedaction();
+            syncMetricsHud();
             if (!state_.screenWatchActive()) return;
-            if (state_.engine() == LiveEngineKind::GeminiLive) {
+            if (isRealtimeEngine(state_.engine())) {
                 if (liveSession_ && liveSession_->status() == LiveSessionStatus::Ready && !frame.jpeg.isEmpty()) {
-                    liveSession_->sendVideoFrameJpeg(frame.jpeg);
+                    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                    const bool lowLatency = currentConfig().live.lowLatencyMode;
+                    // OpenAI Realtime stores image frames as conversation items rather than ephemeral video
+                    // packets, so avoid re-sending periodic identical keyframes while idle on OpenAI Realtime.
+                    const bool periodicKeyframe =
+                        (state_.engine() != LiveEngineKind::OpenAiRealtime)
+                        && (nowMs - lastVideoSentMs_) >= kVideoKeyframeIntervalMs;
+                    const bool shouldSend =
+                        !lowLatency || !sentInitialVideoFrame_ || forceNextVideoFrame_
+                        || frame.changeScore >= kVideoStreamChangeThreshold
+                        || periodicKeyframe;
+                    if (shouldSend) {
+                        liveSession_->sendVideoFrameJpeg(frame.jpeg);
+                        sentInitialVideoFrame_ = true;
+                        forceNextVideoFrame_ = false;
+                        lastVideoSentMs_ = nowMs;
+                        metrics_.recordVideoFrameSent();
+                    } else {
+                        metrics_.recordVideoFrameSkipped(frame.jpeg.size());
+                    }
+                    syncMetricsHud();
                 }
-                return;
             }
-            // Universal Guide Mode natural auto-clear: once the user acts on the highlighted target
+            // Guide Mode natural auto-clear (all engines): once the user acts on the highlighted target
             // (UI changes around the guided region), clear the stale highlight cleanly like Skydive.
-            if (state_.mode() == LiveModeKind::Guide && lastGuidedTarget_.has_value() && !frame.imageSize.isEmpty()) {
+            if (state_.screenWatchActive() && state_.mode() == LiveModeKind::Guide
+                && state_.phase() != LivePhase::AwaitingApproval && lastGuidedTarget_.has_value()
+                && !frame.imageSize.isEmpty()) {
                 const qint64 ageMs = QDateTime::currentMSecsSinceEpoch() - guidedTargetNotedMs_;
                 if (ageMs >= 700 && frame.changeScore >= 0.06) {
                     const LastGuidedTarget &t = *lastGuidedTarget_;
@@ -837,16 +1017,22 @@ void LiveModeController::connectDeps() {
                     const double sy = t.referenceSize.height() > 0
                                           ? double(frame.imageSize.height()) / double(t.referenceSize.height())
                                           : 1.0;
-                    const QPoint mappedCenter(int(t.center.x() * sx), int(t.center.y() * sy));
+                    const QPoint mappedCenter(int(std::lround(t.center.x() * sx)),
+                                              int(std::lround(t.center.y() * sy)));
                     const QRect targetArea(mappedCenter.x() - 96, mappedCenter.y() - 96, 192, 192);
                     if (frame.dirtyRect.isEmpty() || frame.dirtyRect.intersects(targetArea) || frame.changeScore >= 0.14) {
                         lastGuidedTarget_.reset();
+                        guidedTargetNotedMs_ = 0;
                         if (deps_.overlay) deps_.overlay->clearAnnotations();
                         if (deps_.hud) {
                             deps_.hud->setGuidedTargetAvailable(false);
                             deps_.hud->setTranscriptTicker(tr("Nice — step updated. Ask for the next step anytime."));
                         }
-                        if (state_.phase() == LivePhase::Guiding) setPhaseAndSync(LivePhase::Watching);
+                        if (state_.phase() == LivePhase::Guiding) {
+                            setPhaseAndSync(LivePhase::Watching);
+                        } else {
+                            emit stateChanged();
+                        }
                     }
                 }
             }
@@ -906,15 +1092,34 @@ void LiveModeController::connectDeps() {
     if (deps_.app) {
         connect(deps_.app, &AppController::configChanged, this, &LiveModeController::applyConfigLive);
         connect(deps_.app, &AppController::panicked, this, &LiveModeController::exit);
+        connect(deps_.app, &AppController::replyRoute, this, [this](const QString &route) {
+            if (!state_.isActive() || state_.engine() != LiveEngineKind::Universal) return;
+            universalRouteFast_ = (route == u"fast"_s);
+        });
         connect(deps_.app, &AppController::replyDelta, this, [this](const QString &delta) {
             if (!state_.isActive() || state_.engine() != LiveEngineKind::Universal) return;
+            if (awaitingFirstResponse_) {
+                awaitingFirstResponse_ = false;
+                metrics_.recordResponseLatency(responseClock_.elapsed());
+                syncMetricsHud();
+            }
             currentOutputTranscript_ += delta;
             if (deps_.hud) deps_.hud->setTranscriptTicker(currentOutputTranscript_.right(220));
             emit stateChanged();
         });
         connect(deps_.app, &AppController::replyAction, this,
-                [this](const QString &tool, bool, const QString &summary, qint64) {
+                [this](const QString &tool, bool, const QString &summary, qint64 elapsedMs) {
                     if (!state_.isActive() || state_.engine() != LiveEngineKind::Universal) return;
+                    if (awaitingFirstResponse_) {
+                        awaitingFirstResponse_ = false;
+                        const qint64 respMs = responseClock_.isValid() ? responseClock_.elapsed() : elapsedMs;
+                        if (universalRouteFast_) {
+                            metrics_.recordFastPathHit(respMs);
+                        } else {
+                            metrics_.recordResponseLatency(respMs);
+                        }
+                        syncMetricsHud();
+                    }
                     if (state_.phase() != LivePhase::PausedByUser && state_.phase() != LivePhase::AwaitingApproval) {
                         setPhaseAndSync(state_.mode() == LiveModeKind::Guide ? LivePhase::Guiding : LivePhase::Acting);
                     }
@@ -985,6 +1190,17 @@ const ProviderConfig *LiveModeController::findGeminiProvider(const Config &confi
     return nullptr;
 }
 
+const ProviderConfig *LiveModeController::findOpenAiProvider(const Config &config) const {
+    for (const ProviderConfig &provider : config.providers) {
+        if (provider.kind != kKindOpenAiCompatible || provider.apiKey.trimmed().isEmpty()) continue;
+        if (provider.id == u"openai"_s
+            || QUrl(provider.baseUrl).host().compare(u"api.openai.com"_s, Qt::CaseInsensitive) == 0) {
+            return &provider;
+        }
+    }
+    return nullptr;
+}
+
 QString LiveModeController::activeProviderLabel(const Config &config) const {
     if (const ProviderConfig *active = config.active(); active && !active->name.trimmed().isEmpty()) {
         return active->name.trimmed();
@@ -1039,34 +1255,49 @@ bool LiveModeController::isUniversalTaskRunning() const {
 }
 
 void LiveModeController::startGeminiLiveSession(const Config &config) {
-    stopGeminiLiveSession();
+    startRealtimeSession(LiveEngineKind::GeminiLive, config);
+}
 
-    const ProviderConfig *gemini = findGeminiProvider(config);
-    if (!gemini || !deps_.createLiveSession) {
-        fallbackToUniversal(tr("Gemini Live unavailable"));
+void LiveModeController::startRealtimeSession(LiveEngineKind engine, const Config &config) {
+    stopRealtimeSession();
+
+    const bool useOpenAi = (engine == LiveEngineKind::OpenAiRealtime);
+    const ProviderConfig *provider = useOpenAi ? findOpenAiProvider(config) : findGeminiProvider(config);
+    const auto &factory = useOpenAi ? deps_.createOpenAiRealtimeSession : deps_.createLiveSession;
+    const QString label = useOpenAi ? tr("OpenAI Realtime") : tr("Gemini Live");
+    if (!provider || !factory) {
+        fallbackToUniversal(tr("%1 unavailable").arg(label));
         return;
     }
 
-    liveSession_ = deps_.createLiveSession();
+    liveSession_ = factory();
     if (!liveSession_) {
-        fallbackToUniversal(tr("Could not create Gemini Live session"));
+        fallbackToUniversal(tr("Could not create %1 session").arg(label));
         return;
     }
 
+    sentInitialVideoFrame_ = false;
+    forceNextVideoFrame_ = true;
+    pendingGoAwayReconnect_ = false;
     setPhaseAndSync(LivePhase::Starting);
-    if (deps_.hud) deps_.hud->setTranscriptTicker(tr("Connecting Gemini Live…"));
+    if (deps_.hud) deps_.hud->setTranscriptTicker(tr("Connecting %1…").arg(label));
 
     ILiveSession *session = liveSession_.get();
-    connect(session, &ILiveSession::connected, this, [this] {
-        if (!state_.isActive() || state_.engine() != LiveEngineKind::GeminiLive) return;
+    connect(session, &ILiveSession::connected, this, [this, engine, label] {
+        if (!state_.isActive() || state_.engine() != engine) return;
         if (state_.phase() == LivePhase::Starting) {
             setPhaseAndSync(LivePhase::Watching);
         }
-        if (deps_.hud) deps_.hud->setTranscriptTicker(tr("Gemini Live connected"));
+        if (deps_.hud) deps_.hud->setTranscriptTicker(tr("%1 connected").arg(label));
     });
 
     connect(session, &ILiveSession::audioDeltaPcm24k, this, [this](const QByteArray &pcm24k) {
         if (!state_.isActive() || state_.phase() == LivePhase::PausedByUser) return;
+        if (awaitingFirstResponse_) {
+            awaitingFirstResponse_ = false;
+            metrics_.recordResponseLatency(responseClock_.elapsed());
+            syncMetricsHud();
+        }
         if (currentConfig().live.useNexaVoice) return;
         if (deps_.audioPlayer && !pcm24k.isEmpty()) {
             deps_.audioPlayer->pushPcm24k(pcm24k);
@@ -1075,6 +1306,11 @@ void LiveModeController::startGeminiLiveSession(const Config &config) {
 
     connect(session, &ILiveSession::outputTranscriptDelta, this, [this](const QString &delta) {
         if (!state_.isActive()) return;
+        if (awaitingFirstResponse_) {
+            awaitingFirstResponse_ = false;
+            metrics_.recordResponseLatency(responseClock_.elapsed());
+            syncMetricsHud();
+        }
         currentOutputTranscript_ += delta;
         if (deps_.hud) deps_.hud->setTranscriptTicker(currentOutputTranscript_.right(220));
         if (currentConfig().live.useNexaVoice && deps_.voice) {
@@ -1089,6 +1325,8 @@ void LiveModeController::startGeminiLiveSession(const Config &config) {
         if (normalized.isEmpty()) return;
         if (tryHandleApprovalPhrase(normalized)) return;
         if (tryHandleControlPhrase(normalized, text, u"live-voice"_s)) return;
+        responseClock_.start();
+        awaitingFirstResponse_ = true;
         if (deps_.hud) deps_.hud->setTranscriptTicker(tr("You: %1").arg(text.trimmed()));
     });
 
@@ -1109,7 +1347,7 @@ void LiveModeController::startGeminiLiveSession(const Config &config) {
         }
     });
 
-    connect(session, &ILiveSession::turnComplete, this, [this] {
+    connect(session, &ILiveSession::turnComplete, this, [this, engine] {
         if (!state_.isActive()) return;
         if (currentConfig().live.useNexaVoice && deps_.voice) {
             const QStringList tail = outputChunker_.finish();
@@ -1121,27 +1359,43 @@ void LiveModeController::startGeminiLiveSession(const Config &config) {
         if (state_.phase() == LivePhase::Thinking || state_.phase() == LivePhase::Listening) {
             setPhaseAndSync(LivePhase::Watching);
         }
+        if (pendingGoAwayReconnect_ && state_.engine() == engine && activeLiveToolCallIds_.isEmpty()) {
+            pendingGoAwayReconnect_ = false;
+            startRealtimeSession(engine, currentConfig());
+        }
     });
 
-    connect(session, &ILiveSession::failed, this, [this](const Error &error) {
-        if (!state_.isActive() || state_.engine() != LiveEngineKind::GeminiLive) return;
-        qCWarning(lcApp).noquote() << "live: Gemini Live failed; falling back to Universal:" << error.message;
+    connect(session, &ILiveSession::goAwayReceived, this, [this, engine](const QString &timeLeft) {
+        if (!state_.isActive() || state_.engine() != engine) return;
+        qCInfo(lcApp).noquote() << "live: server goAway received (timeLeft=" << timeLeft << "); scheduling handover";
+        if (deps_.hud) deps_.hud->setTranscriptTicker(tr("Refreshing live connection…"));
+        if (state_.phase() == LivePhase::Watching && activeLiveToolCallIds_.isEmpty()) {
+            startRealtimeSession(engine, currentConfig());
+        } else {
+            pendingGoAwayReconnect_ = true;
+        }
+    });
+
+    connect(session, &ILiveSession::failed, this, [this, engine, label](const Error &error) {
+        if (!state_.isActive() || state_.engine() != engine) return;
+        qCWarning(lcApp).noquote() << "live:" << label << "failed; falling back to Universal:" << error.message;
         fallbackToUniversal(error.message);
     });
 
-    connect(session, &ILiveSession::disconnected, this, [this, session] {
+    connect(session, &ILiveSession::disconnected, this, [this, session, engine, label] {
         if (tearingDown_ || liveSession_.get() != session) return;
-        if (!state_.isActive() || state_.engine() != LiveEngineKind::GeminiLive) return;
-        fallbackToUniversal(tr("Gemini Live disconnected"));
+        if (!state_.isActive() || state_.engine() != engine) return;
+        fallbackToUniversal(tr("%1 disconnected").arg(label));
     });
 
     LiveSessionConfig liveCfg;
-    liveCfg.apiKey = gemini->apiKey.trimmed(); // Never logged.
-    liveCfg.model = config.live.geminiModel;
-    liveCfg.voiceName = config.live.geminiVoice;
+    liveCfg.apiKey = provider->apiKey.trimmed(); // Never logged.
+    liveCfg.model = useOpenAi ? config.live.openaiRealtimeModel : config.live.geminiModel;
+    liveCfg.voiceName = useOpenAi ? config.live.openaiRealtimeVoice : config.live.geminiVoice;
     liveCfg.systemInstruction = buildLiveSystemInstruction(config);
     liveCfg.requestAudioOutput = !config.live.useNexaVoice;
-    geminiStartedInGuide_ = (state_.mode() == LiveModeKind::Guide);
+    liveCfg.lowLatencyVad = config.live.lowLatencyMode;
+    realtimeStartedInGuide_ = (state_.mode() == LiveModeKind::Guide);
     if (deps_.tools) {
         liveCfg.tools = deps_.tools->specs();
     }
@@ -1149,17 +1403,24 @@ void LiveModeController::startGeminiLiveSession(const Config &config) {
     session->connectSession(liveCfg);
 }
 
-void LiveModeController::stopGeminiLiveSession() {
+void LiveModeController::stopRealtimeSession() {
     activeLiveToolCallIds_.clear();
-    geminiStartedInGuide_ = false;
+    realtimeStartedInGuide_ = false;
+    pendingGoAwayReconnect_ = false;
     if (!liveSession_) return;
     std::unique_ptr<ILiveSession> old = std::move(liveSession_);
     old->disconnect(this);
     old->disconnectSession();
+    // Defer QObject deletion when invoked from inside old's own signals (failed / goAwayReceived /
+    // turnComplete / disconnected) so unwinding frames never access a freed session object.
+    if (!tearingDown_) {
+        old.release()->deleteLater();
+    }
 }
 
 void LiveModeController::fallbackToUniversal(const QString &reason) {
-    stopGeminiLiveSession();
+    const QString prevLabel = state_.engine() == LiveEngineKind::OpenAiRealtime ? tr("OpenAI Realtime") : tr("Gemini Live");
+    stopRealtimeSession();
     if (deps_.audioPlayer) deps_.audioPlayer->flush();
 
     state_.setEngine(LiveEngineKind::Universal);
@@ -1173,7 +1434,7 @@ void LiveModeController::fallbackToUniversal(const QString &reason) {
     syncHud();
     if (deps_.hud) {
         deps_.hud->setTranscriptTicker(
-            tr("Gemini Live unavailable — switched to %1").arg(activeProviderLabel(cfg)));
+            tr("%1 unavailable — switched to %2").arg(prevLabel, activeProviderLabel(cfg)));
     }
 
     emit engineChanged(LiveEngineKind::Universal);
@@ -1190,6 +1451,15 @@ void LiveModeController::onLiveToolCall(const LiveToolCall &call) {
         liveSession_->sendToolResponse(
             call.id, call.name,
             tr("Blocked: Live Mode is in Guide mode (visual annotations and speech only; input tools are disabled)."),
+            false);
+        return;
+    }
+
+    // Hard Privacy Shield enforcement: never run screen-access tools while screen blind is ON.
+    if (state_.isScreenBlinded() && isScreenAccessTool(call.name)) {
+        liveSession_->sendToolResponse(
+            call.id, call.name,
+            tr("Blocked: Privacy Shield is ON (screen is hidden from AI)."),
             false);
         return;
     }
@@ -1220,24 +1490,44 @@ void LiveModeController::onLiveToolCall(const LiveToolCall &call) {
     }
 
     activeLiveToolCallIds_.insert(call.id);
+    const QString toolSource =
+        state_.engine() == LiveEngineKind::OpenAiRealtime ? u"live-openai"_s : u"live-gemini"_s;
     QPointer<LiveModeController> self(this);
     deps_.executor->execute(
-        call.name, call.arguments, ToolContext{u"live-gemini"_s, 0},
+        call.name, call.arguments, ToolContext{toolSource, 0},
         [self, callId = call.id, toolName = call.name](Result<ToolResult> result) {
             if (!self || !self->state_.isActive() || !self->liveSession_) return;
             if (!self->activeLiveToolCallIds_.remove(callId)) return; // Cancelled or session restarted.
 
             if (result.isOk()) {
                 const ToolResult &val = result.value();
-                self->liveSession_->sendToolResponse(callId, toolName, val.text, true, val.image);
+                const bool screenBlinded = self->state_.isScreenBlinded();
+                if (toolName == u"overlay_clear"_s) {
+                    self->lastGuidedTarget_.reset();
+                    self->guidedTargetNotedMs_ = 0;
+                    if (self->deps_.hud) self->deps_.hud->setGuidedTargetAvailable(false);
+                }
+                if (screenBlinded && isScreenAccessTool(toolName)) {
+                    self->liveSession_->sendToolResponse(
+                        callId, toolName,
+                        tr("Blocked: Privacy Shield was enabled while running %1 — screen content withheld.")
+                            .arg(toolName),
+                        false);
+                } else {
+                    if (!screenBlinded) self->forceNextVideoFrame_ = true;
+                    const bool suppressScreenImage = screenBlinded && toolName != u"camera_snapshot"_s;
+                    self->liveSession_->sendToolResponse(callId, toolName, val.text, true,
+                                                         suppressScreenImage ? std::nullopt : val.image);
+                }
             } else {
                 self->liveSession_->sendToolResponse(callId, toolName, result.error().message, false);
             }
 
             if (self->activeLiveToolCallIds_.isEmpty() && self->state_.phase() != LivePhase::PausedByUser
                 && self->state_.phase() != LivePhase::AwaitingApproval) {
-                self->setPhaseAndSync(self->state_.mode() == LiveModeKind::Guide ? LivePhase::Guiding
-                                                                                 : LivePhase::Watching);
+                const bool keepGuiding =
+                    self->state_.mode() == LiveModeKind::Guide && self->lastGuidedTarget_.has_value();
+                self->setPhaseAndSync(keepGuiding ? LivePhase::Guiding : LivePhase::Watching);
             }
         });
 }
@@ -1253,7 +1543,7 @@ void LiveModeController::syncMicCapture() {
         return;
     }
 
-    if (state_.engine() == LiveEngineKind::GeminiLive) {
+    if (isRealtimeEngine(state_.engine())) {
         if (deps_.voice) {
             deps_.voice->setLiveHandsFree(false);
             deps_.voice->stopListening();
@@ -1299,6 +1589,13 @@ void LiveModeController::syncHud() {
     deps_.hud->setEngine(state_.engine(), activeProviderLabel(cfg));
     deps_.hud->setInputMode(state_.inputMode());
     deps_.hud->setMicMuted(state_.isMicMuted());
+    deps_.hud->setScreenBlinded(state_.isScreenBlinded());
+}
+
+void LiveModeController::syncMetricsHud() {
+    if (!deps_.hud || !state_.isActive()) return;
+    const LiveMetrics::Snapshot snap = metrics_.snapshot();
+    deps_.hud->setLatencyMetrics(snap.compactBadge(), snap.detailedSummary());
 }
 
 void LiveModeController::setPhaseAndSync(LivePhase phase) {
@@ -1315,6 +1612,7 @@ void LiveModeController::setPhaseAndSync(LivePhase phase) {
 void LiveModeController::applyConfigLive(const Config &config) {
     if (!state_.isActive()) return;
     if (deps_.onSmartSafeguardsChanged) deps_.onSmartSafeguardsChanged(config.live.smartSafeguards);
+    if (deps_.voice) deps_.voice->setLiveLowLatency(config.live.lowLatencyMode);
     if (deps_.takeoverGuard) {
         deps_.takeoverGuard->setEnabled(config.live.mouseTakeover);
         deps_.takeoverGuard->setThresholdPx(config.live.mouseTakeoverPx);
@@ -1434,6 +1732,18 @@ bool LiveModeController::tryHandleControlPhrase(const QString &normalizedLower, 
             return true;
         }
         return false;
+    case VoiceControlKind::HideScreen:
+        if (state_.isActive()) {
+            setScreenBlinded(true);
+            return true;
+        }
+        return false;
+    case VoiceControlKind::ShowScreen:
+        if (state_.isActive()) {
+            setScreenBlinded(false);
+            return true;
+        }
+        return false;
     case VoiceControlKind::PreemptAndRun:
         if (!vc.newCommand.isEmpty()) {
             cancelActiveWorkForPreempt();
@@ -1450,12 +1760,32 @@ bool LiveModeController::tryHandleControlPhrase(const QString &normalizedLower, 
     return false;
 }
 
+void LiveModeController::clearApprovalPreviewOverlay() {
+    if (!deps_.overlay) return;
+    deps_.overlay->removeAnnotation(kApprovalPreviewOverlayId);
+}
+
 void LiveModeController::showCurrentApproval() {
     if (pendingApprovals_.isEmpty()) return;
     const PendingApproval &front = pendingApprovals_.first();
     setPhaseAndSync(LivePhase::AwaitingApproval);
     if (deps_.hud) {
         deps_.hud->showApproval(front.actionId, front.tool, front.summary, front.risk);
+    }
+    // Visual pre-action preview: highlight the exact target coordinates on screen before the user approves.
+    if (deps_.overlay && front.targetPoint.has_value()) {
+        OverlayAnnotationRequest preview;
+        preview.id = kApprovalPreviewOverlayId;
+        preview.kind = u"box"_s;
+        preview.x = std::max(0, front.targetPoint->x() - 48);
+        preview.y = std::max(0, front.targetPoint->y() - 24);
+        preview.w = 96;
+        preview.h = 48;
+        preview.label = tr("Confirm: %1").arg(front.summary.isEmpty() ? front.tool : front.summary.left(40));
+        preview.colorHex = approvalPreviewColor_;
+        preview.referenceSize = front.targetRefSize;
+        preview.ttlMs = 0;
+        deps_.overlay->addAnnotation(preview);
     }
     emit stateChanged();
     if (deps_.voice && state_.engine() == LiveEngineKind::Universal && deps_.voice->state() != VoiceState::Speaking) {
@@ -1474,6 +1804,7 @@ void LiveModeController::decideApproval(quint64 actionId, bool approved) {
         pendingApprovals_.removeAt(i);
 
         if (wasFront) {
+            clearApprovalPreviewOverlay();
             if (pendingApprovals_.isEmpty()) {
                 if (deps_.hud) deps_.hud->clearApproval();
                 if (state_.phase() == LivePhase::AwaitingApproval) {
@@ -1494,6 +1825,7 @@ void LiveModeController::decideApproval(quint64 actionId, bool approved) {
 void LiveModeController::settleAllPendingApprovals(bool approved) {
     QList<PendingApproval> drained = std::move(pendingApprovals_);
     pendingApprovals_.clear();
+    clearApprovalPreviewOverlay();
     if (deps_.hud) deps_.hud->clearApproval();
     for (PendingApproval &item : drained) {
         if (item.answer) item.answer(approved);

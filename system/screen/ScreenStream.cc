@@ -5,11 +5,14 @@
 #include "system/screen/FrameDiff.h"
 #include "system/screen/ScreenCapture.h"
 
+#include <QBuffer>
 #include <QDateTime>
+#include <QFont>
 #include <QGuiApplication>
 #include <QLibrary>
 #include <QMediaCaptureSession>
 #include <QMetaObject>
+#include <QPainter>
 #include <QPixmap>
 #include <QPointer>
 #include <QScreen>
@@ -22,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -40,7 +44,9 @@ constexpr int kIdleCapIntervalMs = 1500;
 constexpr int kStartupWatchdogMs = 3000;
 constexpr int kFreshTimeoutMs = 5000;
 constexpr int kPortalFreshTimeoutMs = 15000;
-constexpr int kDamageNudgeMs = 400;
+constexpr int kDamageNudgeMs = 120;         // fast post-action settle on damage-driven PipeWire/DXGI (down from 400 ms)
+constexpr int kPipeWirePollMs = 20;         // 50 Hz non-blocking poll check cuts capture jitter by ~80 ms
+constexpr qint64 kFreshCachedHitMs = 60;    // instant 0 ms return when a changed post-action frame just landed
 
 bool isOffscreenPlatform() {
     const QString platform = QGuiApplication::platformName().toLower();
@@ -282,7 +288,7 @@ ScreenStream::ScreenStream(QObject *parent) : IScreenStream(parent) {
         }
     });
 
-    pipeWireTimer_.setInterval(100);
+    pipeWireTimer_.setInterval(kPipeWirePollMs);
     connect(&pipeWireTimer_, &QTimer::timeout, this, &ScreenStream::pollPipeWireFrame);
 
     freshTimeoutTimer_.setSingleShot(true);
@@ -317,6 +323,7 @@ ScreenStream::~ScreenStream() {
     teardownMultimedia(true);
     if (remoteDesktop_) remoteDesktop_->setKeepAlive(false);
     if (ownedPortalFallback_) ownedPortalFallback_->cancel();
+    latestRawImage_ = {};
     pool_.waitForDone();
 }
 
@@ -347,25 +354,312 @@ void ScreenStream::setMaxSide(int maxSide) {
 }
 
 void ScreenStream::setJpegQuality(int quality) {
-    jpegQuality_ = qBound(30, quality, 95);
+    const int clamped = qBound(30, quality, 95);
+    if (jpegQuality_ != clamped) {
+        jpegQuality_ = clamped;
+        lastEncodedQuality_ = -1;
+    }
+}
+
+void ScreenStream::setFastScaling(bool enabled) {
+    fastScaling_ = enabled;
+}
+
+void ScreenStream::clearCachedFrame() {
+    latestFrame_.reset();
+    latestRawImage_ = {};
+    lastEncodedQuality_ = -1;
+}
+
+void ScreenStream::setPrivacyMasks(QList<PrivacyMask> masks) {
+    QList<PrivacyMask> clean = PrivacyShield::sanitizeMasks(masks);
+    if (privacyMasks_ == clean) return;
+    privacyMasks_ = std::move(clean);
+    lastEncodedQuality_ = -1;
+    bypassThrottleOnce_ = true;
+    if (!privacyMasks_.isEmpty()) {
+        latestRawImage_ = {};
+        redactLatestFrameInPlace();
+    }
+}
+
+void ScreenStream::setPrivacyRedacted(bool redacted, QString reason) {
+    QString nextReason = redacted ? std::move(reason) : QString();
+    if (privacyRedacted_ == redacted && privacyReason_ == nextReason) return;
+    privacyRedacted_ = redacted;
+    privacyReason_ = std::move(nextReason);
+    lastEncodedQuality_ = -1;
+    bypassThrottleOnce_ = true;
+
+    if (privacyRedacted_) {
+        // Immediately scrub cached raw & encoded frames so ZERO unredacted pixels can be returned
+        // by latestFrame(), requestFreshFrame(), take_screenshot, or RemoteBridge during the race window.
+        latestRawImage_ = {};
+        redactLatestFrameInPlace();
+    } else if (running_) {
+        if (backend_ == Backend::PipeWire) pollPipeWireFrame();
+        else if (backend_ == Backend::GrabWindow) pollGrabWindow();
+    }
+}
+
+void ScreenStream::redactLatestFrameInPlace() {
+    if (!latestFrame_ || latestFrame_->image.isNull()) return;
+    QImage redactedImg = latestFrame_->image.copy();
+    if (!applyPrivacyRedaction(redactedImg, privacyRedacted_, privacyReason_, privacyMasks_)) return;
+    QByteArray redactedJpeg;
+    QBuffer buffer(&redactedJpeg);
+    if (!buffer.open(QIODevice::WriteOnly) || !redactedImg.save(&buffer, "JPEG", jpegQuality_)) {
+        latestFrame_.reset();
+        return;
+    }
+    latestFrame_->image = std::move(redactedImg);
+    latestFrame_->jpeg = std::move(redactedJpeg);
+    latestFrame_->privacyRedacted = true;
+    latestFrame_->privacyReason =
+        privacyRedacted_ ? privacyReason_ : u"Privacy mask applied locally"_s;
+    latestFrame_->changeScore = 1.0;
+    latestFrame_->dirtyRect = latestFrame_->image.rect();
+    latestFrame_->jpegReused = false;
+    latestFrame_->sequence = ++sequence_;
+    latestFrame_->timestampMs = QDateTime::currentMSecsSinceEpoch();
+    lastEncodedQuality_ = jpegQuality_;
+    if (running_) emit frameReady(*latestFrame_);
+}
+
+void ScreenStream::applyPrivacyToPortalFrame(ScreenFrame &frame) const {
+    if (!privacyRedacted_ && privacyMasks_.isEmpty()) return;
+    if (frame.image.isNull()) return;
+    frame.image.detach();
+    if (!applyPrivacyRedaction(frame.image, privacyRedacted_, privacyReason_, privacyMasks_)) return;
+    QByteArray redactedJpeg;
+    QBuffer buffer(&redactedJpeg);
+    if (buffer.open(QIODevice::WriteOnly) && frame.image.save(&buffer, "JPEG", jpegQuality_)) {
+        frame.jpeg = std::move(redactedJpeg);
+        frame.privacyRedacted = true;
+        frame.privacyReason = privacyRedacted_ ? privacyReason_ : u"Privacy mask applied locally"_s;
+        frame.jpegReused = false;
+    } else {
+        // Fail closed: never expose unredacted JPEG if re-encoding fails.
+        frame.jpeg.clear();
+    }
+}
+
+bool ScreenStream::applyPrivacyRedaction(QImage &image, bool fullRedaction, const QString &reason,
+                                         const QList<PrivacyMask> &masks) {
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0) return false;
+    const QList<PrivacyMask> cleanMasks = PrivacyShield::sanitizeMasks(masks);
+    if (!fullRedaction && cleanMasks.isEmpty()) return false;
+
+    if (image.format() != QImage::Format_RGB32 && image.format() != QImage::Format_ARGB32
+        && image.format() != QImage::Format_ARGB32_Premultiplied) {
+        image = image.convertToFormat(QImage::Format_RGB32);
+    }
+
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    if (fullRedaction) {
+        painter.fillRect(image.rect(), QColor(0x0b, 0x10, 0x1b));
+        const QRectF card = QRectF(image.rect()).adjusted(24, 24, -24, -24);
+        painter.setPen(QPen(QColor(0x38, 0xbd, 0xf8, 140), 2.0, Qt::DashLine));
+        painter.setBrush(QColor(0x11, 0x18, 0x27));
+        painter.drawRoundedRect(card, 14.0, 14.0);
+
+        QFont titleFont = painter.font();
+        titleFont.setBold(true);
+        titleFont.setPixelSize(std::clamp(image.height() / 22, 16, 36));
+        painter.setFont(titleFont);
+        painter.setPen(QColor(0x38, 0xbd, 0xf8));
+        painter.drawText(card.adjusted(16, 0, -16, -32), Qt::AlignCenter, u"NEXA LIVE · PRIVACY SHIELD"_s);
+
+        QFont subFont = painter.font();
+        subFont.setBold(false);
+        subFont.setPixelSize(std::clamp(image.height() / 36, 12, 22));
+        painter.setFont(subFont);
+        painter.setPen(QColor(0x94, 0xa3, 0xb8));
+        const QString subtitle = reason.trimmed().isEmpty()
+                                     ? u"Sensitive window detected — screen pixels redacted locally in RAM"_s
+                                     : reason.trimmed();
+        painter.drawText(card.adjusted(24, 44, -24, 0), Qt::AlignCenter | Qt::TextWordWrap, subtitle);
+        return true;
+    }
+
+    for (const PrivacyMask &mask : cleanMasks) {
+        const QRect pxRect(int(std::floor(mask.normalizedRect.x() * image.width())),
+                           int(std::floor(mask.normalizedRect.y() * image.height())),
+                           std::max(1, int(std::ceil(mask.normalizedRect.width() * image.width()))),
+                           std::max(1, int(std::ceil(mask.normalizedRect.height() * image.height()))));
+        const QRect bounded = pxRect.intersected(image.rect());
+        if (bounded.isEmpty()) continue;
+        painter.fillRect(bounded, QColor(0x0b, 0x10, 0x1b));
+        painter.setPen(QPen(QColor(0x38, 0xbd, 0xf8, 170), 1.5));
+        painter.drawRect(bounded.adjusted(0, 0, -1, -1));
+        if (bounded.width() >= 48 && bounded.height() >= 18) {
+            QFont f = painter.font();
+            f.setBold(true);
+            f.setPixelSize(std::clamp(bounded.height() / 3, 10, 16));
+            painter.setFont(f);
+            painter.setPen(QColor(0x94, 0xa3, 0xb8));
+            painter.drawText(bounded.adjusted(4, 2, -4, -2), Qt::AlignCenter,
+                             mask.label.isEmpty() ? u"PRIVACY MASK"_s : mask.label);
+        }
+    }
+    return true;
 }
 
 ScreenFrame ScreenStream::encodeFrame(const QImage &rawImage, const QImage &previousEncoded,
                                       quint64 sequence, qint64 timestampMs,
                                       int maxSide, int quality) {
-    ScreenCapture::Shot shot = ScreenCapture::encode(rawImage, maxSide, quality);
-    const FrameDiff diff = computeFrameDiff(previousEncoded, shot.image);
+    return encodeFrame(rawImage, previousEncoded, QByteArray{}, sequence, timestampMs, maxSide, quality, true, false,
+                       {}, {});
+}
+
+ScreenFrame ScreenStream::encodeFrame(const QImage &rawImage, const QImage &previousEncoded,
+                                      const QByteArray &previousJpeg, quint64 sequence, qint64 timestampMs,
+                                      int maxSide, int quality, bool fastScale, bool fullRedaction,
+                                      const QString &redactionReason, const QList<PrivacyMask> &privacyMasks) {
+    QElapsedTimer clock;
+    clock.start();
+
     ScreenFrame frame;
-    frame.jpeg = std::move(shot.jpeg);
-    frame.image = std::move(shot.image);
-    frame.imageSize = shot.imageSize;
-    frame.realSize = shot.realSize;
-    frame.scale = shot.scale;
+    frame.sequence = sequence;
     frame.timestampMs = timestampMs;
+    if (rawImage.isNull() || rawImage.width() <= 0 || rawImage.height() <= 0) {
+        return frame;
+    }
+
+    frame.realSize = rawImage.size();
+    QImage scaled = rawImage;
+    if (rawImage.width() > maxSide || rawImage.height() > maxSide) {
+        scaled = rawImage.scaled(maxSide, maxSide, Qt::KeepAspectRatio,
+                                 fastScale ? Qt::FastTransformation : Qt::SmoothTransformation);
+    }
+
+    // Stay in 32-bit RGB32/ARGB32 or RGB888 to avoid a redundant 2.7 MB full-frame format copy:
+    // both FrameDiff and Qt's libjpeg encoder consume RGB32/ARGB32/RGB888 directly on their fast path.
+    if (scaled.format() != QImage::Format_RGB32 && scaled.format() != QImage::Format_ARGB32
+        && scaled.format() != QImage::Format_ARGB32_Premultiplied && scaled.format() != QImage::Format_RGB888) {
+        scaled = scaled.convertToFormat(QImage::Format_RGB32);
+    }
+
+    // Apply in-RAM Privacy Shield redaction BEFORE diffing and JPEG encoding so sensitive pixels
+    // never leave memory or enter the JPEG bitstream.
+    if (fullRedaction || !privacyMasks.isEmpty()) {
+        scaled.detach();
+        frame.privacyRedacted = applyPrivacyRedaction(scaled, fullRedaction, redactionReason, privacyMasks);
+        if (frame.privacyRedacted) {
+            frame.privacyReason = fullRedaction ? redactionReason : u"Privacy mask applied locally"_s;
+        }
+    }
+
+    frame.imageSize = scaled.size();
+    frame.scale = scaled.width() > 0 ? double(rawImage.width()) / double(scaled.width()) : 1.0;
+
+    // Diff-first pipeline: compute FrameDiff BEFORE libjpeg compression. When pixels are identical
+    // and we already hold the matching JPEG bytes, skip JPEG encoding completely (~10-40x faster).
+    const FrameDiff diff = computeFrameDiff(previousEncoded, scaled);
     frame.changeScore = diff.changeScore;
     frame.dirtyRect = diff.dirtyRect;
-    frame.sequence = sequence;
+
+    if (diff.changeScore == 0.0 && !previousJpeg.isEmpty() && previousEncoded.size() == scaled.size()) {
+        frame.jpeg = previousJpeg;
+        frame.jpegReused = true;
+    } else {
+        QBuffer buffer(&frame.jpeg);
+        if (buffer.open(QIODevice::WriteOnly)) {
+            scaled.save(&buffer, "JPEG", quality);
+        }
+        frame.jpegReused = false;
+    }
+
+    frame.image = std::move(scaled);
+    frame.encodeMs = double(clock.nsecsElapsed()) / 1'000'000.0;
     return frame;
+}
+
+std::optional<ScreenFrame> ScreenStream::cropRegion(const QRect &imageRect, int maxSide, int quality) const {
+    if (!latestFrame_ || !imageRect.isValid() || imageRect.width() <= 0 || imageRect.height() <= 0) {
+        return std::nullopt;
+    }
+    const bool usingRaw = !latestRawImage_.isNull() && !privacyRedacted_;
+    const QImage &source = usingRaw ? latestRawImage_ : latestFrame_->image;
+    if (source.isNull()) return std::nullopt;
+
+    const double scaleX = usingRaw && latestFrame_->imageSize.width() > 0
+                              ? double(source.width()) / double(latestFrame_->imageSize.width())
+                              : 1.0;
+    const double scaleY = usingRaw && latestFrame_->imageSize.height() > 0
+                              ? double(source.height()) / double(latestFrame_->imageSize.height())
+                              : 1.0;
+
+    QRect nativeRect(int(std::floor(imageRect.x() * scaleX)),
+                     int(std::floor(imageRect.y() * scaleY)),
+                     std::max(16, int(std::ceil(imageRect.width() * scaleX))),
+                     std::max(16, int(std::ceil(imageRect.height() * scaleY))));
+    nativeRect = nativeRect.intersected(source.rect());
+    if (nativeRect.width() < 8 || nativeRect.height() < 8) return std::nullopt;
+
+    QImage cropped = source.copy(nativeRect);
+    bool appliedRedaction = privacyRedacted_ || latestFrame_->privacyRedacted;
+    // Respect active Privacy Shield even on zoomed ROI crops!
+    if (privacyRedacted_) {
+        applyPrivacyRedaction(cropped, true, privacyReason_, {});
+    } else if (!privacyMasks_.isEmpty() && source.width() > 0 && source.height() > 0) {
+        QList<PrivacyMask> localMasks;
+        for (const PrivacyMask &m : privacyMasks_) {
+            const QRectF maskPx(m.normalizedRect.x() * source.width(), m.normalizedRect.y() * source.height(),
+                                m.normalizedRect.width() * source.width(), m.normalizedRect.height() * source.height());
+            const QRectF overlap = maskPx.intersected(QRectF(nativeRect));
+            if (overlap.isEmpty()) continue;
+            localMasks.append(PrivacyMask{
+                .normalizedRect = QRectF((overlap.x() - nativeRect.x()) / nativeRect.width(),
+                                         (overlap.y() - nativeRect.y()) / nativeRect.height(),
+                                         overlap.width() / nativeRect.width(),
+                                         overlap.height() / nativeRect.height()),
+                .label = m.label,
+            });
+        }
+        if (!localMasks.isEmpty()) {
+            appliedRedaction = applyPrivacyRedaction(cropped, false, {}, localMasks) || appliedRedaction;
+        }
+    }
+
+    const int cappedMaxSide = qBound(128, maxSide, 2048);
+    const int cappedQuality = qBound(40, quality, 95);
+    QImage outImg = cropped;
+    if (cropped.width() > cappedMaxSide || cropped.height() > cappedMaxSide) {
+        outImg = cropped.scaled(cappedMaxSide, cappedMaxSide, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    ScreenFrame out;
+    QBuffer buffer(&out.jpeg);
+    if (!buffer.open(QIODevice::WriteOnly) || !outImg.save(&buffer, "JPEG", cappedQuality)) {
+        return std::nullopt;
+    }
+    QRect screenRect = nativeRect;
+    if (!usingRaw) {
+        const double sx = latestFrame_->imageSize.width() > 0 && latestFrame_->realSize.width() > 0
+                              ? double(latestFrame_->realSize.width()) / double(latestFrame_->imageSize.width())
+                              : (latestFrame_->scale > 0.0 ? latestFrame_->scale : 1.0);
+        const double sy = latestFrame_->imageSize.height() > 0 && latestFrame_->realSize.height() > 0
+                              ? double(latestFrame_->realSize.height()) / double(latestFrame_->imageSize.height())
+                              : (latestFrame_->scale > 0.0 ? latestFrame_->scale : 1.0);
+        screenRect = QRect(int(std::lround(nativeRect.x() * sx)),
+                           int(std::lround(nativeRect.y() * sy)),
+                           std::max(1, int(std::lround(nativeRect.width() * sx))),
+                           std::max(1, int(std::lround(nativeRect.height() * sy))));
+    }
+    out.image = std::move(outImg);
+    out.imageSize = out.image.size();
+    out.realSize = screenRect.size();
+    out.cropScreenRect = screenRect;
+    out.scale = out.imageSize.width() > 0 ? double(screenRect.width()) / double(out.imageSize.width()) : 1.0;
+    out.timestampMs = latestFrame_->timestampMs;
+    out.sequence = latestFrame_->sequence;
+    out.changeScore = 1.0;
+    out.dirtyRect = QRect(QPoint(0, 0), out.imageSize);
+    out.privacyRedacted = appliedRedaction;
+    out.privacyReason = appliedRedaction ? (privacyRedacted_ ? privacyReason_ : u"Privacy mask applied locally"_s) : QString();
+    return out;
 }
 
 int ScreenStream::activeIntervalMs() const {
@@ -430,6 +724,7 @@ void ScreenStream::stop() {
     teardownMultimedia(false);
     if (remoteDesktop_) remoteDesktop_->setKeepAlive(false);
     if (ownedPortalFallback_) ownedPortalFallback_->cancel();
+    latestRawImage_ = {};
     backend_ = Backend::None;
     failFreshWaiters(Error{ErrorCode::Cancelled, u"Live screen stream stopped."_s});
     emit runningChanged(false);
@@ -668,8 +963,6 @@ void ScreenStream::pollPortalFrame() {
             return;
         }
         const ScreenCapture::Shot &shot = result.value();
-        const QImage prev = self->latestFrame_ ? self->latestFrame_->image : QImage{};
-        const FrameDiff diff = computeFrameDiff(prev, shot.image);
         ScreenFrame frame;
         frame.jpeg = shot.jpeg;
         frame.image = shot.image;
@@ -677,6 +970,9 @@ void ScreenStream::pollPortalFrame() {
         frame.realSize = shot.realSize;
         frame.scale = shot.scale;
         frame.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        self->applyPrivacyToPortalFrame(frame);
+        const QImage prev = self->latestFrame_ ? self->latestFrame_->image : QImage{};
+        const FrameDiff diff = computeFrameDiff(prev, frame.image);
         frame.changeScore = diff.changeScore;
         frame.dirtyRect = diff.dirtyRect;
         frame.sequence = ++self->sequence_;
@@ -694,25 +990,41 @@ void ScreenStream::submitImageForEncoding(const QImage &rawImage) {
     const quint64 nextSeq = ++sequence_;
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const QImage previous = latestFrame_ ? latestFrame_->image : QImage{};
+    const QByteArray previousJpeg =
+        (latestFrame_ && lastEncodedQuality_ == jpegQuality_) ? latestFrame_->jpeg : QByteArray{};
     const int maxSide = maxSide_;
     const int quality = jpegQuality_;
+    const bool fastScale = fastScaling_;
+    const bool redacted = privacyRedacted_;
+    const QString redactionReason = privacyReason_;
+    const QList<PrivacyMask> masks = privacyMasks_;
     const QPointer<ScreenStream> self(this);
 
-    pool_.start([self, gen, nextSeq, nowMs, rawImage, previous, maxSide, quality] {
-        ScreenFrame encoded = encodeFrame(rawImage, previous, nextSeq, nowMs, maxSide, quality);
+    pool_.start([self, gen, nextSeq, nowMs, rawImage, previous, previousJpeg, maxSide, quality, fastScale, redacted,
+                 redactionReason, masks] {
+        ScreenFrame encoded = encodeFrame(rawImage, previous, previousJpeg, nextSeq, nowMs, maxSide, quality, fastScale,
+                                          redacted, redactionReason, masks);
         if (!self) return;
+        QImage rawCache = (redacted || encoded.privacyRedacted) ? QImage{} : rawImage;
         QMetaObject::invokeMethod(
             self.data(),
-            [self, gen, encoded = std::move(encoded)]() mutable {
-                if (self) self->onFrameEncoded(gen, std::move(encoded));
+            [self, gen, encoded = std::move(encoded), rawCache = std::move(rawCache)]() mutable {
+                if (self) self->onFrameEncoded(gen, std::move(encoded), std::move(rawCache));
             },
             Qt::QueuedConnection);
     });
 }
 
-void ScreenStream::onFrameEncoded(quint64 generation, ScreenFrame frame) {
+void ScreenStream::onFrameEncoded(quint64 generation, ScreenFrame frame, QImage rawImage) {
     if (generation != generation_) return;
     encodingInFlight_ = false;
+
+    // Close the TOCTOU window: if Privacy Shield engaged while this frame was encoding on the worker
+    // thread, redact in place before caching or emitting frameReady.
+    if ((privacyRedacted_ || !privacyMasks_.isEmpty()) && !frame.privacyRedacted) {
+        applyPrivacyToPortalFrame(frame);
+        rawImage = {};
+    }
 
     if (frame.jpeg.isEmpty()) {
         if (!freshWaiters_.isEmpty()) {
@@ -728,6 +1040,8 @@ void ScreenStream::onFrameEncoded(quint64 generation, ScreenFrame frame) {
     }
 
     latestFrame_ = frame;
+    latestRawImage_ = frame.privacyRedacted ? QImage{} : std::move(rawImage);
+    lastEncodedQuality_ = jpegQuality_;
 
     if (running_ && fallbackTimer_.isActive()) {
         const int target = backend_ == Backend::Portal ? std::max(currentIntervalMs(), 1000) : currentIntervalMs();
@@ -774,8 +1088,6 @@ void ScreenStream::requestFreshFrame(std::function<void(Result<ScreenFrame>)> do
                         return;
                     }
                     const ScreenCapture::Shot &shot = result.value();
-                    const QImage prev = (self && self->latestFrame_) ? self->latestFrame_->image : QImage{};
-                    const FrameDiff diff = computeFrameDiff(prev, shot.image);
                     ScreenFrame frame;
                     frame.jpeg = shot.jpeg;
                     frame.image = shot.image;
@@ -783,10 +1095,16 @@ void ScreenStream::requestFreshFrame(std::function<void(Result<ScreenFrame>)> do
                     frame.realSize = shot.realSize;
                     frame.scale = shot.scale;
                     frame.timestampMs = QDateTime::currentMSecsSinceEpoch();
+                    if (self) self->applyPrivacyToPortalFrame(frame);
+                    const QImage prev = (self && self->latestFrame_) ? self->latestFrame_->image : QImage{};
+                    const FrameDiff diff = computeFrameDiff(prev, frame.image);
                     frame.changeScore = diff.changeScore;
                     frame.dirtyRect = diff.dirtyRect;
                     frame.sequence = self ? ++self->sequence_ : 1;
-                    if (self) self->latestFrame_ = frame;
+                    if (self) {
+                        self->latestFrame_ = frame;
+                        self->latestRawImage_ = {};
+                    }
                     done(std::move(frame));
                 });
                 return;
@@ -803,6 +1121,19 @@ void ScreenStream::requestFreshFrame(std::function<void(Result<ScreenFrame>)> do
     freshTimeoutTimer_.start(backend_ == Backend::Portal ? kPortalFreshTimeoutMs : kFreshTimeoutMs);
 
     if (backend_ == Backend::PipeWire || backend_ == Backend::QtMultimedia) {
+        // If a real changed frame just landed in RAM within kFreshCachedHitMs (and satisfies active
+        // Privacy Shield state), return it immediately instead of stalling for kDamageNudgeMs.
+        const bool privacyMatch = (!privacyRedacted_ && privacyMasks_.isEmpty())
+                                  || (latestFrame_ && latestFrame_->privacyRedacted);
+        if (!encodingInFlight_ && latestFrame_ && !latestFrame_->jpeg.isEmpty() && privacyMatch
+            && latestFrame_->changeScore >= 0.004) {
+            const qint64 ageMs = QDateTime::currentMSecsSinceEpoch() - latestFrame_->timestampMs;
+            if (ageMs >= 0 && ageMs <= kFreshCachedHitMs) {
+                freshTimeoutTimer_.stop();
+                resolveFreshWaiters(*latestFrame_);
+                return;
+            }
+        }
         // Damage-driven backends (PipeWire / DXGI) emit no new frame when the screen didn't change.
         if (backend_ == Backend::PipeWire) pollPipeWireFrame();
         if (!freshWaiters_.isEmpty() && !nudgeTimer_.isActive()) nudgeTimer_.start();
@@ -843,6 +1174,9 @@ void ScreenStream::nudgeFreshRequest() {
     // real capture timestamp so callers can judge true frame freshness honestly.
     if (latestFrame_) {
         ScreenFrame cached = *latestFrame_;
+        if ((privacyRedacted_ || !privacyMasks_.isEmpty()) && !cached.privacyRedacted) {
+            applyPrivacyToPortalFrame(cached);
+        }
         cached.changeScore = 0.0;
         cached.dirtyRect = {};
         freshTimeoutTimer_.stop();

@@ -28,6 +28,9 @@
 #include <QTimer>
 #include <QUrl>
 #include <QUuid>
+#ifdef Q_OS_ANDROID
+#include <QJniObject>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -207,6 +210,11 @@ QString AccountManager::deviceFingerprint(const QString &settingsPath) {
 }
 
 QString AccountManager::deviceName() {
+#ifdef Q_OS_ANDROID
+    const QString model =
+        QJniObject::getStaticObjectField<jstring>("android/os/Build", "MODEL").toString().trimmed();
+    if (!model.isEmpty()) return model;
+#endif
     const QString host = QHostInfo::localHostName().trimmed();
     return host.isEmpty() ? QSysInfo::prettyProductName() : host;
 }
@@ -669,6 +677,14 @@ bool AccountManager::deriveFromToken(QString *plan, Entitlements *features) cons
 
 bool AccountManager::isPaidPlan(const QString &plan) {
     return plan == u"pro"_s || plan == u"team"_s;
+}
+
+bool AccountManager::hasFreshLicenseToken(int minRemainingSecs) const {
+    if (licenseToken_.isEmpty()) return false;
+    licensetoken::Claims c;
+    if (!licensetoken::verify(licenseToken_, &c)) return false;
+    if (c.device != fingerprint()) return false;
+    return c.expiresAt > QDateTime::currentDateTimeUtc().addSecs(std::max(0, minRemainingSecs));
 }
 
 bool AccountManager::liveTokenGrantsPaid() const {

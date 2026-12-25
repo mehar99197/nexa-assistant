@@ -2,7 +2,7 @@
 
 > Living document: the approved plan plus a **Status** section. Update the status table at the end of every milestone.
 
-## Status (updated 2026-12-19, 1.7.0 cross-platform Nexa Live across Linux, Windows x64, and Android)
+## Status (updated 2026-12-25, 2.0.0 Nexa Live 2.0, Assistant 2.0, and Android Pro Nexa AI Live across Linux, Windows x64, and Android)
 
 | Milestone | State |
 |---|---|

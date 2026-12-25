@@ -20,6 +20,11 @@ const QString kToken = QStringLiteral("nexa/token");
 const QString kFingerprint = QStringLiteral("nexa/fingerprint");
 const QString kName = QStringLiteral("nexa/name");
 const QString kRoutes = QStringLiteral("nexa/routes");
+const QString kLiveProvider = QStringLiteral("nexa/live/provider");
+const QString kNexaAiModel = QStringLiteral("nexa/live/nexaAiModel");
+const QString kNexaAiVoice = QStringLiteral("nexa/live/nexaAiVoice");
+const QString kDefaultNexaAiModel = QStringLiteral("nexa-fast");
+const QString kDefaultNexaAiVoice = QStringLiteral("troy");
 const QString kGeminiApiKey = QStringLiteral("nexa/live/geminiApiKey");
 const QString kGeminiModel = QStringLiteral("nexa/live/geminiModel");
 const QString kGeminiVoice = QStringLiteral("nexa/live/geminiVoice");
@@ -89,6 +94,43 @@ void PhoneSettings::setDeviceName(const QString &name) {
 
 void PhoneSettings::forgetToken() {
     settings_.remove(kToken);
+    settings_.sync();
+}
+
+PhoneLiveProvider PhoneSettings::liveProvider() const {
+    const QString val = settings_.value(kLiveProvider).toString().trimmed().toLower();
+    if (val == u"nexa-ai"_s) return PhoneLiveProvider::NexaAi;
+    if (val == u"gemini-live"_s) return PhoneLiveProvider::GeminiLive;
+    return PhoneLiveProvider::Auto;
+}
+
+void PhoneSettings::setLiveProvider(PhoneLiveProvider provider) {
+    QString val = u"auto"_s;
+    if (provider == PhoneLiveProvider::NexaAi) val = u"nexa-ai"_s;
+    else if (provider == PhoneLiveProvider::GeminiLive) val = u"gemini-live"_s;
+    settings_.setValue(kLiveProvider, val);
+    settings_.sync();
+}
+
+QString PhoneSettings::nexaAiModel() const {
+    const QString val = settings_.value(kNexaAiModel).toString().trimmed();
+    return val.isEmpty() ? kDefaultNexaAiModel : val;
+}
+
+void PhoneSettings::setNexaAiModel(const QString &model) {
+    const QString cleaned = model.trimmed();
+    settings_.setValue(kNexaAiModel, cleaned.isEmpty() ? kDefaultNexaAiModel : cleaned);
+    settings_.sync();
+}
+
+QString PhoneSettings::nexaAiVoice() const {
+    const QString val = settings_.value(kNexaAiVoice).toString().trimmed();
+    return val.isEmpty() ? kDefaultNexaAiVoice : val;
+}
+
+void PhoneSettings::setNexaAiVoice(const QString &voice) {
+    const QString cleaned = voice.trimmed();
+    settings_.setValue(kNexaAiVoice, cleaned.isEmpty() ? kDefaultNexaAiVoice : cleaned);
     settings_.sync();
 }
 

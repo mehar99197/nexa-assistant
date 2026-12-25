@@ -206,6 +206,21 @@ QJsonObject GeminiLiveProtocol::buildSetupMessage(const LiveSessionConfig &confi
     if (config.requestAudioOutput) {
         setup.insert(u"outputAudioTranscription"_s, QJsonObject{});
     }
+    if (config.lowLatencyVad) {
+        setup.insert(
+            u"realtimeInputConfig"_s,
+            QJsonObject{
+                {u"automaticActivityDetection"_s,
+                 QJsonObject{
+                     {u"disabled"_s, false},
+                     {u"startOfSpeechSensitivity"_s, u"START_SENSITIVITY_HIGH"_s},
+                     {u"endOfSpeechSensitivity"_s, u"END_SENSITIVITY_HIGH"_s},
+                     {u"prefixPaddingMs"_s, 100},
+                     {u"silenceDurationMs"_s, 400},
+                 }},
+                {u"activityHandling"_s, u"START_OF_ACTIVITY_INTERRUPTS"_s},
+            });
+    }
 
     return QJsonObject{{u"setup"_s, setup}};
 }

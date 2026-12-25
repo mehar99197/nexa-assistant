@@ -34,6 +34,7 @@ protected:
 
 private:
     void refreshHeader();
+    void refreshChecklist();
     void send();
 
     MissionControl *mission_;
@@ -43,6 +44,7 @@ private:
     QLabel *title_;
     QPushButton *pause_;
     QPushButton *stop_;
+    QLabel *checklistLabel_{nullptr};
     ChatView *chat_;
     QPlainTextEdit *input_;
     QPushButton *send_;

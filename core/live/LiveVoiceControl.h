@@ -14,6 +14,8 @@ enum class VoiceControlKind {
     StopEverything,  // Emergency halt of all tasks & actions
     Pause,           // Pause active task / Live run
     Resume,          // Resume paused task / Live run
+    HideScreen,      // Blind screen vision temporarily while keeping Live voice/text active
+    ShowScreen,      // Restore Live screen vision after hiding it
     PreemptAndRun,   // Cancel the active task right now and immediately execute `newCommand`
 };
 

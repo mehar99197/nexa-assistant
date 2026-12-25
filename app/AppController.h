@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Result.h"
+#include "core/agent/ActiveWindowContext.h"
 #include "core/agent/AppContext.h"
 #include "core/agent/Attachments.h"
 #include "core/agent/Conversation.h"
@@ -9,6 +10,8 @@
 #include "core/intent/IIntentHandler.h"
 #include "core/mission/HardcoreMode.h"
 #include "core/mission/MissionControl.h"
+#include "core/proactive/ProactiveEngine.h"
+#include "core/session/SessionStore.h"
 #include "core/tools/ToolExecutor.h"
 #include "ui/NexaCoreSpec.h"
 
@@ -67,6 +70,9 @@ struct AppServices {
     std::function<void(std::function<void(bool)> done)> ensureBrowserReady;
     IInputLock *inputLock{nullptr};     // hardcore mode's lock on the laptop's keyboard and mouse (the root helper)
     AccountManager *account{nullptr};   // licence/account entitlements + managed Nexa AI runtime token
+    SessionStore *sessions{nullptr};    // persistent searchable multi-chat sessions
+    ProactiveEngine *proactive{nullptr};// timers, persistent reminders, cron/daily routines, background watchers
+    std::function<ActiveWindowInfo()> activeWindow; // foreground desktop window (AT-SPI/Win32 filtered via PrivacyShield)
 };
 
 // Mediator between the GUI, voice and core. Every request is a task on the mission board (MissionControl, which it
@@ -111,8 +117,11 @@ public:
     // shows their names; a request with files always goes to the model (no fast path), and may have no words.
     quint64 submit(const QString &text, const QString &source = QStringLiteral("gui"),
                    const QList<PreparedAttachment> &attachments = {});
-    // A Nexa Live turn (Universal engine): bypasses blind fast-path hijacks, attaches the live screen
-    // frame directly on turn 1, uses a fast sliding-window conversation, and targets AgentRole::Screen.
+    // True when `text` qualifies for the zero-AI local C++ fast path in Live Mode (safe local
+    // volume/media/app/memory commands when low-latency mode is on and not in Guide mode).
+    bool canRunLiveFastPath(const QString &text) const;
+    // A Nexa Live turn (Universal engine): executes eligible local OS commands in <5 ms via the
+    // C++ fast path, or attaches the live screen frame directly on turn 1 for AgentRole::Screen.
     quint64 submitLive(const QString &text, const QString &source, const QList<ImageAttachment> &liveFrames,
                        const QString &frameContext = {});
     void resetLiveConversation();
@@ -165,6 +174,7 @@ public:
     // The app Nexa opened last for the user, if it still counts as in front (AppContext).
     QString appContextName() const;
     QString appContextHint() const;
+    ActiveWindowInfo activeWindowInfo() const;
     void cancel();                                  // the reply in view and its speech
     void cancelReply();                             // the reply in view only (its task stops)
     void lowerMicrophone();                         // "Lower it": step the input volume down until nothing clips
@@ -172,6 +182,14 @@ public:
     void setWakeWordForced(bool on);
     void panic();                                   // everything: replies, tools, child processes, voice
     void newConversation();
+    SessionStore *sessions() const { return services_.sessions; }
+    ProactiveEngine *proactive() const { return services_.proactive; }
+    Result<ChatSession> switchSession(const QString &idOrQuery);
+    Result<ChatSession> renameSession(const QString &id, const QString &newTitle);
+    Result<ChatSession> pinSession(const QString &id, bool pinned);
+    Result<void> deleteSession(const QString &id);
+    void importQuickAssistTurn(const QString &prompt, const QString &answer);
+    quint64 submitProactive(const QString &prompt, const QString &label = {});
     bool isBusy() const;                            // a task runs, waits for a slot or for its sub-task
     bool isReplying() const { return replying_; }   // the reply in view is still being written
     QString lastHeard() const { return lastHeard_; }    // the last spoken request
@@ -198,6 +216,7 @@ public:
     QString describeChoice(const ModelChoice &choice) override;
     QList<ProviderFacts> providerFacts() override;
     QString systemPrompt(const QString &source, AgentRole role) override;
+    QString systemPromptForRequest(const QString &source, AgentRole role, const QString &requestText) override;
     int maxSteps() override;
     bool autoContinue() override;
     int maxContinuations() override;
@@ -244,6 +263,10 @@ signals:
     void accountRequired(const QString &message);   // active provider requires Nexa account / Pro-Team licence
     // The app the user is in changed: its name and a one-line hint, both empty when there is none.
     void appContextChanged(const QString &name, const QString &hint);
+    void sessionRestored(const nexa::ChatSession &session);
+    void sessionListRequested();
+    void quickAssistRequested();
+    void proactiveAlertTriggered(const nexa::ProactiveAlert &alert);
 
 private:
     bool handlesControl(const IntentMatch &match) const;
@@ -263,6 +286,8 @@ private:
     void onTaskAdded(quint64 id);
     void onTaskFinished(quint64 id, FinishReason reason, bool empty);
     void onTaskFailed(quint64 id, const Error &error);
+    void onProactiveAlert(const ProactiveAlert &alert);
+    void clearPendingSessionReply();
     void showBacklog();
     bool isRunning(quint64 id) const;               // the task still runs or waits
     void setReplying(bool replying);
@@ -292,7 +317,7 @@ private:
     void setOffline(bool offline, const QString &reason = {});
     ProviderConfig runtimeProvider(const ProviderConfig &provider) const;
     ProviderConfig *activeProviderConfig();
-    QString basePrompt(const QString &source = QString()) const;     // the request's source shapes it
+    QString basePrompt(const QString &source = QString(), const QString &requestText = QString()) const;
     QString browserParagraph() const;                                 // empty while there are no browser tools
     QString describe(const Error &error) const;
 
@@ -335,6 +360,11 @@ private:
     QByteArray lastVoiceKey_;           // hash of effective voice config + speech providers; avoids mid-speech rebuilds
     bool pendingVoiceTokenRefresh_{false};
     QTimer contextExpiry_;              // the window hears when the app in front is forgotten
+    QString pendingSessionRoute_;
+    QString pendingSessionVia_;
+    QString pendingSessionText_;
+    QList<SessionStep> pendingSessionSteps_;
+    mutable QString activeRequestQuery_; // latest user prompt text for per-request BM25 memory ranking
 };
 
 } // namespace nexa

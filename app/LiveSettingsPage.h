@@ -7,6 +7,7 @@
 class QCheckBox;
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QSpinBox;
 
 namespace nexa {
@@ -24,8 +25,9 @@ public:
     LiveConfig collect() const;
     void store(LiveConfig &config) const;
 
-    // Optional live-status hint for SettingsDialog showing whether Auto will select Gemini Live.
+    // Optional live-status hint for SettingsDialog showing which native realtime engines are ready.
     void setGeminiKeyDetected(bool detected);
+    void setRealtimeKeysDetected(bool hasGemini, bool hasOpenAi);
 
 private:
     void buildUi();
@@ -35,6 +37,8 @@ private:
     QLabel *geminiDetectNote_{nullptr};
     QComboBox *geminiModel_{nullptr};
     QComboBox *geminiVoice_{nullptr};
+    QComboBox *openaiModel_{nullptr};
+    QComboBox *openaiVoice_{nullptr};
     QCheckBox *useNexaVoice_{nullptr};
 
     QComboBox *defaultMode_{nullptr};
@@ -42,7 +46,10 @@ private:
     QSpinBox *maxFps_{nullptr};
     QCheckBox *watchBorderGlow_{nullptr};
     QCheckBox *parkUserCursor_{nullptr};
+    QCheckBox *lowLatencyMode_{nullptr};
 
+    QCheckBox *privacyShield_{nullptr};
+    QLineEdit *privacyBlockedApps_{nullptr};
     QCheckBox *smartSafeguards_{nullptr};
     QCheckBox *mouseTakeover_{nullptr};
     QSpinBox *mouseTakeoverPx_{nullptr};

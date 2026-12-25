@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(Nexa
-    VERSION 1.7.0
+    VERSION 2.0.0
     DESCRIPTION "Nexa — Cross-platform AI assistant with Nexa Live (C++20, Qt 6 Widgets)"
     LANGUAGES CXX)
 

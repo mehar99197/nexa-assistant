@@ -21,11 +21,12 @@ namespace {
 #ifdef Q_OS_ANDROID
 constexpr int kPumpIntervalMs = 25;         // 40 Hz coarse wakeups keep Android UI thread responsive
 constexpr int kBufferMs = 180;              // absorb AAudio / OpenSL jitter without underrun churn
-#else
-constexpr int kPumpIntervalMs = 10;
-constexpr int kBufferMs = 80;               // low-latency push buffer for live speech + fast barge-in
-#endif
 constexpr int kDrainGraceMs = 180;          // absorb brief WebSocket jitter without flickering stopped()
+#else
+constexpr int kPumpIntervalMs = 8;
+constexpr int kBufferMs = 40;               // ultra-low-latency push buffer for live speech + instant barge-in
+constexpr int kDrainGraceMs = 140;          // absorb brief WebSocket jitter while finishing turns crisply
+#endif
 constexpr int kReleaseAfterMs = 3'000;      // keep output device warm briefly between consecutive turns
 constexpr int kMaxQueuedMs = 30'000;        // safety cap on buffered audio
 

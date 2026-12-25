@@ -95,7 +95,7 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
     pair_->setDefault(true);
     layout->addWidget(pair_);
 
-    directLive_ = new QPushButton(tr("Nexa Live on this phone (Gemini Live)"), this);
+    directLive_ = new QPushButton(tr("Nexa Live on this phone"), this);
     directLive_->setObjectName(u"directLiveButton"_s);
     layout->addWidget(directLive_);
     layout->addStretch();

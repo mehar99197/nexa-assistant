@@ -118,6 +118,8 @@ struct AgentConfig {
     int maxToolRounds{200};
     bool autoContinue{true};
     int maxContinuations{3};
+    QStringList workspaceFolders;           // extra user-authorized folders for FileAccess coding tools
+    bool activeWindowAwareness{true};       // track foreground app + window title (filtered via PrivacyShield)
 
     QJsonObject toJson() const;
     static AgentConfig fromJson(const QJsonObject &json);
@@ -254,12 +256,14 @@ struct HelperConfig {
     bool operator==(const HelperConfig &) const = default;
 };
 
-// Settings → Live Mode (Nexa Live): hybrid real-time desktop co-pilot (Gemini Live API or active provider).
+// Settings → Live Mode (Nexa Live): hybrid real-time desktop co-pilot (Gemini Live, OpenAI Realtime, or active provider).
 struct LiveConfig {
-    QString engine{QStringLiteral("auto")};             // auto | gemini-live | active-provider
+    QString engine{QStringLiteral("auto")};             // auto | gemini-live | openai-realtime | active-provider
     QString geminiModel{QStringLiteral("gemini-2.5-flash-native-audio-preview-12-2025")};
     QString geminiVoice{QStringLiteral("Aoede")};       // Aoede | Puck | Charon | Kore | Fenrir
-    bool useNexaVoice{false};                           // route Gemini Live speech via Nexa TTS/ZipVoice
+    QString openaiRealtimeModel{QStringLiteral("gpt-realtime")};
+    QString openaiRealtimeVoice{QStringLiteral("alloy")}; // alloy | ash | ballad | coral | echo | sage | shimmer | verse
+    bool useNexaVoice{false};                           // route native realtime speech via Nexa TTS/ZipVoice
     bool smartSafeguards{true};                         // auto-run supervised GUI nav; confirm risky/irreversible
     bool mouseTakeover{true};                           // auto-pause on deliberate physical mouse movement
     int mouseTakeoverPx{48};                            // physical pixel distance threshold
@@ -268,6 +272,9 @@ struct LiveConfig {
     QString defaultMode{QStringLiteral("act")};         // act | guide
     QString actionSpeed{QStringLiteral("balanced")};    // deliberate | balanced | fast (Skydive decoupled speed)
     bool parkUserCursor{false};                         // opt-in: restore user's physical pointer after AI clicks (off keeps hover state intact)
+    bool privacyShield{true};                           // auto-redact password managers, incognito, banking, and custom blocked apps in RAM
+    QStringList privacyBlockedApps;                     // optional user-added sensitive app/window title keywords
+    bool lowLatencyMode{true};                          // diff-first zero-encode skip, fast scaling, snappy live VAD, and local C++ fast path
 
     QJsonObject toJson() const;
     static LiveConfig fromJson(const QJsonObject &json);

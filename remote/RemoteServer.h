@@ -103,6 +103,11 @@ public slots:
     void onLiveFrameReady(quint64 seq, int width, int height, int realWidth, int realHeight);
     void onLiveOverlayChanged(const QString &sceneJson);
     void onLiveReplySpeak(const QString &text);
+    // Cross-device continuity slots (Pillar 4): Chat Sessions, Mission Control tasks, and Proactive items/alerts.
+    void onSessionsChanged(bool includeTurns = false);
+    void onMissionChanged();
+    void onProactiveChanged();
+    void onProactiveAlert(const nexa::remote::RemoteProactiveAlert &alert);
 
 signals:
     void clientsChanged(int count);

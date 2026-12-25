@@ -500,3 +500,40 @@ TEST_CASE("GeminiLiveSession: adaptive video backpressure drops stale frames whi
     session.disconnectSession();
     REQUIRE(QTest::qWaitFor([&] { return session.status() == LiveSessionStatus::Disconnected; }, 3000));
 }
+
+TEST_CASE("GeminiLiveSession: clearScreenContext drops queued video frames immediately", "[live][gemini][privacy]") {
+    MockGeminiLiveServer server;
+    REQUIRE(server.listen());
+
+    GeminiLiveSession session;
+    session.setMaxVideoBacklogBytes(0);
+    QSignalSpy connectedSpy(&session, &ILiveSession::connected);
+
+    LiveSessionConfig cfg;
+    cfg.apiKey = u"AIzaSyPrivacyClearKey12345678"_s;
+    cfg.endpointUrl = server.url();
+    session.connectSession(cfg);
+    // Queue a pre-ready video frame while Connecting, then clear it before setupComplete.
+    session.sendVideoFrameJpeg(QByteArray("\xFF\xD8\xFF\xE0" "PRE", 7));
+    session.clearScreenContext();
+
+    REQUIRE(server.waitForMessageCount(1)); // setup
+    server.sendTextJson(QJsonObject{{u"setupComplete"_s, QJsonObject{}}});
+    REQUIRE(connectedSpy.wait(3000));
+    QTest::qWait(60);
+    CHECK(server.received().size() == 1);
+
+    // Backlogged frame while Ready is also dropped when clearScreenContext() is invoked.
+    // Queue two backlogged frames (B, C) to prove via droppedVideoFrames() >= 1 that backpressure held a frame.
+    session.sendVideoFrameJpeg(QByteArray(128 * 1024, 'A'));
+    session.sendVideoFrameJpeg(QByteArray(128 * 1024, 'B'));
+    session.sendVideoFrameJpeg(QByteArray(128 * 1024, 'C'));
+    CHECK(session.droppedVideoFrames() >= 1);
+    session.clearScreenContext();
+    REQUIRE(server.waitForMessageCount(2));
+    QTest::qWait(80);
+    CHECK(server.received().size() == 2); // Only frame A sent; queued frame C dropped!
+
+    session.disconnectSession();
+    REQUIRE(QTest::qWaitFor([&] { return session.status() == LiveSessionStatus::Disconnected; }, 3000));
+}

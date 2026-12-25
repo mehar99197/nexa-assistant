@@ -64,6 +64,32 @@ public:
         (void)transcript;
         return false;
     }
+
+    // Cross-device continuity (Pillar 4): Chat Sessions, Mission Control tasks, and Proactive items/alerts.
+    virtual bool supportsContinuitySync() const { return false; }
+    virtual remote::SessionsSnapshot sessionsSnapshot(bool includeTurns = true) const {
+        (void)includeTurns;
+        return {.includeTurns = false};
+    }
+    virtual void handleSessionAction(const QString &action, const QString &target, const QString &arg, bool allow) {
+        (void)action;
+        (void)target;
+        (void)arg;
+        (void)allow;
+    }
+    virtual remote::MissionSnapshot missionSnapshot() const { return {}; }
+    virtual void handleMissionAction(const QString &action, quint64 id, const QString &arg) {
+        (void)action;
+        (void)id;
+        (void)arg;
+    }
+    virtual QList<remote::RemoteProactiveItem> proactiveItems() const { return {}; }
+    virtual void handleProactiveAction(const QString &action, const QString &target, const QString &arg, bool allow) {
+        (void)action;
+        (void)target;
+        (void)arg;
+        (void)allow;
+    }
 };
 
 } // namespace nexa

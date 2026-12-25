@@ -50,6 +50,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QUrl>
 #include <QGroupBox>
 #include <QDesktopServices>
@@ -115,6 +116,14 @@ bool hasGeminiApiKey(const Config &config) {
     });
 }
 
+bool hasOpenAiApiKey(const Config &config) {
+    return std::any_of(config.providers.cbegin(), config.providers.cend(), [](const ProviderConfig &provider) {
+        if (provider.kind != kKindOpenAiCompatible || provider.apiKey.trimmed().isEmpty()) return false;
+        if (provider.id == u"openai"_s) return true;
+        return QUrl(provider.baseUrl).host().compare(u"api.openai.com"_s, Qt::CaseInsensitive) == 0;
+    });
+}
+
 } // namespace
 
 SettingsDialog::SettingsDialog(Config config, ProviderRegistry *registry, HttpClient *http, SystemStatus status,
@@ -133,7 +142,7 @@ SettingsDialog::SettingsDialog(Config config, ProviderRegistry *registry, HttpCl
     voicePage_ = buildVoiceTab();
     addPage(voicePage_, tr("Voice"));
     livePage_ = new LiveSettingsPage(config_.live, this);
-    livePage_->setGeminiKeyDetected(hasGeminiApiKey(config_));
+    livePage_->setRealtimeKeysDetected(hasGeminiApiKey(config_), hasOpenAiApiKey(config_));
     addPage(livePage_, tr("Live Mode"));
 #ifdef Q_OS_WIN
     addPage(buildHelperTab(), tr("Permissions"));
@@ -159,7 +168,7 @@ SettingsDialog::SettingsDialog(Config config, ProviderRegistry *registry, HttpCl
         if (tabs_->widget(index) == tabOf(providersPage_)) checkSignIn();
         if (livePage_ && tabs_->widget(index) == tabOf(livePage_)) {
             storeProvider();
-            livePage_->setGeminiKeyDetected(hasGeminiApiKey(config_));
+            livePage_->setRealtimeKeysDetected(hasGeminiApiKey(config_), hasOpenAiApiKey(config_));
         }
     });
 
@@ -357,6 +366,15 @@ void SettingsDialog::accept() {
     if (livePage_) livePage_->store(config_.live);
     memoryPage_->store(config_.memory);
     missionPage_->store(config_.mission, config_.agent);
+    if (activeWindowCheck_) config_.agent.activeWindowAwareness = activeWindowCheck_->isChecked();
+    if (workspaceFoldersEdit_) {
+        QStringList folders;
+        for (const QString &line : workspaceFoldersEdit_->toPlainText().split(u'\n')) {
+            const QString clean = line.trimmed();
+            if (!clean.isEmpty() && !folders.contains(clean)) folders.append(clean);
+        }
+        config_.agent.workspaceFolders = folders;
+    }
     skillsPage_->store(config_.skills);
     if (accountPage_) accountPage_->store(config_.localApi);
     // The memory's own file, not the config: what the page changed, applied to the memory as it is now.
@@ -2186,8 +2204,42 @@ QWidget *SettingsDialog::buildGeneralTab() {
     personaLayout->addLayout(personaRow);
     personaLayout->addWidget(personaNoteEdit_);
 
+    auto *workspaceGroup = new QGroupBox(tr("Workspace & active-window context"), page);
+    auto *workspaceLayout = new QVBoxLayout(workspaceGroup);
+    activeWindowCheck_ = new QCheckBox(
+        tr("Track the active foreground application & window title (filtered through Privacy Shield)"),
+        workspaceGroup);
+    activeWindowCheck_->setObjectName(u"activeWindowAwareness"_s);
+    activeWindowCheck_->setChecked(config_.agent.activeWindowAwareness);
+    workspaceLayout->addWidget(activeWindowCheck_);
+    auto *wsHeader = new QHBoxLayout;
+    auto *wsLabel = new QLabel(
+        tr("Additional workspace folders allowed for file & coding tools (~/ and /tmp are allowed automatically; "
+           "~/.ssh, ~/.gnupg and .env secrets remain protected):"),
+        workspaceGroup);
+    wsLabel->setWordWrap(true);
+    auto *addFolderBtn = new QPushButton(tr("Add folder…"), workspaceGroup);
+    addFolderBtn->setAutoDefault(false);
+    wsHeader->addWidget(wsLabel, 1);
+    wsHeader->addWidget(addFolderBtn);
+    workspaceLayout->addLayout(wsHeader);
+    workspaceFoldersEdit_ = new QPlainTextEdit(workspaceGroup);
+    workspaceFoldersEdit_->setObjectName(u"workspaceFolders"_s);
+    workspaceFoldersEdit_->setPlaceholderText(tr("One folder path per line (e.g. /mnt/projects or D:\\Work)"));
+    workspaceFoldersEdit_->setPlainText(config_.agent.workspaceFolders.join(u'\n'));
+    workspaceFoldersEdit_->setMaximumHeight(72);
+    workspaceLayout->addWidget(workspaceFoldersEdit_);
+    connect(addFolderBtn, &QPushButton::clicked, this, [this] {
+        const QString dir = QFileDialog::getExistingDirectory(this, tr("Add workspace folder"), QDir::homePath());
+        if (dir.trimmed().isEmpty()) return;
+        const QString existing = workspaceFoldersEdit_->toPlainText().trimmed();
+        workspaceFoldersEdit_->setPlainText(existing.isEmpty() ? dir : (existing + u'\n' + dir));
+    });
+
     auto *layout = new QVBoxLayout(page);
     layout->addWidget(personaGroup);
+    layout->addSpacing(6);
+    layout->addWidget(workspaceGroup);
     layout->addSpacing(6);
     layout->addWidget(new QLabel(tr("Design (%n, each its own arrangement and core):", nullptr, int(NexaDesigns::all().size())), page));
     layout->addWidget(designGallery_);

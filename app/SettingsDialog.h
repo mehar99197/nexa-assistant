@@ -255,6 +255,8 @@ private:
     QComboBox *personaCombo_{nullptr};
     QLineEdit *personaNoteEdit_{nullptr};
     QPlainTextEdit *systemPromptEdit_{nullptr};
+    QCheckBox *activeWindowCheck_{nullptr};
+    QPlainTextEdit *workspaceFoldersEdit_{nullptr};
     QListWidget *mcpList_{nullptr};
     QWidget *mcpForm_{nullptr};
     QLineEdit *mcpName_{nullptr};

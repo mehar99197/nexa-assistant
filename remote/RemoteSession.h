@@ -45,6 +45,9 @@ signals:
     void unlockRequested();
     void answered(quint64 id, bool allow);
     void liveActionRequested(const QString &action, const QString &arg, quint64 id, bool allow);
+    void sessionActionRequested(const QString &action, const QString &target, const QString &arg, bool allow);
+    void missionActionRequested(const QString &action, quint64 id, const QString &arg);
+    void proactiveActionRequested(const QString &action, const QString &target, const QString &arg, bool allow);
     void closed();
 
 private:

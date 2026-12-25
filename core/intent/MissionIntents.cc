@@ -10,7 +10,7 @@ namespace nexa {
 
 namespace {
 
-constexpr auto kCase = QRegularExpression::CaseInsensitiveOption;
+constexpr auto kCase = QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption;
 
 QRegularExpressionMatch whole(const QString &pattern, const QString &text) {
     thread_local QHash<QString, QRegularExpression> cache;
@@ -21,6 +21,12 @@ QRegularExpressionMatch whole(const QString &pattern, const QString &text) {
         it = cache.insert(pattern, std::move(re));
     }
     return it.value().match(text);
+}
+
+QString normalizeRaw(QString raw) {
+    raw = raw.toLower().simplified();
+    while (!raw.isEmpty() && QStringView(u".!?۔؟").contains(raw.back())) raw.chop(1);
+    return raw.trimmed();
 }
 
 // Which task: "task two", "the browser task", "the code agent", "browser 01" → "2", "browser", "code", "browser 01".
@@ -59,13 +65,24 @@ std::optional<IntentMatch> TaskIntent::match(const IntentInput &input) const {
             return IntentMatch{.control = control, .target = targetOf(found)};
         }
     }
+    // Match polite follow-up dismissals ("no thanks", "nahi shukriya") against `input.raw` before `Deny`,
+    // because IntentRouter's trailingFiller strips "thanks"/"shukriya" from `input.normalized` leaving bare "no".
+    const QString rawNorm = normalizeRaw(input.raw);
+    if (whole(u"(?:no|nope|nah),?\\s+(?:thanks|thank you)|(?:nahi|nahin),?\\s+shukriya|نہیں[،,\\s]+شکریہ"_s, rawNorm)
+            .hasMatch()) {
+        return IntentMatch{.control = Control::EndConversation};
+    }
     if (whole(u"approve(?: it| that)?|yes|yeah|yes,? (?:do it|go ahead|please)|go ahead|allow it|"
-              "ok(?:ay)?,? do it|do it|confirm"_s,
+              u"ok(?:ay)?,? do it|do it|confirm|"
+              u"haan|ji haan|haan,? kar do|manzoor(?: hai)?|ijazat hai|"
+              u"ہاں|جی ہاں|ہاں کر دو|منظور(?: ہے)?|اجازت ہے"_s,
               text)
             .hasMatch()) {
         return IntentMatch{.control = Control::Approve};
     }
-    if (whole(u"deny(?: it| that)?|no|nope|no,? (?:don'?t|do not|stop)|don'?t(?: do (?:it|that))?|reject(?: it)?"_s, text)
+    if (whole(u"deny(?: it| that)?|no|nope|no,? (?:don'?t|do not|stop)|don'?t(?: do (?:it|that))?|reject(?: it)?|"
+              u"nahi|nahin|mat karo|mana karo|نہیں|مت کرو|منع کرو"_s,
+              text)
             .hasMatch()) {
         return IntentMatch{.control = Control::Deny};
     }
@@ -99,9 +116,13 @@ std::optional<IntentMatch> TaskIntent::match(const IntentInput &input) const {
         return IntentMatch{.control = Control::HardcoreOn};
     }
     if (whole(u"(?:(?:ok(?:ay)?|alright|thanks?|thank you),? )?(?:that'?s|that is) (?:all|it)(?: for(?: now)?)?|"
-              "go to sleep|stop listening|goodbye|bye(?: bye)?"_s,
+              u"nothing else(?:,? (?:thanks|thank you))?|all (?:good|set)|we(?:'re| are) done|"
+              u"go to sleep|stop listening|goodbye|bye(?: bye)?|"
+              u"bas(?:\\s+theek\\s+hai)?|aur\\s+kuch\\s+nahi(?:n)?|allah\\s+hafiz|khuda\\s+hafiz|so\\s+jao|sunna\\s+band\\s+karo|"
+              u"بس(?:\\s+ٹھیک\\s+ہے)?|اور\\s+کچھ\\s+نہیں|اللہ\\s+حافظ|خدا\\s+حافظ|سو\\s+جاؤ|سننا\\s+بند\\s+کرو"_s,
               text)
-            .hasMatch()) {
+            .hasMatch()
+        || whole(u"bas[,\\s]+shukriya|بس[،,\\s]+شکریہ"_s, rawNorm).hasMatch()) {
         return IntentMatch{.control = Control::EndConversation};
     }
     return std::nullopt;

@@ -8,9 +8,11 @@
 #include "Recorder.h"
 #include "SpeechPlayer.h"
 #include "core/Logging.h"
+#include "core/account/AccountManager.h"
 
 #include <QApplication>
 #include <QButtonGroup>
+#include <QDesktopServices>
 #include <QFontDatabase>
 #include <QFrame>
 #include <QGuiApplication>
@@ -72,13 +74,14 @@ QString phaseKeyFromEnum(LivePhase phase) {
 } // namespace
 
 PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder *recorder, SpeechPlayer *player,
-                         QWidget *parent)
+                         AccountManager *account, QWidget *parent)
     : QMainWindow(parent),
       settings_(settings),
       client_(client),
       recorder_(recorder),
       player_(player),
-      phoneLive_(std::make_unique<PhoneLiveController>(recorder, this)) {
+      account_(account),
+      phoneLive_(std::make_unique<PhoneLiveController>(recorder, account, this)) {
     setWindowTitle(tr("Nexa"));
     pages_ = new QStackedWidget(this);
     pair_ = new PairPage(pages_);
@@ -106,6 +109,25 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(chat_, &ChatPage::liveRequested, this, [this] { openPcLive({}); });
     connect(chat_, &ChatPage::liveGuideRequested, this, [this] { openPcLive(u"guide"_s); });
     connect(chat_, &ChatPage::directLiveRequested, this, [this] { openPhoneLive(true); });
+    connect(chat_, &ChatPage::phoneLiveSetupRequested, this, [this] { showPhoneLiveSetup(); });
+    connect(chat_, &ChatPage::sessionActionRequested, this,
+            [this](const QString &action, const QString &target, const QString &arg, bool allow) {
+                if (!client_->sendSessionAction(action, target, arg, allow)) {
+                    chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
+                }
+            });
+    connect(chat_, &ChatPage::missionActionRequested, this,
+            [this](const QString &action, quint64 id, const QString &arg) {
+                if (!client_->sendMissionAction(action, id, arg)) {
+                    chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
+                }
+            });
+    connect(chat_, &ChatPage::proactiveActionRequested, this,
+            [this](const QString &action, const QString &target, const QString &arg, bool allow) {
+                if (!client_->sendProactiveAction(action, target, arg, allow)) {
+                    chat_->addMessage(ChatPage::Kind::Error, tr("Not connected to Nexa."));
+                }
+            });
 
     // Nexa Live page wiring (handles both Paired PC Live and Direct Phone Gemini Live).
     connect(live_, &LivePage::backToChatRequested, this, [this] {
@@ -126,7 +148,7 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
             openPhoneLive(true);
         }
     });
-    connect(live_, &LivePage::setupRequested, this, &PhoneWindow::showPhoneLiveSetup);
+    connect(live_, &LivePage::setupRequested, this, [this] { showPhoneLiveSetup(); });
     connect(live_, &LivePage::exitRequested, this, [this] {
         if (live_->target() == LivePage::Target::PcLive) {
             if (pcLiveState_.active) {
@@ -153,7 +175,29 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     connect(live_, &LivePage::engineToggleRequested, this, [this] {
         if (live_->target() == LivePage::Target::PcLive) {
             client_->sendLiveAction(u"engine"_s);
+            return;
         }
+        const DirectLiveEngine current =
+            phoneLive_->isActive() ? phoneLive_->activeEngine() : resolvePhoneLiveEngine();
+        const DirectLiveEngine next =
+            (current == DirectLiveEngine::NexaAi) ? DirectLiveEngine::GeminiLive : DirectLiveEngine::NexaAi;
+        if (next == DirectLiveEngine::NexaAi) {
+            if (!phoneLive_->hasProEntitlement()) {
+                live_->setStatusNote(
+                    tr("Nexa AI requires a Pro or Team plan — tap ⚙ to sign in or activate a Pro licence."));
+                return;
+            }
+            settings_->setLiveProvider(PhoneLiveProvider::NexaAi);
+            phoneLive_->startNexaAi(settings_->nexaAiModel(), settings_->nexaAiVoice());
+        } else {
+            if (settings_->geminiApiKey().isEmpty()) {
+                live_->setStatusNote(tr("Add a Gemini API key in ⚙ Setup to switch to Gemini Live."));
+                return;
+            }
+            settings_->setLiveProvider(PhoneLiveProvider::GeminiLive);
+            phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
+        }
+        syncPhoneLiveView();
     });
     connect(live_, &LivePage::cameraToggleRequested, this, [this] {
         if (live_->target() == LivePage::Target::PhoneLive) {
@@ -161,7 +205,7 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         }
     });
     connect(live_, &LivePage::previewToggled, this, [this](bool on) {
-        if (on && live_->target() == LivePage::Target::PcLive && pcLiveState_.active) {
+        if (on && live_->target() == LivePage::Target::PcLive && pcLiveState_.active && !pcLiveState_.screenBlinded) {
             fetchPcLiveFrameNow();
         }
     });
@@ -213,6 +257,8 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
                 openPhoneLive(true);
             } else if (phoneLive_->isMicMuted()) {
                 phoneLive_->setMicMuted(false);
+            } else if (phoneLive_->isCapturingSpeech()) {
+                phoneLive_->flushSpeech();
             } else {
                 phoneLive_->interrupt();
             }
@@ -233,6 +279,46 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         if (live_->target() == LivePage::Target::PhoneLive) live_->setStatusNote(msg);
     });
 
+    if (account_) {
+        connect(account_, &AccountManager::entitlementChanged, this, [this] {
+            refreshAccountSetupUi();
+            if (live_->target() == LivePage::Target::PhoneLive) syncPhoneLiveView();
+        });
+        connect(account_, &AccountManager::statusChanged, this, &PhoneWindow::refreshAccountSetupUi);
+        connect(account_, &AccountManager::accountChanged, this, &PhoneWindow::refreshAccountSetupUi);
+        connect(account_, &AccountManager::featuresChanged, this, [this] {
+            refreshAccountSetupUi();
+            if (live_->target() == LivePage::Target::PhoneLive) syncPhoneLiveView();
+        });
+        connect(account_, &AccountManager::usageChanged, this, &PhoneWindow::refreshAccountSetupUi);
+        connect(account_, &AccountManager::signInCodeReady, this,
+                [this](const QString &code, const QString &url) {
+                    if (setupSignInCodeLabel_) {
+                        setupSignInCodeLabel_->setText(
+                            tr("Code: %1\nOpen %2 to approve sign-in.").arg(code, url));
+                        setupSignInCodeLabel_->show();
+                    }
+                    refreshAccountSetupUi();
+                });
+        connect(account_, &AccountManager::signInFinished, this, [this](bool ok, const QString &msg) {
+            if (!ok && setupSignInCodeLabel_) setupSignInCodeLabel_->hide();
+            if (setupAccountFeedbackLabel_) {
+                setupAccountFeedbackLabel_->setText(msg);
+                setupAccountFeedbackLabel_->setStyleSheet(ok ? u"color: #2bb3a0;"_s : u"color: #e5534b;"_s);
+                setupAccountFeedbackLabel_->show();
+            }
+            refreshAccountSetupUi();
+        });
+        connect(account_, &AccountManager::activationFinished, this, [this](bool ok, const QString &msg) {
+            if (setupAccountFeedbackLabel_) {
+                setupAccountFeedbackLabel_->setText(msg);
+                setupAccountFeedbackLabel_->setStyleSheet(ok ? u"color: #2bb3a0;"_s : u"color: #e5534b;"_s);
+                setupAccountFeedbackLabel_->show();
+            }
+            refreshAccountSetupUi();
+        });
+    }
+
     connect(client_, &RemoteClient::stateChanged, this, &PhoneWindow::onStateChanged);
     connect(client_, &RemoteClient::welcomed, this, &PhoneWindow::onWelcomed);
     connect(client_, &RemoteClient::themeChanged, this, [this](const remote::ThemeStyle &style) {
@@ -241,6 +327,7 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     });
     connect(client_, &RemoteClient::liveStateChanged, this, [this](const remote::LiveState &state) {
         const bool becameActive = state.active && !pcLiveState_.active;
+        const bool unblinded = pcLiveState_.screenBlinded && !state.screenBlinded;
         pcLiveState_ = state;
         chat_->setLiveActive(state.active);
         live_->setPairedAvailable(settings_->isPaired());
@@ -248,14 +335,18 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         if (!state.active) {
             lastOverlayJson_.clear();
             if (live_->target() == LivePage::Target::PcLive) live_->clearPreview();
-        } else if (becameActive && pages_->currentWidget() == live_
+        } else if (state.screenBlinded) {
+            frameFetchPending_ = false;
+            frameFetchTimer_.stop();
+            if (live_->target() == LivePage::Target::PcLive) live_->clearPreview();
+        } else if ((becameActive || unblinded) && pages_->currentWidget() == live_
                    && live_->target() == LivePage::Target::PcLive && live_->isPreviewEnabled()) {
             fetchPcLiveFrameNow();
         }
     });
     connect(client_, &RemoteClient::liveFrameAvailable, this, [this](quint64, int, int, int, int) {
         if (pages_->currentWidget() == live_ && live_->target() == LivePage::Target::PcLive
-            && live_->isPreviewEnabled() && pcLiveState_.active) {
+            && live_->isPreviewEnabled() && pcLiveState_.active && !pcLiveState_.screenBlinded) {
             fetchPcLiveFrameNow();
         }
     });
@@ -265,6 +356,10 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
             live_->setOverlaySceneJson(json);
         }
     });
+    connect(client_, &RemoteClient::sessionsStateChanged, chat_, &ChatPage::setSessionsSnapshot);
+    connect(client_, &RemoteClient::missionStateChanged, chat_, &ChatPage::setMissionSnapshot);
+    connect(client_, &RemoteClient::proactiveStateChanged, chat_, &ChatPage::setProactiveItems);
+    connect(client_, &RemoteClient::proactiveAlertReceived, chat_, &ChatPage::showProactiveAlert);
     connect(client_, &RemoteClient::received, this, &PhoneWindow::onReceived);
     connect(client_, &RemoteClient::unauthorized, this, &PhoneWindow::onUnauthorized);
     connect(client_, &RemoteClient::certificateRejected, this, &PhoneWindow::onCertificateRejected);
@@ -306,7 +401,7 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
     frameFetchTimer_.setSingleShot(true);
     connect(&frameFetchTimer_, &QTimer::timeout, this, [this] {
         if (pages_->currentWidget() == live_ && live_->target() == LivePage::Target::PcLive
-            && live_->isPreviewEnabled() && pcLiveState_.active) {
+            && live_->isPreviewEnabled() && pcLiveState_.active && !pcLiveState_.screenBlinded) {
             fetchPcLiveFrameNow();
         }
     });
@@ -315,6 +410,10 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
             if (state != Qt::ApplicationActive && phoneLive_ && phoneLive_->isCameraEnabled()) {
                 phoneLive_->setCameraEnabled(false);
+            } else if (state == Qt::ApplicationActive && account_
+                       && (account_->isSignedIn() || account_->hasLicenseKey())
+                       && !account_->isValidating() && !account_->hasFreshLicenseToken(120)) {
+                account_->refresh();
             }
         });
     }
@@ -370,9 +469,48 @@ void PhoneWindow::openPcLive(const QString &initialMode) {
     } else if (!initialMode.isEmpty() && pcLiveState_.mode != initialMode) {
         client_->sendLiveAction(u"mode"_s, initialMode);
     }
-    if (pcLiveState_.active && live_->isPreviewEnabled()) {
+    if (pcLiveState_.active && !pcLiveState_.screenBlinded && live_->isPreviewEnabled()) {
         fetchPcLiveFrameNow();
     }
+}
+
+DirectLiveEngine PhoneWindow::resolvePhoneLiveEngine() const {
+    const PhoneLiveProvider pref = settings_->liveProvider();
+    if (pref == PhoneLiveProvider::NexaAi) return DirectLiveEngine::NexaAi;
+    if (pref == PhoneLiveProvider::GeminiLive) return DirectLiveEngine::GeminiLive;
+    if (phoneLive_ && phoneLive_->hasProEntitlement()) return DirectLiveEngine::NexaAi;
+    if (!settings_->geminiApiKey().isEmpty()) return DirectLiveEngine::GeminiLive;
+    return DirectLiveEngine::NexaAi;
+}
+
+bool PhoneWindow::startPhoneLiveForEngine(DirectLiveEngine engine, bool openSetupOnMissing) {
+    if (engine == DirectLiveEngine::NexaAi) {
+        if (!phoneLive_->hasProEntitlement()) {
+            const QString msg =
+                tr("Nexa AI Live requires a Pro or Team plan. Sign in with your Nexa account or activate a Pro licence "
+                   "below — no third-party API key needed.");
+            if (openSetupOnMissing) {
+                showPhoneLiveSetup(msg);
+            } else {
+                live_->setStatusNote(msg);
+            }
+            return false;
+        }
+        phoneLive_->startNexaAi(settings_->nexaAiModel(), settings_->nexaAiVoice());
+        return true;
+    }
+    if (settings_->geminiApiKey().isEmpty()) {
+        const QString msg =
+            tr("Add a Gemini API key below, or sign in with a Pro account to use Nexa AI with no API key.");
+        if (openSetupOnMissing) {
+            showPhoneLiveSetup(msg);
+        } else {
+            live_->setStatusNote(msg);
+        }
+        return false;
+    }
+    phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
+    return true;
 }
 
 void PhoneWindow::openPhoneLive(bool autoStart) {
@@ -382,11 +520,7 @@ void PhoneWindow::openPhoneLive(bool autoStart) {
     syncPhoneLiveView();
 
     if (!autoStart || phoneLive_->isActive()) return;
-    if (settings_->geminiApiKey().isEmpty()) {
-        showPhoneLiveSetup();
-        return;
-    }
-    phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
+    startPhoneLiveForEngine(resolvePhoneLiveEngine(), true);
 }
 
 QWidget *PhoneWindow::buildTrustPage() {
@@ -479,6 +613,12 @@ QWidget *PhoneWindow::buildSetupPage() {
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
 
+    const auto returnFromSetup = [this] {
+        QWidget *dest = setupReturnPage_;
+        if (!dest || dest == setupPage_) dest = live_;
+        pages_->setCurrentWidget(dest);
+    };
+
     auto *header = new QHBoxLayout;
     header->setContentsMargins(12, 10, 12, 8);
     header->setSpacing(10);
@@ -486,9 +626,9 @@ QWidget *PhoneWindow::buildSetupPage() {
     backBtn->setObjectName(u"setupBackButton"_s);
     backBtn->setText(tr("←"));
     backBtn->setMinimumSize(42, 42);
-    connect(backBtn, &QToolButton::clicked, this, [this] { pages_->setCurrentWidget(live_); });
+    connect(backBtn, &QToolButton::clicked, this, returnFromSetup);
     header->addWidget(backBtn);
-    auto *title = new QLabel(tr("Direct Gemini Live"), page);
+    auto *title = new QLabel(tr("Direct Phone Live"), page);
     QFont tf = NexaTheme::scaled(title->font(), 1.25);
     tf.setBold(true);
     title->setFont(tf);
@@ -515,24 +655,254 @@ QWidget *PhoneWindow::buildSetupPage() {
     lay->setContentsMargins(16, 4, 16, 24);
     lay->setSpacing(10);
 
-    auto *note = new QLabel(
-        tr("Connect directly from Android to Gemini Live over WebSockets with live microphone audio and optional "
-           "phone camera vision. Your API key stays only in this phone's private settings."),
-        body);
-    note->setWordWrap(true);
-    lay->addWidget(note);
+    auto *providerLbl = new QLabel(tr("Live Provider"), body);
+    QFont secFont = providerLbl->font();
+    secFont.setBold(true);
+    providerLbl->setFont(secFont);
+    lay->addWidget(providerLbl);
 
-    auto *keyLbl = new QLabel(tr("Gemini API key"), body);
-    lay->addWidget(keyLbl);
+    setupProviderGroup_ = new QButtonGroup(this);
+    setupProviderGroup_->setExclusive(true);
+    auto *providerRow = new QHBoxLayout;
+    providerRow->setSpacing(6);
+    struct ProviderChoice {
+        QString label;
+        QString objName;
+        PhoneLiveProvider value;
+    };
+    const QList<ProviderChoice> providerChoices = {
+        {tr("Auto"), u"setupProviderAuto"_s, PhoneLiveProvider::Auto},
+        {tr("Nexa AI"), u"setupProviderNexaAi"_s, PhoneLiveProvider::NexaAi},
+        {tr("Gemini"), u"setupProviderGemini"_s, PhoneLiveProvider::GeminiLive},
+    };
+    for (int i = 0; i < providerChoices.size(); ++i) {
+        const ProviderChoice &choice = providerChoices.at(i);
+        auto *pb = new QPushButton(choice.label, body);
+        pb->setObjectName(choice.objName);
+        pb->setCheckable(true);
+        pb->setMinimumHeight(40);
+        pb->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+        setupProviderGroup_->addButton(pb, int(choice.value));
+        connect(pb, &QPushButton::clicked, this, [this, val = choice.value] {
+            selectedProvider_ = val;
+            updateSetupProviderVisibility();
+        });
+        providerRow->addWidget(pb, 1);
+    }
+    lay->addLayout(providerRow);
+
+    // ---- Section 1: Nexa AI (Pro / Team managed relay — zero third-party API keys) ----
+    setupNexaSection_ = new QWidget(body);
+    setupNexaSection_->setObjectName(u"setupNexaSection"_s);
+    auto *nexaLay = new QVBoxLayout(setupNexaSection_);
+    nexaLay->setContentsMargins(0, 6, 0, 6);
+    nexaLay->setSpacing(8);
+
+    auto *nexaTitle = new QLabel(tr("Nexa AI (Pro & Team · No API Key Needed)"), setupNexaSection_);
+    nexaTitle->setFont(secFont);
+    nexaTitle->setWordWrap(true);
+    nexaTitle->setMinimumWidth(40);
+    nexaLay->addWidget(nexaTitle);
+
+    auto *nexaNote = new QLabel(
+        tr("Pro and Team users can run Direct Phone Live through Nexa AI right away — no Gemini or OpenAI API key "
+           "required. Only accounts with an active Pro or Team plan can use Nexa AI."),
+        setupNexaSection_);
+    nexaNote->setWordWrap(true);
+    nexaNote->setMinimumWidth(40);
+    nexaLay->addWidget(nexaNote);
+
+    setupAccountPlanLabel_ = new QLabel(setupNexaSection_);
+    setupAccountPlanLabel_->setObjectName(u"setupAccountPlanLabel"_s);
+    setupAccountPlanLabel_->setWordWrap(true);
+    setupAccountPlanLabel_->setMinimumWidth(40);
+    nexaLay->addWidget(setupAccountPlanLabel_);
+
+    setupAccountUsageLabel_ = new QLabel(setupNexaSection_);
+    setupAccountUsageLabel_->setObjectName(u"setupAccountUsageLabel"_s);
+    setupAccountUsageLabel_->setWordWrap(true);
+    setupAccountUsageLabel_->setMinimumWidth(40);
+    nexaLay->addWidget(setupAccountUsageLabel_);
+
+    auto *signInRow = new QHBoxLayout;
+    signInRow->setSpacing(6);
+    setupSignInButton_ = new QPushButton(tr("Sign in"), setupNexaSection_);
+    setupSignInButton_->setObjectName(u"setupSignInButton"_s);
+    setupSignInButton_->setMinimumHeight(42);
+    setupSignInButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 12px; }"_s);
+    connect(setupSignInButton_, &QPushButton::clicked, this, [this] {
+        if (!account_) return;
+        if (setupAccountFeedbackLabel_) setupAccountFeedbackLabel_->hide();
+        account_->beginSignIn();
+        refreshAccountSetupUi();
+    });
+    signInRow->addWidget(setupSignInButton_, 1);
+
+    setupOpenBrowserButton_ = new QPushButton(tr("Open browser"), setupNexaSection_);
+    setupOpenBrowserButton_->setObjectName(u"setupOpenBrowserButton"_s);
+    setupOpenBrowserButton_->setMinimumHeight(42);
+    setupOpenBrowserButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    setupOpenBrowserButton_->hide();
+    connect(setupOpenBrowserButton_, &QPushButton::clicked, this, [this] {
+        if (account_ && !account_->signInUrl().isEmpty()) {
+            QDesktopServices::openUrl(QUrl::fromUserInput(account_->signInUrl()));
+        }
+    });
+    signInRow->addWidget(setupOpenBrowserButton_, 1);
+
+    setupCancelSignInButton_ = new QPushButton(tr("Cancel"), setupNexaSection_);
+    setupCancelSignInButton_->setObjectName(u"setupCancelSignInButton"_s);
+    setupCancelSignInButton_->setMinimumHeight(42);
+    setupCancelSignInButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    setupCancelSignInButton_->hide();
+    connect(setupCancelSignInButton_, &QPushButton::clicked, this, [this] {
+        if (account_) account_->cancelSignIn();
+        refreshAccountSetupUi();
+    });
+    signInRow->addWidget(setupCancelSignInButton_);
+
+    setupSignOutButton_ = new QPushButton(tr("Sign out"), setupNexaSection_);
+    setupSignOutButton_->setObjectName(u"setupSignOutButton"_s);
+    setupSignOutButton_->setMinimumHeight(42);
+    setupSignOutButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    setupSignOutButton_->hide();
+    connect(setupSignOutButton_, &QPushButton::clicked, this, [this] {
+        if (account_) account_->signOut();
+        refreshAccountSetupUi();
+    });
+    signInRow->addWidget(setupSignOutButton_, 1);
+
+    setupRefreshAccountButton_ = new QPushButton(tr("Refresh"), setupNexaSection_);
+    setupRefreshAccountButton_->setObjectName(u"setupRefreshAccountButton"_s);
+    setupRefreshAccountButton_->setMinimumHeight(42);
+    setupRefreshAccountButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupRefreshAccountButton_, &QPushButton::clicked, this, [this] {
+        if (account_) account_->refresh();
+    });
+    signInRow->addWidget(setupRefreshAccountButton_);
+    nexaLay->addLayout(signInRow);
+
+    setupSignInCodeLabel_ = new QLabel(setupNexaSection_);
+    setupSignInCodeLabel_->setObjectName(u"setupSignInCodeLabel"_s);
+    setupSignInCodeLabel_->setWordWrap(true);
+    setupSignInCodeLabel_->setMinimumWidth(40);
+    setupSignInCodeLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    setupSignInCodeLabel_->hide();
+    nexaLay->addWidget(setupSignInCodeLabel_);
+
+    auto *licLbl = new QLabel(tr("Or activate a Pro licence key"), setupNexaSection_);
+    licLbl->setWordWrap(true);
+    licLbl->setMinimumWidth(40);
+    nexaLay->addWidget(licLbl);
+
+    setupLicenseKeyEdit_ = new QLineEdit(setupNexaSection_);
+    setupLicenseKeyEdit_->setObjectName(u"setupLicenseKeyEdit"_s);
+    setupLicenseKeyEdit_->setPlaceholderText(u"NDM-XXXX-XXXX-XXXX"_s);
+    setupLicenseKeyEdit_->setClearButtonEnabled(true);
+    setupLicenseKeyEdit_->setMinimumWidth(40);
+    connect(setupLicenseKeyEdit_, &QLineEdit::returnPressed, this, [this] {
+        if (account_) account_->activate(setupLicenseKeyEdit_->text());
+    });
+    nexaLay->addWidget(setupLicenseKeyEdit_);
+
+    auto *licBtnRow = new QHBoxLayout;
+    licBtnRow->setSpacing(6);
+    setupActivateKeyButton_ = new QPushButton(tr("Activate key"), setupNexaSection_);
+    setupActivateKeyButton_->setObjectName(u"setupActivateKeyButton"_s);
+    setupActivateKeyButton_->setMinimumHeight(42);
+    setupActivateKeyButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupActivateKeyButton_, &QPushButton::clicked, this, [this] {
+        if (account_) account_->activate(setupLicenseKeyEdit_->text());
+    });
+    licBtnRow->addWidget(setupActivateKeyButton_, 1);
+
+    setupDeactivateKeyButton_ = new QPushButton(tr("Remove key"), setupNexaSection_);
+    setupDeactivateKeyButton_->setObjectName(u"setupDeactivateKeyButton"_s);
+    setupDeactivateKeyButton_->setMinimumHeight(42);
+    setupDeactivateKeyButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupDeactivateKeyButton_, &QPushButton::clicked, this, [this] {
+        if (account_) account_->deactivate();
+    });
+    licBtnRow->addWidget(setupDeactivateKeyButton_);
+    nexaLay->addLayout(licBtnRow);
+
+    auto *nexaModelLbl = new QLabel(tr("Nexa AI model"), setupNexaSection_);
+    nexaLay->addWidget(nexaModelLbl);
+    setupNexaModelEdit_ = new QLineEdit(setupNexaSection_);
+    setupNexaModelEdit_->setObjectName(u"setupNexaModelEdit"_s);
+    setupNexaModelEdit_->setPlaceholderText(u"nexa-fast"_s);
+    setupNexaModelEdit_->setClearButtonEnabled(true);
+    setupNexaModelEdit_->setMinimumWidth(40);
+    nexaLay->addWidget(setupNexaModelEdit_);
+
+    auto *nexaPresetRow = new QHBoxLayout;
+    nexaPresetRow->setSpacing(6);
+    for (const QString &alias : {u"nexa-fast"_s, u"nexa-smart"_s}) {
+        auto *btn = new QPushButton(alias, setupNexaSection_);
+        btn->setMinimumHeight(38);
+        btn->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+        connect(btn, &QPushButton::clicked, this, [this, alias] { setupNexaModelEdit_->setText(alias); });
+        nexaPresetRow->addWidget(btn, 1);
+    }
+    nexaLay->addLayout(nexaPresetRow);
+
+    auto *nexaVoiceLbl = new QLabel(tr("Nexa AI voice"), setupNexaSection_);
+    nexaLay->addWidget(nexaVoiceLbl);
+    setupNexaVoiceGroup_ = new QButtonGroup(this);
+    setupNexaVoiceGroup_->setExclusive(true);
+    const QStringList nexaVoices = {u"troy"_s, u"autumn"_s, u"diana"_s, u"hannah"_s, u"austin"_s, u"daniel"_s};
+    auto *nvRow1 = new QHBoxLayout;
+    nvRow1->setSpacing(6);
+    auto *nvRow2 = new QHBoxLayout;
+    nvRow2->setSpacing(6);
+    for (int i = 0; i < nexaVoices.size(); ++i) {
+        const QString &v = nexaVoices.at(i);
+        auto *vb = new QPushButton(v, setupNexaSection_);
+        vb->setCheckable(true);
+        vb->setProperty("voiceName", v);
+        vb->setMinimumHeight(38);
+        vb->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 8px; }"_s);
+        setupNexaVoiceGroup_->addButton(vb, i);
+        connect(vb, &QPushButton::clicked, this, [this, v] { selectedNexaVoice_ = v; });
+        (i < 3 ? nvRow1 : nvRow2)->addWidget(vb, 1);
+    }
+    nexaLay->addLayout(nvRow1);
+    nexaLay->addLayout(nvRow2);
+    lay->addWidget(setupNexaSection_);
+
+    // ---- Section 2: Direct Gemini Live (optional BYOK) ----
+    setupGeminiSection_ = new QWidget(body);
+    setupGeminiSection_->setObjectName(u"setupGeminiSection"_s);
+    auto *gemLay = new QVBoxLayout(setupGeminiSection_);
+    gemLay->setContentsMargins(0, 8, 0, 6);
+    gemLay->setSpacing(8);
+
+    auto *gemTitle = new QLabel(tr("Gemini Live (Optional API Key)"), setupGeminiSection_);
+    gemTitle->setFont(secFont);
+    gemTitle->setWordWrap(true);
+    gemTitle->setMinimumWidth(40);
+    gemLay->addWidget(gemTitle);
+
+    auto *note = new QLabel(
+        tr("Optional: connect directly to Google Gemini Live with your own API key. Pro users do not need this "
+           "when using Nexa AI above."),
+        setupGeminiSection_);
+    note->setWordWrap(true);
+    note->setMinimumWidth(40);
+    gemLay->addWidget(note);
+
+    auto *keyLbl = new QLabel(tr("Gemini API key"), setupGeminiSection_);
+    gemLay->addWidget(keyLbl);
     auto *keyRow = new QHBoxLayout;
     keyRow->setSpacing(8);
-    setupKeyEdit_ = new QLineEdit(body);
+    setupKeyEdit_ = new QLineEdit(setupGeminiSection_);
     setupKeyEdit_->setObjectName(u"setupKeyEdit"_s);
     setupKeyEdit_->setEchoMode(QLineEdit::Password);
     setupKeyEdit_->setPlaceholderText(tr("AIza… Gemini API key"));
     setupKeyEdit_->setClearButtonEnabled(true);
+    setupKeyEdit_->setMinimumWidth(40);
     keyRow->addWidget(setupKeyEdit_, 1);
-    auto *showKeyBtn = new QToolButton(body);
+    auto *showKeyBtn = new QToolButton(setupGeminiSection_);
     showKeyBtn->setObjectName(u"setupShowKeyButton"_s);
     showKeyBtn->setCheckable(true);
     showKeyBtn->setText(tr("Show"));
@@ -542,15 +912,16 @@ QWidget *PhoneWindow::buildSetupPage() {
         showKeyBtn->setText(shown ? tr("Hide") : tr("Show"));
     });
     keyRow->addWidget(showKeyBtn);
-    lay->addLayout(keyRow);
+    gemLay->addLayout(keyRow);
 
-    auto *modelLbl = new QLabel(tr("Model"), body);
-    lay->addWidget(modelLbl);
-    setupModelEdit_ = new QLineEdit(body);
+    auto *modelLbl = new QLabel(tr("Model"), setupGeminiSection_);
+    gemLay->addWidget(modelLbl);
+    setupModelEdit_ = new QLineEdit(setupGeminiSection_);
     setupModelEdit_->setObjectName(u"setupModelEdit"_s);
     setupModelEdit_->setPlaceholderText(u"gemini-2.5-flash-native-audio-preview-12-2025"_s);
     setupModelEdit_->setClearButtonEnabled(true);
-    lay->addWidget(setupModelEdit_);
+    setupModelEdit_->setMinimumWidth(40);
+    gemLay->addWidget(setupModelEdit_);
 
     // One-tap model presets inside the main window (avoids QComboBox popup QtWindow on Qt 6.8 Android).
     struct ModelPreset {
@@ -563,14 +934,15 @@ QWidget *PhoneWindow::buildSetupPage() {
         {tr("2.0 Flash Live"), u"gemini-2.0-flash-live-001"_s},
     };
     for (const ModelPreset &p : presets) {
-        auto *btn = new QPushButton(p.label, body);
+        auto *btn = new QPushButton(p.label, setupGeminiSection_);
         btn->setMinimumHeight(40);
+        btn->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
         connect(btn, &QPushButton::clicked, this, [this, id = p.id] { setupModelEdit_->setText(id); });
-        lay->addWidget(btn);
+        gemLay->addWidget(btn);
     }
 
-    auto *voiceLbl = new QLabel(tr("Voice"), body);
-    lay->addWidget(voiceLbl);
+    auto *voiceLbl = new QLabel(tr("Voice"), setupGeminiSection_);
+    gemLay->addWidget(voiceLbl);
     setupVoiceGroup_ = new QButtonGroup(this);
     setupVoiceGroup_->setExclusive(true);
     const QStringList voices = {u"Aoede"_s, u"Puck"_s, u"Charon"_s, u"Kore"_s, u"Fenrir"_s};
@@ -580,16 +952,25 @@ QWidget *PhoneWindow::buildSetupPage() {
     voiceRow2->setSpacing(6);
     for (int i = 0; i < voices.size(); ++i) {
         const QString &v = voices.at(i);
-        auto *vb = new QPushButton(v, body);
+        auto *vb = new QPushButton(v, setupGeminiSection_);
         vb->setCheckable(true);
         vb->setProperty("voiceName", v);
         vb->setMinimumHeight(40);
+        vb->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 8px; }"_s);
         setupVoiceGroup_->addButton(vb, i);
         connect(vb, &QPushButton::clicked, this, [this, v] { selectedVoice_ = v; });
         (i < 3 ? voiceRow1 : voiceRow2)->addWidget(vb, 1);
     }
-    lay->addLayout(voiceRow1);
-    lay->addLayout(voiceRow2);
+    gemLay->addLayout(voiceRow1);
+    gemLay->addLayout(voiceRow2);
+    lay->addWidget(setupGeminiSection_);
+
+    setupAccountFeedbackLabel_ = new QLabel(body);
+    setupAccountFeedbackLabel_->setObjectName(u"setupAccountFeedbackLabel"_s);
+    setupAccountFeedbackLabel_->setWordWrap(true);
+    setupAccountFeedbackLabel_->setMinimumWidth(40);
+    setupAccountFeedbackLabel_->hide();
+    lay->addWidget(setupAccountFeedbackLabel_);
 
     lay->addSpacing(8);
     auto *saveBtn = new QPushButton(tr("Save & Start"), body);
@@ -598,22 +979,49 @@ QWidget *PhoneWindow::buildSetupPage() {
     saveBtn->setStyleSheet(
         u"QPushButton { background-color: #46B7B0; color: #0D1014; border: none; border-radius: 10px; font-weight: 700; }"_s);
     connect(saveBtn, &QPushButton::clicked, this, [this] {
+        settings_->setLiveProvider(selectedProvider_);
+        settings_->setNexaAiModel(setupNexaModelEdit_->text());
+        settings_->setNexaAiVoice(selectedNexaVoice_.isEmpty() ? u"troy"_s : selectedNexaVoice_);
         settings_->setGeminiApiKey(setupKeyEdit_->text());
         settings_->setGeminiModel(setupModelEdit_->text());
         settings_->setGeminiVoice(selectedVoice_.isEmpty() ? u"Aoede"_s : selectedVoice_);
-        pages_->setCurrentWidget(live_);
-        if (!settings_->geminiApiKey().isEmpty() && live_->target() == LivePage::Target::PhoneLive) {
-            phoneLive_->start(settings_->geminiApiKey(), settings_->geminiModel(), settings_->geminiVoice());
+
+        const DirectLiveEngine engine = resolvePhoneLiveEngine();
+        if (engine == DirectLiveEngine::NexaAi && !phoneLive_->hasProEntitlement()) {
+            if (setupAccountFeedbackLabel_) {
+                setupAccountFeedbackLabel_->setText(
+                    tr("Nexa AI requires an active Pro or Team plan. Sign in or activate a Pro licence above."));
+                setupAccountFeedbackLabel_->setStyleSheet(u"color: #e5534b;"_s);
+                setupAccountFeedbackLabel_->show();
+            }
+            return;
         }
+        if (engine == DirectLiveEngine::GeminiLive && settings_->geminiApiKey().isEmpty()) {
+            if (setupAccountFeedbackLabel_) {
+                setupAccountFeedbackLabel_->setText(
+                    tr("Enter a Gemini API key below, or sign in with Pro to use Nexa AI with no API key."));
+                setupAccountFeedbackLabel_->setStyleSheet(u"color: #e5534b;"_s);
+                setupAccountFeedbackLabel_->show();
+            }
+            return;
+        }
+
+        live_->setPairedAvailable(settings_->isPaired());
+        live_->setTarget(LivePage::Target::PhoneLive);
+        pages_->setCurrentWidget(live_);
+        startPhoneLiveForEngine(engine, false);
+        syncPhoneLiveView();
     });
     lay->addWidget(saveBtn);
 
     auto *cancelBtn = new QPushButton(tr("Cancel"), body);
     cancelBtn->setObjectName(u"setupCancelButton"_s);
     cancelBtn->setMinimumHeight(46);
-    connect(cancelBtn, &QPushButton::clicked, this, [this] { pages_->setCurrentWidget(live_); });
+    connect(cancelBtn, &QPushButton::clicked, this, returnFromSetup);
     lay->addWidget(cancelBtn);
     lay->addStretch(1);
+
+    refreshAccountSetupUi();
     return page;
 }
 
@@ -626,7 +1034,9 @@ void PhoneWindow::keyPressEvent(QKeyEvent *event) {
             return;
         }
         if (pages_->currentWidget() == setupPage_) {
-            pages_->setCurrentWidget(live_);
+            QWidget *dest = setupReturnPage_;
+            if (!dest || dest == setupPage_) dest = live_;
+            pages_->setCurrentWidget(dest);
             event->accept();
             return;
         }
@@ -645,26 +1055,130 @@ void PhoneWindow::keyPressEvent(QKeyEvent *event) {
     QMainWindow::keyPressEvent(event);
 }
 
-void PhoneWindow::showPhoneLiveSetup() {
+void PhoneWindow::showPhoneLiveSetup(const QString &notice) {
     // Full in-window page inside PhoneWindow's single fullscreen QtWindow: avoids Qt 6.8 Android
     // secondary QtWindow/QtTextureView dialogs whose touch hit-testing breaks on mobile devices.
+    if (pages_->currentWidget() != setupPage_) setupReturnPage_ = pages_->currentWidget();
+    selectedProvider_ = settings_->liveProvider();
+    if (QAbstractButton *btn = setupProviderGroup_->button(int(selectedProvider_))) {
+        btn->setChecked(true);
+    }
+    setupNexaModelEdit_->setText(settings_->nexaAiModel());
+    selectedNexaVoice_ = settings_->nexaAiVoice().isEmpty() ? u"troy"_s : settings_->nexaAiVoice();
+    for (QAbstractButton *btn : setupNexaVoiceGroup_->buttons()) {
+        btn->setChecked(btn->property("voiceName").toString() == selectedNexaVoice_);
+    }
     setupKeyEdit_->setText(settings_->geminiApiKey());
     setupModelEdit_->setText(settings_->geminiModel());
     selectedVoice_ = settings_->geminiVoice().isEmpty() ? u"Aoede"_s : settings_->geminiVoice();
     for (QAbstractButton *btn : setupVoiceGroup_->buttons()) {
         btn->setChecked(btn->property("voiceName").toString() == selectedVoice_);
     }
+    if (setupAccountFeedbackLabel_) {
+        if (notice.trimmed().isEmpty()) {
+            setupAccountFeedbackLabel_->hide();
+        } else {
+            setupAccountFeedbackLabel_->setText(notice.trimmed());
+            setupAccountFeedbackLabel_->setStyleSheet(u"color: #e5534b;"_s);
+            setupAccountFeedbackLabel_->show();
+        }
+    }
+    refreshAccountSetupUi();
+    updateSetupProviderVisibility();
     pages_->setCurrentWidget(setupPage_);
 }
 
+void PhoneWindow::updateSetupProviderVisibility() {
+    if (!setupNexaSection_ || !setupGeminiSection_) return;
+    if (selectedProvider_ == PhoneLiveProvider::NexaAi) {
+        setupNexaSection_->show();
+        setupGeminiSection_->hide();
+    } else if (selectedProvider_ == PhoneLiveProvider::GeminiLive) {
+        setupNexaSection_->hide();
+        setupGeminiSection_->show();
+    } else {
+        setupNexaSection_->show();
+        // In Auto mode, Pro users don't need any third-party API key — hide Gemini unless they already configured one.
+        const bool showOptionalGemini = !phoneLive_->hasProEntitlement() || !settings_->geminiApiKey().isEmpty();
+        setupGeminiSection_->setVisible(showOptionalGemini);
+    }
+}
+
+void PhoneWindow::refreshAccountSetupUi() {
+    if (!setupAccountPlanLabel_ || !setupAccountUsageLabel_) return;
+    if (!account_) {
+        setupAccountPlanLabel_->setText(tr("Plan: Free (account service unavailable)"));
+        setupAccountUsageLabel_->setText(tr("Upgrade to Pro or Team to use Nexa AI with no API key."));
+        for (QWidget *w : std::initializer_list<QWidget *>{setupSignInButton_, setupActivateKeyButton_,
+                                                           setupDeactivateKeyButton_, setupRefreshAccountButton_,
+                                                           setupLicenseKeyEdit_}) {
+            if (w) w->setEnabled(false);
+        }
+        return;
+    }
+
+    const Entitlements ent = account_->verifiedFeatures();
+    const bool signedIn = account_->isSignedIn();
+    const bool inProgress = account_->signInInProgress();
+    setupAccountPlanLabel_->setText(tr("Plan: %1").arg(account_->status()));
+
+    if (setupSignInButton_) {
+        setupSignInButton_->setVisible(!signedIn && !inProgress);
+        setupSignInButton_->setEnabled(!inProgress);
+    }
+    if (setupOpenBrowserButton_) {
+        setupOpenBrowserButton_->setVisible(inProgress && !account_->signInUrl().isEmpty());
+    }
+    if (setupCancelSignInButton_) setupCancelSignInButton_->setVisible(inProgress);
+    if (setupSignOutButton_) setupSignOutButton_->setVisible(signedIn);
+    if (setupRefreshAccountButton_) {
+        setupRefreshAccountButton_->setEnabled(signedIn || account_->hasLicenseKey());
+    }
+    if (setupDeactivateKeyButton_) setupDeactivateKeyButton_->setEnabled(account_->hasLicenseKey());
+    if (setupSignInCodeLabel_) {
+        if (inProgress && !account_->signInCode().isEmpty()) {
+            setupSignInCodeLabel_->setText(
+                tr("Code: %1\nOpen %2 to finish sign-in.").arg(account_->signInCode(), account_->signInUrl()));
+            setupSignInCodeLabel_->show();
+        } else if (!inProgress) {
+            setupSignInCodeLabel_->hide();
+        }
+    }
+
+    if (!ent.nexaAi) {
+        setupAccountUsageLabel_->setText(
+            account_->isValidating()
+                ? tr("Checking your Nexa plan…")
+                : tr("Nexa AI locked — only Pro and Team plans can use Nexa AI on Live."));
+    } else {
+        const NexaAiUsage &u = account_->aiUsage();
+        if (ent.nexaAiUnlimited || u.unlimited) {
+            setupAccountUsageLabel_->setText(
+                u.known ? tr("Nexa AI unlocked (Unlimited · %1 used this month)").arg(u.used)
+                        : tr("Nexa AI unlocked (Unlimited requests)"));
+        } else if (u.known) {
+            setupAccountUsageLabel_->setText(
+                tr("Nexa AI unlocked · %1 / %2 requests left this month").arg(u.remaining).arg(u.limit));
+        } else {
+            setupAccountUsageLabel_->setText(
+                tr("Nexa AI unlocked · %1 requests/month included").arg(ent.nexaAiMonthlyRequests));
+        }
+    }
+    updateSetupProviderVisibility();
+}
+
 void PhoneWindow::syncPhoneLiveView() {
+    const DirectLiveEngine engine =
+        phoneLive_->isActive() ? phoneLive_->activeEngine() : resolvePhoneLiveEngine();
+    const QString engKey = (engine == DirectLiveEngine::NexaAi) ? u"nexa-ai"_s : u"gemini-live"_s;
+    const QString engLabel = (engine == DirectLiveEngine::NexaAi) ? tr("Nexa AI") : tr("Gemini Live");
     live_->setPhoneLiveState(phoneLive_->isActive(), phaseKeyFromEnum(phoneLive_->phase()), phoneLive_->ticker(),
                              phoneLive_->isPaused(), phoneLive_->pauseReason(), phoneLive_->isMicMuted(),
-                             phoneLive_->isCameraEnabled(), phoneLive_->voiceName());
+                             phoneLive_->isCameraEnabled(), phoneLive_->voiceName(), engKey, engLabel);
 }
 
 void PhoneWindow::fetchPcLiveFrameNow() {
-    if (!client_->isOnline() || !pcLiveState_.active) return;
+    if (!client_->isOnline() || !pcLiveState_.active || pcLiveState_.screenBlinded) return;
 #ifdef Q_OS_ANDROID
     if (qGuiApp && qGuiApp->applicationState() != Qt::ApplicationActive) return;
     constexpr qint64 kMinFrameFetchMs = 200; // cap Android PC screen preview to <= 5 fps
@@ -708,12 +1222,12 @@ void PhoneWindow::fetchPcLiveFrameNow() {
                 [win, img] {
                     win->frameFetchInFlight_ = false;
                     if (!img.isNull() && win->live_->target() == LivePage::Target::PcLive
-                        && win->pcLiveState_.active) {
+                        && win->pcLiveState_.active && !win->pcLiveState_.screenBlinded) {
                         win->live_->setPreviewFrame(img);
                     }
                     if (win->frameFetchPending_ && win->pages_->currentWidget() == win->live_
                         && win->live_->target() == LivePage::Target::PcLive && win->live_->isPreviewEnabled()
-                        && win->pcLiveState_.active) {
+                        && win->pcLiveState_.active && !win->pcLiveState_.screenBlinded) {
                         win->frameFetchPending_ = false;
                         win->fetchPcLiveFrameNow();
                     }
@@ -926,11 +1440,15 @@ void PhoneWindow::onReceived(const remote::ServerMessage &message) {
         break;
     case Type::Welcome:
     case Type::Pong:
-    case Type::Routes:      // the client says them (routesLearned)
-    case Type::Theme:       // handled by RemoteClient::themeChanged
-    case Type::LiveState:   // handled by RemoteClient::liveStateChanged
-    case Type::LiveFrame:   // handled by RemoteClient::liveFrameAvailable
-    case Type::LiveOverlay: // handled by RemoteClient::liveOverlayChanged
+    case Type::Routes:          // the client says them (routesLearned)
+    case Type::Theme:           // handled by RemoteClient::themeChanged
+    case Type::LiveState:       // handled by RemoteClient::liveStateChanged
+    case Type::LiveFrame:       // handled by RemoteClient::liveFrameAvailable
+    case Type::LiveOverlay:     // handled by RemoteClient::liveOverlayChanged
+    case Type::SessionsState:   // handled by RemoteClient::sessionsStateChanged
+    case Type::MissionState:    // handled by RemoteClient::missionStateChanged
+    case Type::ProactiveState:  // handled by RemoteClient::proactiveStateChanged
+    case Type::ProactiveAlert:  // handled by RemoteClient::proactiveAlertReceived
         break;
     }
 }

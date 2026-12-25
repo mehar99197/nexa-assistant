@@ -1,5 +1,6 @@
 add_library(nexa_system STATIC
     SystemTools.h SystemTools.cc
+    a11y/ActiveWindowTracker.h a11y/ActiveWindowTracker.cc
     a11y/AtspiNode.h a11y/AtspiNode.cc
     a11y/ScreenOutline.h a11y/ScreenOutline.cc
     a11y/IScreenReader.h

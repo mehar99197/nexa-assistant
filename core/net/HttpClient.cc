@@ -94,7 +94,7 @@ QNetworkReply *HttpClient::deliver(QNetworkReply *reply, QObject *context, BodyC
             if (ok && remaining >= 0) emit self->nexaRemaining(remaining);
         }
         if (guarded && !guard) return;
-        const QByteArray body = reply->readAll();
+        const QByteArray body = reply->isOpen() ? reply->readAll() : QByteArray();
         if (reply->error() != QNetworkReply::NoError || httpStatus(reply) >= 400) {
             const Error error = errorFor(reply, body);
             qCDebug(lcNet) << reply->url().toDisplayString(QUrl::RemoveQuery) << "failed:" << error.message;

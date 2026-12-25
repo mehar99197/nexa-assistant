@@ -37,6 +37,9 @@ TrayIcon::TrayIcon(MainWindow *window, AppController *controller, QObject *paren
     liveAction_ = menu->addAction(trayMenuIcon(u"media-record"_s, QStyle::SP_MediaPlay),
                                   tr("Nexa Live (Ctrl+Space)"), window,
                                   [window] { emit window->liveModeRequested(); });
+    menu->addAction(trayMenuIcon(u"edit-find-replace"_s, QStyle::SP_FileDialogContentsView),
+                    tr("Quick Assist (Ctrl+Shift+A)"), window,
+                    [window] { emit window->quickAssistRequested(); });
     if (VoicePipeline *voice = controller->voice()) {
         menu->addAction(trayMenuIcon(u"audio-input-microphone"_s, QStyle::SP_MediaVolume), tr("Talk"), voice,
                         &VoicePipeline::toggleListening);
@@ -77,6 +80,10 @@ TrayIcon::TrayIcon(MainWindow *window, AppController *controller, QObject *paren
     // A task from the phone shows on the desktop, whatever window is in front.
     connect(controller, &AppController::phoneMessageReceived, this, [this](const QString &text) {
         icon_->showMessage(tr("Message received from your phone"), text, QSystemTrayIcon::Information, 6'000);
+    });
+    // Proactive timers, reminders, routines, and background watchers show desktop tray alerts.
+    connect(controller, &AppController::proactiveAlertTriggered, this, [this](const ProactiveAlert &alert) {
+        icon_->showMessage(alert.title, alert.message, QSystemTrayIcon::Information, 8'000);
     });
     // Hardcore mode says so on the desktop, where it is seen whatever window is in front.
     if (HardcoreMode *hardcore = controller->hardcore()) {

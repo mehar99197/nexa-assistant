@@ -35,6 +35,7 @@
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -459,6 +460,86 @@ TEST_CASE("On a phone 360 pixels wide every control stays on the screen") {
     CHECK(onScreen(f.chat->findChild<QPushButton *>(u"unlockButton"_s)));
     CHECK(onScreen(f.chat->findChild<QPushButton *>(u"deny"_s)));
     snapshot(f.window, u"phone-360-locked"_s);
+
+    // Worst-case 360 px width stress across both voice == false and voice == true, with active Hub badge
+    // ("Hub · 2/3"), active Live indicator ("● Live"), hands-free voice hint, long unbroken alert/attachment
+    // strings, mobile finger-sized QSS overrides (android/main.cc), and mono remote theme.
+    const QString baseAppCss = qApp->styleSheet();
+    const auto restoreCss = qScopeGuard([&baseAppCss] { qApp->setStyleSheet(baseAppCss); });
+    qApp->setStyleSheet(baseAppCss
+                        + u"\nQPushButton { min-height: 44px; padding: 0 16px; }"
+                          "QLineEdit { min-height: 40px; }"
+                          "QToolButton#moreButton { min-height: 44px; min-width: 44px; }"_s);
+
+    auto *hubBtn = f.chat->findChild<QPushButton *>(u"hubButton"_s);
+    auto *liveBtn = f.chat->findChild<QPushButton *>(u"liveButton"_s);
+    auto *moreBtn = f.chat->findChild<QToolButton *>(u"moreButton"_s);
+    REQUIRE(hubBtn != nullptr);
+    REQUIRE(liveBtn != nullptr);
+    REQUIRE(moreBtn != nullptr);
+
+    remote::MissionSnapshot runningSnap;
+    runningSnap.running = 2;
+    runningSnap.queued = 1;
+    f.chat->setMissionSnapshot(runningSnap);
+    f.chat->setProactiveItems({
+        remote::RemoteProactiveItem{.id = u"t1"_s, .kind = u"timer"_s, .label = u"Tea"_s, .enabled = true},
+        remote::RemoteProactiveItem{.id = u"t2"_s, .kind = u"timer"_s, .label = u"Pasta"_s, .enabled = true},
+        remote::RemoteProactiveItem{.id = u"w1"_s, .kind = u"watcher"_s, .label = u"Build"_s, .enabled = true},
+    });
+    CHECK(hubBtn->text() == u"Hub · 2/3"_s);
+    f.chat->setLiveActive(true);
+    CHECK(liveBtn->text() == u"● Live"_s);
+    f.chat->showProactiveAlert(remote::RemoteProactiveAlert{
+        .itemId = u"w1"_s,
+        .kind = u"watcher"_s,
+        .title = u"https://very-long-unbroken-staging-service-hostname.internal.example.com/healthz"_s,
+        .message = u"endpoint_check_failed_without_spaces_on_narrow_phone_viewport"_s,
+    });
+    f.chat->addPendingFiles({
+        u"/tmp/very_long_attached_diagnostic_bundle_filename_2026_12_25.tar.gz"_s,
+        u"/tmp/second_attachment_notes.txt"_s,
+        u"/tmp/third_attachment_trace.log"_s,
+    });
+
+    for (const bool voice : {false, true}) {
+        INFO("voice=" << voice);
+        f.chat->setVoiceAvailable(voice);
+        f.chat->setHandsFree(voice);
+        QTest::qWait(30);
+        CHECK(f.chat->minimumSizeHint().width() <= 360);
+        CHECK(onScreen(f.status));
+        CHECK(onScreen(hubBtn));
+        CHECK(onScreen(liveBtn));
+        CHECK(onScreen(moreBtn));
+        CHECK(onScreen(f.input));
+        CHECK(onScreen(f.send));
+
+        for (const int tab : {0, 1, 2}) {
+            f.chat->openHub(tab);
+            QTest::qWait(15);
+            CHECK(f.chat->minimumSizeHint().width() <= 360);
+        }
+        f.chat->closeMore();
+        QTest::mouseClick(moreBtn, Qt::LeftButton);
+        QTest::qWait(15);
+        CHECK(f.chat->minimumSizeHint().width() <= 360);
+        f.chat->closeMore();
+    }
+
+    // Remote mono theme with maximum corner radius still fits 360 px cleanly in both voice configurations.
+    remote::ThemeStyle monoStyle;
+    monoStyle.fontFace = u"mono"_s;
+    monoStyle.radius = 22;
+    f.chat->applyRemoteTheme(monoStyle);
+    for (const bool voice : {false, true}) {
+        f.chat->setVoiceAvailable(voice);
+        QTest::qWait(20);
+        CHECK(f.chat->minimumSizeHint().width() <= 360);
+        CHECK(onScreen(moreBtn));
+    }
+    f.chat->clearPendingFiles();
+    f.chat->dismissProactiveAlert();
 }
 
 TEST_CASE("The pairing page fits a phone 360 pixels wide") {
@@ -808,4 +889,149 @@ TEST_CASE("PhoneWindow runs direct on-device Gemini Live session on Android with
     QTest::mouseClick(exitBtn, Qt::LeftButton);
     CHECK_FALSE(f.window.phoneLiveController()->isActive());
     CHECK(f.pages->currentWidget() == f.pair);
+}
+
+TEST_CASE("LivePage preserves openai-realtime, gemini-live, and universal engine states from PC",
+          "[live][android][regression]") {
+    LivePage page;
+    page.setTarget(LivePage::Target::PcLive);
+    page.resize(360, 800);
+    page.show();
+    auto *engineBtn = page.findChild<QPushButton *>(u"liveEngineButton"_s);
+    REQUIRE(engineBtn != nullptr);
+
+    remote::LiveState st;
+    st.active = true;
+    st.phase = u"watching"_s;
+    st.mode = u"act"_s;
+    st.engine = u"openai-realtime"_s;
+    st.engineLabel = u"OpenAI Realtime"_s;
+    st.openAiRealtimeAvailable = true;
+    page.applyPcLiveState(st);
+    CHECK(page.engine() == u"openai-realtime"_s);
+    CHECK(engineBtn->text() == u"OpenAI"_s);
+    CHECK(engineBtn->toolTip() == u"OpenAI Realtime"_s);
+
+    // 360px phone viewport fit: OpenAI pill fits cleanly on-screen without overflowing horizontal bounds.
+    QTest::qWait(30);
+    CHECK(page.minimumSizeHint().width() <= 360);
+    const QRect btnRect(engineBtn->mapTo(&page, QPoint(0, 0)), engineBtn->size());
+    CHECK(QRect(0, 0, 360, 800).contains(btnRect));
+    CHECK(engineBtn->width() >= 56);
+
+    // Mixed-case/whitespace engine key normalizes cleanly and preserves openai-realtime even when engineLabel is omitted.
+    st.engine = u" OpenAI-Realtime "_s;
+    st.engineLabel.clear();
+    page.applyPcLiveState(st);
+    CHECK(page.engine() == u"openai-realtime"_s);
+    CHECK(engineBtn->text() == u"OpenAI"_s);
+    CHECK(engineBtn->toolTip() == u"OpenAI Realtime"_s);
+
+    // Privacy Shield screenBlinded=true immediately clears any displayed PC preview frame and blocks new frames.
+    QImage sampleFrame(160, 90, QImage::Format_RGB32);
+    sampleFrame.fill(QColor(0x22, 0x33, 0x44));
+    page.setPreviewFrame(sampleFrame);
+    CHECK(page.hasPreviewFrame());
+    st.screenBlinded = true;
+    page.applyPcLiveState(st);
+    CHECK(page.isScreenBlinded());
+    CHECK_FALSE(page.hasPreviewFrame());
+    page.setPreviewFrame(sampleFrame);
+    CHECK_FALSE(page.hasPreviewFrame());
+    st.screenBlinded = false;
+    page.applyPcLiveState(st);
+    CHECK_FALSE(page.isScreenBlinded());
+
+    st.engine = u"gemini-live"_s;
+    st.engineLabel = u"Gemini Live"_s;
+    page.applyPcLiveState(st);
+    CHECK(page.engine() == u"gemini-live"_s);
+    CHECK(engineBtn->text() == u"Gemini"_s);
+    CHECK(engineBtn->toolTip() == u"Gemini Live"_s);
+
+    st.engine = u"universal"_s;
+    st.engineLabel = u"Claude Code"_s;
+    page.applyPcLiveState(st);
+    CHECK(page.engine() == u"universal"_s);
+    CHECK(engineBtn->text() == u"Claude Code"_s);
+    CHECK(engineBtn->toolTip() == u"Claude Code"_s);
+
+    // Unknown or empty engine falls back safely to universal.
+    st.engine = u"unknown-engine"_s;
+    st.engineLabel.clear();
+    page.applyPcLiveState(st);
+    CHECK(page.engine() == u"universal"_s);
+    CHECK(engineBtn->text() == u"Universal"_s);
+}
+
+TEST_CASE("PhoneWindow mirrors PC openai-realtime state, engine toggle, and Privacy Shield blind over live wire",
+          "[live][android][openai-realtime][regression]") {
+    if (!haveOpenssl()) SKIP("openssl is needed to make the certificate");
+    Fixture f;
+    REQUIRE(f.wired());
+    REQUIRE(f.start());
+    f.window.resize(360, 800);
+    f.window.show();
+    f.window.start();
+    f.address->setText(u"127.0.0.1:%1"_s.arg(f.port + 1));
+    f.pairing.startPairing();
+    f.code->setText(f.pairing.code());
+    f.clickPair();
+    REQUIRE(QTest::qWaitFor([&f] { return f.onChat(); }, 10'000));
+
+    auto *liveBtn = f.chat->findChild<QPushButton *>(u"liveButton"_s);
+    auto *livePage = f.window.findChild<LivePage *>();
+    auto *engineBtn = livePage ? livePage->findChild<QPushButton *>(u"liveEngineButton"_s) : nullptr;
+    REQUIRE(liveBtn != nullptr);
+    REQUIRE(livePage != nullptr);
+    REQUIRE(engineBtn != nullptr);
+
+    QTest::mouseClick(liveBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&f] { return !f.host.liveActions.isEmpty(); }, 5'000));
+
+    // PC enters OpenAI Realtime with an active screen frame.
+    QImage sampleImg(160, 90, QImage::Format_RGB32);
+    sampleImg.fill(QColor(0x1e, 0x3a, 0x5f));
+    QBuffer jpegBuf(&f.host.frameJpeg);
+    REQUIRE(jpegBuf.open(QIODevice::WriteOnly));
+    REQUIRE(sampleImg.save(&jpegBuf, "JPEG", 80));
+
+    remote::LiveState st;
+    st.active = true;
+    st.phase = u"watching"_s;
+    st.mode = u"act"_s;
+    st.engine = u"openai-realtime"_s;
+    st.engineLabel = u"OpenAI Realtime"_s;
+    st.openAiRealtimeAvailable = true;
+    f.host.live = st;
+    f.server.onLiveStateChanged(st);
+    f.server.onLiveFrameReady(1, 160, 90, 1920, 1080);
+
+    REQUIRE(QTest::qWaitFor(
+        [&] { return livePage->engine() == u"openai-realtime"_s && livePage->hasPreviewFrame(); }, 5'000));
+    CHECK(engineBtn->text() == u"OpenAI"_s);
+    CHECK(engineBtn->toolTip() == u"OpenAI Realtime"_s);
+
+    // Tapping engine button on Android sends live_action("engine") to PC.
+    QTest::mouseClick(engineBtn, Qt::LeftButton);
+    REQUIRE(QTest::qWaitFor([&f] { return f.host.liveActions.contains(u"engine||0|0"_s); }, 5'000));
+
+    // PC toggles Privacy Shield screen blind ON -> phone immediately clears stale PC preview frame
+    // and RemoteServer refuses /live/frame.jpg even though host still holds bytes in memory.
+    st.screenBlinded = true;
+    st.ticker = u"Privacy Shield ON — screen hidden (voice & text still live)"_s;
+    f.host.live = st;
+    f.server.onLiveStateChanged(st);
+    REQUIRE(QTest::qWaitFor([&] { return livePage->isScreenBlinded() && !livePage->hasPreviewFrame(); }, 5'000));
+    CHECK(livePage->engine() == u"openai-realtime"_s);
+    f.server.onLiveFrameReady(2, 160, 90, 1920, 1080);
+    QTest::qWait(80);
+    CHECK_FALSE(livePage->hasPreviewFrame());
+
+    // PC unblinds -> phone resumes fetching and displaying PC preview frames.
+    st.screenBlinded = false;
+    st.ticker = u"Screen watching resumed"_s;
+    f.host.live = st;
+    f.server.onLiveStateChanged(st);
+    REQUIRE(QTest::qWaitFor([&] { return !livePage->isScreenBlinded() && livePage->hasPreviewFrame(); }, 5'000));
 }

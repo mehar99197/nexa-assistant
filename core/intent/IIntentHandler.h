@@ -37,6 +37,10 @@ enum class Control {
     LiveModeOff,        // "exit live mode", "stop live mode", "close live mode"
     LiveGuideMode,      // "guide mode", "show me mode"
     LiveActMode,        // "act mode", "do it for me" (`target` == "act-guided" for "do it for me")
+    NewSession,         // "new chat", "nayi chat": start a fresh chat session
+    SwitchSession,      // "switch to chat …", "open session …" (`target` = id/title/ordinal)
+    ListSessions,       // "list chats", "show chat history": open/announce saved chat sessions
+    QuickAssist,        // "quick assist", "explain selection": open floating Quick-Assist palette
 };
 
 struct IntentMatch {

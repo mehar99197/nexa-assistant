@@ -55,13 +55,52 @@ QString commandOf(const QJsonObject &arguments) {
 
 } // namespace
 
-PolicyDecision PolicyEngine::evaluate(const ToolSpec &spec, const QJsonObject &arguments) const {
+bool PolicyEngine::isUnattendedSource(const QString &source) {
+    return source == u"proactive"_s || source.startsWith(u"proactive-"_s);
+}
+
+PolicyDecision PolicyEngine::evaluate(const ToolSpec &spec, const QJsonObject &arguments,
+                                      const QString &source) const {
     PolicyDecision decision;
     // Text typed into a terminal is a command once Enter follows it: judged like one.
     decision.reason = destructiveReason(spec.name == u"type_text"_s ? arguments.value(u"text"_s).toString()
                                                                      : commandOf(arguments));
     decision.destructive = !decision.reason.isEmpty();
     if (spec.privileged && decision.reason.isEmpty()) decision.reason = spec.risk.isEmpty() ? u"runs as root"_s : spec.risk;
+
+    // Safe-Unattended Policy: background cron routines and event watchers never execute root,
+    // destructive, keyboard/mouse injection, or sensitive external actions without explicit approval,
+    // even when global policyMode is Autonomous. Read-only and safe non-destructive tools auto-run.
+    if (isUnattendedSource(source)) {
+        if (!spec.mutating && !spec.privileged && !decision.destructive) {
+            decision.needsConfirmation = false;
+            decision.reason.clear();
+            return decision;
+        }
+        QString sensitiveReason;
+        const bool sensitive = LiveSafety::looksSensitiveTextOrAction(spec.name, arguments, &sensitiveReason);
+        if (decision.destructive || spec.privileged || sensitive || LiveSafety::isGuiNavigationTool(spec.name)) {
+            decision.needsConfirmation = true;
+            if (decision.reason.isEmpty()) {
+                if (!sensitiveReason.isEmpty()) {
+                    decision.reason = sensitiveReason;
+                } else if (LiveSafety::isGuiNavigationTool(spec.name)) {
+                    decision.reason = u"unattended job wants to control desktop input"_s;
+                } else {
+                    decision.reason = u"unattended proactive action requires approval"_s;
+                }
+            }
+            return decision;
+        }
+        // In ConfirmAll mode, still honour ConfirmAll for mutating tools.
+        if (mode_ == PolicyMode::ConfirmAll && spec.mutating) {
+            decision.needsConfirmation = true;
+            return decision;
+        }
+        decision.needsConfirmation = false;
+        decision.reason.clear();
+        return decision;
+    }
 
     if (liveSafeguardsActive_) {
         if (liveClassifier_) {

@@ -30,8 +30,9 @@ struct ClickTarget {
 
 // One validated GUI step inside a `screen_act` action batch.
 struct ActionStep {
-    QString op; // move | click | double_click | right_click | multi_click | drag | hover | type | paste | key | scroll | wait | wait_stable
+    QString op; // move | click | double_click | right_click | multi_click | drag | hover | type | paste | key | scroll | wait | wait_stable | zoom
     int x{0}, y{0}, toX{0}, toY{0};
+    int w{0}, h{0};
     int dx{0}, dy{0};
     QString text;
     QString keys;
@@ -60,6 +61,8 @@ struct FastActionDeps {
     // When true, saves the user's physical pointer before a pointer-moving batch and restores it afterward
     // (Skydive-style parked user cursor while AI virtual cursors remain visible on clicked targets).
     std::function<bool()> parkUserCursor;
+    // Optional telemetry hook reporting total batch execution ms, post-action settle ms, and visual diff score.
+    std::function<void(qint64 actionMs, qint64 settleMs, double visualChangeScore)> onBatchMetrics;
 };
 
 // Registers `screen_act` (batched high-speed GUI actions with optional post-action ScreenFrame

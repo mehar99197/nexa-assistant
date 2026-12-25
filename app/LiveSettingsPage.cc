@@ -1,11 +1,14 @@
 #include "app/LiveSettingsPage.h"
 
+#include "core/live/PrivacyShield.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -57,8 +60,9 @@ void LiveSettingsPage::buildUi() {
 
     engine_ = new QComboBox(engineBox);
     engine_->setObjectName(u"liveEngine"_s);
-    engine_->addItem(tr("Auto (Gemini Live when a Gemini key is configured, else active provider)"), u"auto"_s);
+    engine_->addItem(tr("Auto (Gemini Live → OpenAI Realtime → active provider)"), u"auto"_s);
     engine_->addItem(tr("Gemini Live (native real-time audio & video WebSocket)"), u"gemini-live"_s);
+    engine_->addItem(tr("OpenAI Realtime (native real-time speech & vision WebSocket)"), u"openai-realtime"_s);
     engine_->addItem(tr("Active Nexa provider (Universal high-speed engine)"), u"active-provider"_s);
     engineForm->addRow(tr("Engine:"), engine_);
 
@@ -79,17 +83,34 @@ void LiveSettingsPage::buildUi() {
     }
     engineForm->addRow(tr("Gemini voice:"), geminiVoice_);
 
+    openaiModel_ = new QComboBox(engineBox);
+    openaiModel_->setObjectName(u"liveOpenAiModel"_s);
+    openaiModel_->setEditable(true);
+    openaiModel_->addItems({
+        u"gpt-realtime"_s,
+        u"gpt-4o-realtime-preview"_s,
+        u"gpt-4o-mini-realtime-preview"_s,
+    });
+    engineForm->addRow(tr("OpenAI Realtime model:"), openaiModel_);
+
+    openaiVoice_ = new QComboBox(engineBox);
+    openaiVoice_->setObjectName(u"liveOpenAiVoice"_s);
+    for (const QString &voice : {u"alloy"_s, u"ash"_s, u"ballad"_s, u"coral"_s, u"echo"_s, u"sage"_s, u"shimmer"_s, u"verse"_s}) {
+        openaiVoice_->addItem(voice, voice);
+    }
+    engineForm->addRow(tr("OpenAI voice:"), openaiVoice_);
+
     engineCol->addLayout(engineForm);
 
     useNexaVoice_ = new QCheckBox(
-        tr("Speak Gemini Live replies using Nexa's own voice (ZipVoice / Piper / Cloud TTS)"), engineBox);
+        tr("Speak realtime replies using Nexa's own voice (ZipVoice / Piper / Cloud TTS)"), engineBox);
     useNexaVoice_->setObjectName(u"liveUseNexaVoice"_s);
     engineCol->addWidget(useNexaVoice_);
 
     geminiDetectNote_ = makeNote(
-        tr("Auto checks Settings → Providers for a Gemini provider with a saved API key. When present, Nexa "
-           "connects to the native Gemini Live WebSocket; otherwise (or on disconnect) it seamlessly runs the "
-           "Universal high-speed engine on your active provider (agy, opencode, Codex, Claude Code, API, or local)."),
+        tr("Auto checks Settings → Providers for a Gemini or OpenAI API key and connects natively over WebSocket; "
+           "otherwise (or on disconnect) it seamlessly runs the Universal high-speed engine on your active provider "
+           "(agy, opencode, Codex, Claude Code, API, or local)."),
         engineBox);
     engineCol->addWidget(geminiDetectNote_);
     column->addWidget(engineBox);
@@ -134,11 +155,30 @@ void LiveSettingsPage::buildUi() {
         sessionBox);
     parkUserCursor_->setObjectName(u"liveParkUserCursor"_s);
     sessionCol->addWidget(parkUserCursor_);
+
+    lowLatencyMode_ = new QCheckBox(
+        tr("Low-latency C++ acceleration (diff-first zero-encode skip, fast scaling, 550 ms live VAD, 2 ms local fast path)"),
+        sessionBox);
+    lowLatencyMode_->setObjectName(u"liveLowLatencyMode"_s);
+    sessionCol->addWidget(lowLatencyMode_);
     column->addWidget(sessionBox);
 
-    // ---- Smart Safeguards & Mouse Takeover ----
-    auto *safetyBox = new QGroupBox(tr("Safeguards && user takeover"), this);
+    // ---- Privacy Shield, Smart Safeguards & Mouse Takeover ----
+    auto *safetyBox = new QGroupBox(tr("Privacy Shield, safeguards && user takeover"), this);
     auto *safetyCol = new QVBoxLayout(safetyBox);
+
+    privacyShield_ = new QCheckBox(
+        tr("Live Privacy Shield (redact password managers, incognito, banking, and .env windows locally in RAM)"),
+        safetyBox);
+    privacyShield_->setObjectName(u"livePrivacyShield"_s);
+    safetyCol->addWidget(privacyShield_);
+
+    auto *blockedForm = new QFormLayout;
+    privacyBlockedApps_ = new QLineEdit(safetyBox);
+    privacyBlockedApps_->setObjectName(u"livePrivacyBlockedApps"_s);
+    privacyBlockedApps_->setPlaceholderText(tr("Extra blocked apps/titles (comma-separated, e.g. Signal, Slack DM, Tax)"));
+    blockedForm->addRow(tr("Blocked windows:"), privacyBlockedApps_);
+    safetyCol->addLayout(blockedForm);
 
     smartSafeguards_ = new QCheckBox(
         tr("Smart Live Safeguards (auto-run supervised GUI navigation; confirm risky actions)"),
@@ -179,6 +219,7 @@ void LiveSettingsPage::buildUi() {
 
     connect(engine_, &QComboBox::currentIndexChanged, this, &LiveSettingsPage::updateEnabledStates);
     connect(useNexaVoice_, &QCheckBox::toggled, this, &LiveSettingsPage::updateEnabledStates);
+    connect(privacyShield_, &QCheckBox::toggled, this, &LiveSettingsPage::updateEnabledStates);
     connect(mouseTakeover_, &QCheckBox::toggled, this, &LiveSettingsPage::updateEnabledStates);
 }
 
@@ -186,12 +227,17 @@ void LiveSettingsPage::load(const LiveConfig &config) {
     const QSignalBlocker b1(engine_);
     const QSignalBlocker b2(geminiModel_);
     const QSignalBlocker b3(geminiVoice_);
+    const QSignalBlocker b3b(openaiModel_);
+    const QSignalBlocker b3c(openaiVoice_);
     const QSignalBlocker b4(useNexaVoice_);
     const QSignalBlocker b5(defaultMode_);
     const QSignalBlocker b5b(actionSpeed_);
     const QSignalBlocker b6(maxFps_);
     const QSignalBlocker b7(watchBorderGlow_);
     const QSignalBlocker b7b(parkUserCursor_);
+    const QSignalBlocker b7c(lowLatencyMode_);
+    const QSignalBlocker b7d(privacyShield_);
+    const QSignalBlocker b7e(privacyBlockedApps_);
     const QSignalBlocker b8(smartSafeguards_);
     const QSignalBlocker b9(mouseTakeover_);
     const QSignalBlocker b10(mouseTakeoverPx_);
@@ -205,6 +251,14 @@ void LiveSettingsPage::load(const LiveConfig &config) {
     }
 
     selectData(geminiVoice_, config.geminiVoice);
+
+    const QString oaiModel = config.openaiRealtimeModel.trimmed();
+    if (!oaiModel.isEmpty()) {
+        if (openaiModel_->findText(oaiModel) < 0) openaiModel_->addItem(oaiModel);
+        openaiModel_->setCurrentText(oaiModel);
+    }
+    selectData(openaiVoice_, config.openaiRealtimeVoice);
+
     useNexaVoice_->setChecked(config.useNexaVoice);
 
     selectData(defaultMode_, config.defaultMode);
@@ -212,7 +266,10 @@ void LiveSettingsPage::load(const LiveConfig &config) {
     maxFps_->setValue(std::clamp(config.maxFps, 1, 5));
     watchBorderGlow_->setChecked(config.watchBorderGlow);
     parkUserCursor_->setChecked(config.parkUserCursor);
+    lowLatencyMode_->setChecked(config.lowLatencyMode);
 
+    privacyShield_->setChecked(config.privacyShield);
+    privacyBlockedApps_->setText(config.privacyBlockedApps.join(u", "_s));
     smartSafeguards_->setChecked(config.smartSafeguards);
     mouseTakeover_->setChecked(config.mouseTakeover);
     mouseTakeoverPx_->setValue(std::clamp(config.mouseTakeoverPx, 12, 300));
@@ -231,12 +288,21 @@ LiveConfig LiveSettingsPage::collect() const {
     out.geminiVoice = geminiVoice_->currentData().toString();
     if (out.geminiVoice.isEmpty()) out.geminiVoice = u"Aoede"_s;
 
+    const QString oaiModel = openaiModel_->currentText().trimmed();
+    if (!oaiModel.isEmpty()) out.openaiRealtimeModel = oaiModel;
+
+    out.openaiRealtimeVoice = openaiVoice_->currentData().toString();
+    if (out.openaiRealtimeVoice.isEmpty()) out.openaiRealtimeVoice = u"alloy"_s;
+
     out.useNexaVoice = useNexaVoice_->isChecked();
     out.smartSafeguards = smartSafeguards_->isChecked();
     out.mouseTakeover = mouseTakeover_->isChecked();
     out.mouseTakeoverPx = mouseTakeoverPx_->value();
     out.watchBorderGlow = watchBorderGlow_->isChecked();
     out.parkUserCursor = parkUserCursor_->isChecked();
+    out.lowLatencyMode = lowLatencyMode_->isChecked();
+    out.privacyShield = privacyShield_->isChecked();
+    out.privacyBlockedApps = PrivacyShield::parseBlockedAppsText(privacyBlockedApps_->text());
     out.maxFps = maxFps_->value();
     out.defaultMode = defaultMode_->currentData().toString();
     if (out.defaultMode.isEmpty()) out.defaultMode = u"act"_s;
@@ -250,20 +316,41 @@ void LiveSettingsPage::store(LiveConfig &config) const {
 }
 
 void LiveSettingsPage::setGeminiKeyDetected(bool detected) {
+    setRealtimeKeysDetected(detected, false);
+}
+
+void LiveSettingsPage::setRealtimeKeysDetected(bool hasGemini, bool hasOpenAi) {
     if (!geminiDetectNote_) return;
-    geminiDetectNote_->setText(
-        detected
-            ? tr("Gemini API key detected in Settings → Providers — Auto will connect natively to Gemini Live "
-                 "and fall back to your active provider automatically if disconnected.")
-            : tr("No Gemini API key detected in Settings → Providers — Auto will use the Universal high-speed "
-                 "engine on your active Nexa provider. Add a Gemini key anytime to enable native Gemini Live."));
+    if (hasGemini && hasOpenAi) {
+        geminiDetectNote_->setText(
+            tr("Both Gemini and OpenAI API keys detected — Auto connects natively to Gemini Live, and you can "
+               "switch between Gemini Live, OpenAI Realtime, and your active provider anytime from the HUD."));
+    } else if (hasGemini) {
+        geminiDetectNote_->setText(
+            tr("Gemini API key detected in Settings → Providers — Auto will connect natively to Gemini Live "
+               "and fall back to your active provider automatically if disconnected."));
+    } else if (hasOpenAi) {
+        geminiDetectNote_->setText(
+            tr("OpenAI API key detected in Settings → Providers — Auto will connect natively to OpenAI Realtime "
+               "and fall back to your active provider automatically if disconnected."));
+    } else {
+        geminiDetectNote_->setText(
+            tr("No Gemini or OpenAI API key detected in Settings → Providers — Auto will use the Universal high-speed "
+               "engine on your active Nexa provider. Add a Gemini or OpenAI key anytime for native WebSocket realtime."));
+    }
 }
 
 void LiveSettingsPage::updateEnabledStates() {
-    const bool universalOnly = engine_->currentData().toString() == u"active-provider"_s;
-    geminiModel_->setEnabled(!universalOnly);
+    const QString eng = engine_->currentData().toString();
+    const bool universalOnly = eng == u"active-provider"_s;
+    const bool geminiActive = !universalOnly && eng != u"openai-realtime"_s;
+    const bool openaiActive = !universalOnly && eng != u"gemini-live"_s;
+    geminiModel_->setEnabled(geminiActive);
+    openaiModel_->setEnabled(openaiActive);
     useNexaVoice_->setEnabled(!universalOnly);
-    geminiVoice_->setEnabled(!universalOnly && !useNexaVoice_->isChecked());
+    geminiVoice_->setEnabled(geminiActive && !useNexaVoice_->isChecked());
+    openaiVoice_->setEnabled(openaiActive && !useNexaVoice_->isChecked());
+    privacyBlockedApps_->setEnabled(privacyShield_->isChecked());
     mouseTakeoverPx_->setEnabled(mouseTakeover_->isChecked());
 }
 

@@ -12,7 +12,12 @@ namespace nexa {
 // heading, list item and table row is spoken as a sentence of its own.
 class SentenceChunker {
 public:
-    // Returns the sentences completed by `delta` (possibly none).
+    explicit SentenceChunker(bool eagerFirstClause = true);
+
+    void setEagerFirstClause(bool eager) { eagerFirstClause_ = eager; }
+    [[nodiscard]] bool eagerFirstClause() const { return eagerFirstClause_; }
+
+    // Returns the sentences (or eager opening clause) completed by `delta` (possibly none).
     QStringList feed(QStringView delta);
     // Returns whatever is left; the chunker is empty afterwards.
     QStringList finish();
@@ -27,9 +32,11 @@ private:
     void takePartial(QStringList &out);
     void emitSentence(QStringView text, QStringList &out);
 
-    QString line_;              // the current, incomplete line
-    bool continuation_{false};  // line_ continues a line that was partly spoken already
-    bool inFence_{false};       // inside a ``` code block
+    QString line_;                  // the current, incomplete line
+    bool continuation_{false};      // line_ continues a line that was partly spoken already
+    bool inFence_{false};           // inside a ``` code block
+    bool eagerFirstClause_{true};   // flush opening ~40-char clause immediately for low-latency TTS start
+    bool firstEmitted_{false};      // at least one speakable chunk has left this stream
 };
 
 } // namespace nexa

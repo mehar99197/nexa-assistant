@@ -443,7 +443,8 @@ QHttpServerResponse RemoteServer::liveFrameRoute(const QHttpServerRequest &reque
         return noStore(QHttpServerResponse(QJsonObject{{u"error"_s, tr("Invalid or missing device token.")}},
                                            QHttpServerResponse::StatusCode::Unauthorized));
     }
-    if (!host_->liveState().active) {
+    const remote::LiveState liveState = host_->liveState();
+    if (!liveState.active || liveState.screenBlinded) {
         return noStore(QHttpServerResponse(QHttpServerResponse::StatusCode::NotFound));
     }
     const QByteArray jpeg = host_->liveFrameJpeg();
@@ -521,6 +522,11 @@ void RemoteServer::acceptSockets() {
                 const QString overlay = host_->liveOverlayJson();
                 if (!overlay.isEmpty()) session->send(remote::liveOverlay(overlay));
             }
+            if (host_->supportsContinuitySync()) {
+                session->send(remote::sessionsState(host_->sessionsSnapshot(/*includeTurns=*/true)));
+                session->send(remote::missionState(host_->missionSnapshot()));
+                session->send(remote::proactiveState(host_->proactiveItems()));
+            }
             emit clientsChanged(clientCount());
         });
         connect(session, &RemoteSession::textRequest, this,
@@ -533,6 +539,18 @@ void RemoteServer::acceptSockets() {
         connect(session, &RemoteSession::liveActionRequested, this,
                 [this](const QString &action, const QString &arg, quint64 id, bool allow) {
                     host_->handleLiveAction(action, arg, id, allow);
+                });
+        connect(session, &RemoteSession::sessionActionRequested, this,
+                [this](const QString &action, const QString &target, const QString &arg, bool allow) {
+                    host_->handleSessionAction(action, target, arg, allow);
+                });
+        connect(session, &RemoteSession::missionActionRequested, this,
+                [this](const QString &action, quint64 id, const QString &arg) {
+                    host_->handleMissionAction(action, id, arg);
+                });
+        connect(session, &RemoteSession::proactiveActionRequested, this,
+                [this](const QString &action, const QString &target, const QString &arg, bool allow) {
+                    host_->handleProactiveAction(action, target, arg, allow);
                 });
         connect(session, &RemoteSession::closed, this, [this, session] {
             sessions_.removeOne(session);
@@ -713,6 +731,26 @@ void RemoteServer::onLiveReplySpeak(const QString &text) {
         self->speeches_.insert(id, Speech{wav.value(), QDateTime::currentDateTimeUtc().addSecs(kSpeechLifetimeSeconds)});
         to->send(remote::speech(u"/speech/%1.wav"_s.arg(id)));
     });
+}
+
+void RemoteServer::onSessionsChanged(bool includeTurns) {
+    if (clientCount() <= 0) return;
+    broadcast(remote::sessionsState(host_->sessionsSnapshot(includeTurns)));
+}
+
+void RemoteServer::onMissionChanged() {
+    if (clientCount() <= 0) return;
+    broadcast(remote::missionState(host_->missionSnapshot()));
+}
+
+void RemoteServer::onProactiveChanged() {
+    if (clientCount() <= 0) return;
+    broadcast(remote::proactiveState(host_->proactiveItems()));
+}
+
+void RemoteServer::onProactiveAlert(const remote::RemoteProactiveAlert &alert) {
+    if (clientCount() <= 0) return;
+    broadcast(remote::proactiveAlert(alert));
 }
 
 void RemoteServer::setRoutes(const QList<RemoteRoute> &routes) {

@@ -258,6 +258,30 @@ TEST_CASE("RemoteProtocol round-trips Nexa Live state, frame notifications, over
     REQUIRE(decodedState->live);
     CHECK(*decodedState->live == st);
 
+    // OpenAI Realtime engine state, availability flag, and Privacy Shield screenBlinded round-trip cleanly.
+    remote::LiveState oaiState = st;
+    oaiState.engine = u"openai-realtime"_s;
+    oaiState.engineLabel = u"OpenAI Realtime"_s;
+    oaiState.openAiRealtimeAvailable = true;
+    oaiState.screenBlinded = true;
+    const auto decodedOai = remote::decodeServer(remote::liveState(oaiState));
+    REQUIRE(decodedOai);
+    REQUIRE(decodedOai->live);
+    CHECK(decodedOai->live->engine == u"openai-realtime"_s);
+    CHECK(decodedOai->live->engineLabel == u"OpenAI Realtime"_s);
+    CHECK(decodedOai->live->openAiRealtimeAvailable);
+    CHECK(decodedOai->live->screenBlinded);
+    CHECK(*decodedOai->live == oaiState);
+
+    // Backwards compatibility: legacy live_state without screenBlinded / openAiRealtimeAvailable defaults cleanly to false.
+    const auto legacyOai = remote::decodeServer(
+        R"({"t":"live_state","active":true,"phase":"watching","mode":"act","engine":"openai-realtime","engineLabel":"OpenAI Realtime"})");
+    REQUIRE(legacyOai);
+    REQUIRE(legacyOai->live);
+    CHECK(legacyOai->live->engine == u"openai-realtime"_s);
+    CHECK_FALSE(legacyOai->live->screenBlinded);
+    CHECK_FALSE(legacyOai->live->openAiRealtimeAvailable);
+
     const auto decodedFrame = remote::decodeServer(remote::liveFrame(99, 1280, 720, 1920, 1080));
     REQUIRE(decodedFrame);
     CHECK(decodedFrame->type == Type::LiveFrame);

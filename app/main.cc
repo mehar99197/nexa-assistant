@@ -5,6 +5,7 @@
 #include "app/LiveOverlayWindow.h"
 #include "app/MainWindow.h"
 #include "app/PhoneLink.h"
+#include "app/QuickAssistPalette.h"
 #include "app/RemoteAccess.h"
 #include "app/RemoteBridge.h"
 #include "app/SingleInstance.h"
@@ -16,8 +17,12 @@
 #include "core/agent/AppContext.h"
 #include "core/Logging.h"
 #include "core/ai/GeminiLiveSession.h"
+#include "core/ai/OpenAiRealtimeSession.h"
 #include "core/ai/ProgramLookup.h"
 #include "core/ai/ProviderRegistry.h"
+#include "core/live/LiveSafety.h"
+#include "core/live/PrivacyShield.h"
+#include "core/tools/ToolArguments.h"
 #include "core/audit/AuditLog.h"
 #include "core/config/ConfigStore.h"
 #include "core/config/Portable.h"
@@ -26,16 +31,21 @@
 #include "core/intent/MissionIntents.h"
 #include "core/intent/PcIntents.h"
 #include "core/intent/PhoneIntents.h"
+#include "core/intent/ProactiveIntents.h"
 #include "core/net/HttpClient.h"
 #include "core/policy/PanicController.h"
 #include "core/memory/MemoryStore.h"
 #include "core/memory/MemoryTools.h"
+#include "core/proactive/ProactiveEngine.h"
+#include "core/proactive/ProactiveTools.h"
+#include "core/session/SessionStore.h"
 #include "core/policy/PolicyEngine.h"
 #include "core/skills/SkillCatalog.h"
 #include "core/skills/SkillTools.h"
 #include "core/tools/ToolExecutor.h"
 #include "core/tools/ToolRegistry.h"
 #include "system/SystemTools.h"
+#include "system/a11y/ActiveWindowTracker.h"
 #include "system/files/AttachmentLoader.h"
 #include "system/office/OfficeTools.h"
 #include "remote/LocalApiServer.h"
@@ -98,6 +108,7 @@
 #include <QFileInfo>
 #include <QIcon>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMessageBox>
@@ -108,6 +119,10 @@
 #include <QSet>
 #include <QSslCertificate>
 #include <QSslConfiguration>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 #include <QTimer>
 #include <cstdio>
@@ -446,6 +461,7 @@ int main(int argc, char *argv[]) {
     AssetDownloader assets(engines.userDataDir());
     MprisController media;
     FileAccess files;
+    files.setExtraRoots(config.agent.workspaceFolders);
     ScreenCapture screen;
 
     // Root commands and input injection go through nexa-helper, which is started by D-Bus only
@@ -532,6 +548,8 @@ int main(int argc, char *argv[]) {
     // whether the screen is shared.
     AtspiBus a11y;
     AtspiScreenReader screenReader(&a11y);
+    ActiveWindowTracker activeWindowTracker(&screenReader);
+    activeWindowTracker.setBlockedApps(config.live.privacyBlockedApps);
     AppController *screenGate = nullptr;
     registerScreenTools(tools, ScreenServices{.reader = &screenReader,
                                               .input = [&input] { return input.current(); },
@@ -561,8 +579,11 @@ int main(int argc, char *argv[]) {
                 } else if (kind == u"drag_end"_s) {
                     liveOverlay.moveAiCursor(screenPos, refSize, u"Drop"_s);
                     liveOverlay.showDragTrail(*lastDragStart, screenPos, refSize);
-                } else if (kind == u"move"_s || kind == u"hover"_s || kind == u"scroll"_s) {
-                    liveOverlay.moveAiCursor(screenPos, refSize, kind == u"scroll"_s ? u"Scroll"_s : QString());
+                } else if (kind == u"move"_s || kind == u"hover"_s || kind == u"scroll"_s || kind == u"zoom"_s) {
+                    const QString badge = kind == u"scroll"_s ? u"Scroll"_s
+                                        : kind == u"zoom"_s   ? u"Zoom"_s
+                                                              : QString();
+                    liveOverlay.moveAiCursor(screenPos, refSize, badge);
                 } else if (kind == u"multi_click"_s) {
                     liveOverlay.showClickRipple(screenPos, refSize);
                 } else {
@@ -585,6 +606,9 @@ int main(int argc, char *argv[]) {
             },
             .parkUserCursor = [&screenGate] {
                 return screenGate ? screenGate->config().live.parkUserCursor : false;
+            },
+            .onBatchMetrics = [&liveControllerPtr](qint64 actionMs, qint64 settleMs, double visualChangeScore) {
+                if (liveControllerPtr) liveControllerPtr->noteActionMetrics(actionMs, settleMs, visualChangeScore);
             },
         });
     registerOverlayTools(
@@ -652,11 +676,18 @@ int main(int argc, char *argv[]) {
     SkillCatalog skills;
     syncSkillTools(tools, &skills, config.skills);
 
+    SessionStore sessions;
+    if (const Result<void> loaded = sessions.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    ProactiveEngine proactive(ProactiveEngine::defaultPath(), &http);
+    if (const Result<void> loaded = proactive.load(); !loaded) qCWarning(lcConfig).noquote() << loaded.error().message;
+    registerProactiveTools(tools, &proactive);
+
     // Fast path (no model) for common phrases; order = priority
     IntentRouter router([&tools](const QString &tool) { return tools.contains(tool); });
     router.add(std::make_unique<ControlIntent>());
     router.add(std::make_unique<TaskIntent>());      // the mission board: "pause task two", "approve", "status"
     router.add(std::make_unique<MemoryIntent>());    // after the stops: "forget it" stays one
+    router.add(std::make_unique<ProactiveIntent>()); // timers, reminders, sessions & Quick Assist (EN + Roman-Urdu/Urdu)
     router.add(std::make_unique<PhoneIntent>());     // before the PC's: "open youtube on my phone"
     router.add(std::make_unique<MediaIntent>());
     router.add(std::make_unique<AudioIntent>());
@@ -690,7 +721,10 @@ int main(int argc, char *argv[]) {
                     .claimsBrowserApp = [&browser](const QString &app) { return browser.claimsBrowserApp(app); },
                     .ensureBrowserReady = [&browser](std::function<void(bool)> done) { browser.ensureReady(std::move(done)); },
                     .inputLock = &inputLock,
-                    .account = &account},
+                    .account = &account,
+                    .sessions = &sessions,
+                    .proactive = &proactive,
+                    .activeWindow = [&activeWindowTracker] { return activeWindowTracker.current(); }},
         std::move(config), SystemInfo::summary());
     screenGate = &controller;
     QObject::connect(&browser, &BrowserService::notice, &controller, &AppController::notify);
@@ -759,6 +793,7 @@ int main(int argc, char *argv[]) {
                                : reason == FinishReason::Cancelled ? u"cancelled"_s
                                                                    : u"other"_s);
     });
+    remoteBridge.connectContinuity(&remote);
     const auto applyRemote = [&remote, &remoteBridge, &remoteAccess, &phone, &controller](const Config &updated) {
         remoteBridge.applyConfig(controller.runtimeConfig());
         remoteAccess.apply(updated.remote);
@@ -808,7 +843,8 @@ int main(int argc, char *argv[]) {
     applyLocalApi(controller.config());
 
     QObject::connect(&controller, &AppController::configChanged, &app,
-                     [applyAndroid, applyRemote, applyLocalApi, &mcp, &browser, &tools, &memory, &skills](const Config &updated) {
+                     [applyAndroid, applyRemote, applyLocalApi, &mcp, &browser, &tools, &memory, &skills, &files,
+                      &activeWindowTracker](const Config &updated) {
                          applyAndroid(updated.android);
                          applyRemote(updated);
                          applyLocalApi(updated);
@@ -816,6 +852,9 @@ int main(int argc, char *argv[]) {
                          browser.apply(updated.browser);
                          syncMemoryTools(tools, &memory, updated.memory);
                          syncSkillTools(tools, &skills, updated.skills);
+                         files.setExtraRoots(updated.agent.workspaceFolders);
+                         activeWindowTracker.setBlockedApps(updated.live.privacyBlockedApps);
+                         if (!updated.agent.activeWindowAwareness) activeWindowTracker.setEnabled(false);
                      });
 
     // Nexa Phone paired over adb (--pair-phone, Settings → Android): the web remote is switched on
@@ -870,6 +909,25 @@ int main(int argc, char *argv[]) {
                                    .updater = &updater},
                       AuditLog::defaultPath());
     if (!runDesign.isEmpty() || !runPalette.isEmpty()) window.wear(runPalette, runDesign);
+    const bool screenshotRun = parser.isSet(screenshotOption) || parser.isSet(settingsShotsOption);
+    if (!screenshotRun && sessions.activeSession() && !sessions.activeSession()->turns.isEmpty()) {
+        window.restoreSessionTranscript(*sessions.activeSession());
+    }
+    QuickAssistPalette quickAssist(&controller, [&input] { return input.current(); }, &window);
+    QObject::connect(&quickAssist, &QuickAssistPalette::openInChatRequested, &window,
+                     [&controller, &window](const QString &prompt, const QString &answer) {
+                         controller.importQuickAssistTurn(prompt, answer);
+                         window.show();
+                         window.raise();
+                         window.activateWindow();
+                     });
+    const auto summonQuickAssist = [&quickAssist, &controller] {
+        // Respect Privacy Shield if active-window awareness noticed a protected window in front.
+        const ActiveWindowInfo fg = controller.activeWindowInfo();
+        quickAssist.summon(std::nullopt, fg.sensitive, fg.privacyReason);
+    };
+    // MainWindow::connectController already forwards AppController::quickAssistRequested -> MainWindow::quickAssistRequested.
+    QObject::connect(&window, &MainWindow::quickAssistRequested, &quickAssist, summonQuickAssist);
     const auto syncRemoteTheme = [&window, &remote] {
         remote.setTheme(remoteThemeStyle(window.theme(), window.design()));
     };
@@ -900,6 +958,60 @@ int main(int argc, char *argv[]) {
         }
         return summarize(request.question, 96);
     };
+    const auto liveApprovalTarget = [&screenStream](const ConfirmRequest &request) -> std::pair<std::optional<QPoint>, QSize> {
+        const bool screenSpace =
+            request.arguments.value(u"space"_s).toString().trimmed().compare(u"screen"_s, Qt::CaseInsensitive) == 0;
+        QSize refSize;
+        if (const auto frame = screenStream.latestFrame()) {
+            const QSize candidate = screenSpace ? frame->realSize : frame->imageSize;
+            if (candidate.isValid() && !candidate.isEmpty()) refSize = candidate;
+        }
+        const auto extractXY = [](const QJsonObject &obj) -> std::optional<QPoint> {
+            const std::optional<int> x = toolargs::intArg(obj, u"x"_s);
+            const std::optional<int> y = toolargs::intArg(obj, u"y"_s);
+            if (x && y && *x >= 0 && *y >= 0) return QPoint(*x, *y);
+            return std::nullopt;
+        };
+        const auto extractArr = [](const QJsonValue &val) -> QJsonArray {
+            if (val.isArray()) return val.toArray();
+            if (val.isString()) {
+                const QJsonDocument doc = QJsonDocument::fromJson(val.toString().trimmed().toUtf8());
+                if (doc.isArray()) return doc.array();
+            }
+            return {};
+        };
+        if (request.tool == u"screen_act"_s) {
+            std::optional<QPoint> firstPt;
+            for (const QJsonValue &stepVal : extractArr(request.arguments.value(u"actions"_s))) {
+                if (!stepVal.isObject()) continue;
+                const QJsonObject step = stepVal.toObject();
+                const QJsonObject singleBatch{{u"actions"_s, QJsonArray{step}}};
+                const bool stepSensitive = LiveSafety::looksSensitiveTextOrAction(u"screen_act"_s, singleBatch);
+                if (const auto pt = extractXY(step)) {
+                    if (stepSensitive) return {pt, refSize};
+                    if (!firstPt) firstPt = pt;
+                }
+                for (const QJsonValue &tVal : extractArr(step.value(u"targets"_s))) {
+                    if (!tVal.isObject()) continue;
+                    const QJsonObject targetObj = tVal.toObject();
+                    if (const auto pt = extractXY(targetObj)) {
+                        const QJsonObject singleTargetBatch{
+                            {u"actions"_s, QJsonArray{QJsonObject{{u"op"_s, u"multi_click"_s},
+                                                                  {u"targets"_s, QJsonArray{targetObj}}}}}};
+                        if (LiveSafety::looksSensitiveTextOrAction(u"screen_act"_s, singleTargetBatch)) {
+                            return {pt, refSize};
+                        }
+                        if (!firstPt) firstPt = pt;
+                    }
+                }
+            }
+            if (firstPt) return {firstPt, refSize};
+        } else if (const auto pt = extractXY(request.arguments)) {
+            return {pt, refSize};
+        }
+        return {std::nullopt, refSize};
+    };
+    screenStream.setFastScaling(controller.config().live.lowLatencyMode);
     LiveModeController liveController(
         LiveModeDeps{
             .app = &controller,
@@ -910,6 +1022,9 @@ int main(int argc, char *argv[]) {
             .hud = &liveHud,
             .createLiveSession = []() -> std::unique_ptr<ILiveSession> {
                 return std::make_unique<GeminiLiveSession>();
+            },
+            .createOpenAiRealtimeSession = []() -> std::unique_ptr<ILiveSession> {
+                return std::make_unique<OpenAiRealtimeSession>();
             },
             .audioPlayer = &liveAudioPlayer,
             .onMainWindowToggle = [&window](bool collapsed) {
@@ -943,7 +1058,7 @@ int main(int argc, char *argv[]) {
     QObject::connect(&liveController, &LiveModeController::liveReplyCompleted, &remote, &RemoteServer::onLiveReplySpeak);
     QObject::connect(&screenStream, &IScreenStream::frameReady, &remote,
                      [&remote, &liveController](const ScreenFrame &frame) {
-                         if (!liveController.isActive() || frame.jpeg.isEmpty()) return;
+                         if (!liveController.state().screenWatchActive() || frame.jpeg.isEmpty()) return;
                          remote.onLiveFrameReady(frame.sequence, frame.imageSize.width(), frame.imageSize.height(),
                                                  frame.realSize.width(), frame.realSize.height());
                      });
@@ -961,20 +1076,111 @@ int main(int argc, char *argv[]) {
     QObject::connect(&window, &MainWindow::visualChanged, &liveController,
                      [&window, &liveController] { liveController.applyTheme(window.theme()); });
     QObject::connect(&window, &MainWindow::liveModeRequested, &liveController, &LiveModeController::toggle);
+    // Live Privacy Shield watcher: checks active foreground window title only while Live Mode +
+    // Privacy Shield are active, redacting sensitive windows in RAM before JPEG compression.
+    QTimer privacyShieldTimer;
+    privacyShieldTimer.setInterval(900);
+    auto privacyProbeInFlight = std::make_shared<bool>(false);
+    const auto probePrivacyShield = [&controller, &liveController, &screenStream, &screenReader,
+                                     privacyProbeInFlight] {
+        if (!liveController.isActive() || !controller.config().live.privacyShield) {
+            screenStream.setPrivacyRedacted(false);
+            return;
+        }
+#ifdef Q_OS_WIN
+        Q_UNUSED(screenReader);
+        Q_UNUSED(privacyProbeInFlight);
+        const HWND fg = ::GetForegroundWindow();
+        if (!fg) {
+            screenStream.setPrivacyRedacted(false);
+            return;
+        }
+        wchar_t titleBuf[256]{};
+        const QString title =
+            (::GetWindowTextW(fg, titleBuf, 255) > 0) ? QString::fromWCharArray(titleBuf) : QString();
+        QString appName;
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(fg, &pid);
+        if (pid != 0) {
+            if (HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                wchar_t exeBuf[MAX_PATH]{};
+                DWORD len = MAX_PATH;
+                if (::QueryFullProcessImageNameW(proc, 0, exeBuf, &len) && len > 0) {
+                    appName = QFileInfo(QString::fromWCharArray(exeBuf, int(len))).completeBaseName();
+                }
+                ::CloseHandle(proc);
+            }
+        }
+        const PrivacyAssessment a =
+            PrivacyShield::classifyWindow(appName, title, controller.config().live.privacyBlockedApps);
+        screenStream.setPrivacyRedacted(a.sensitive, a.reason);
+#else
+        if (*privacyProbeInFlight || !screenReader.isAvailable()) return;
+        *privacyProbeInFlight = true;
+        const QStringList blocked = controller.config().live.privacyBlockedApps;
+        const QPointer<LiveModeController> liveGuard(&liveController);
+        const QPointer<ScreenStream> streamGuard(&screenStream);
+        // Use lightweight "windows" scope (top-level window titles only, ~2 ms) so background
+        // Privacy Shield checks never crawl 600-node AT-SPI trees or starve screen_snapshot.
+        screenReader.appsForScope(
+            u"windows"_s,
+            [liveGuard, streamGuard, privacyProbeInFlight, blocked](Result<QList<AtspiApp>> apps) {
+                *privacyProbeInFlight = false;
+                if (!streamGuard) return;
+                if (!liveGuard || !liveGuard->isActive()) {
+                    streamGuard->setPrivacyRedacted(false);
+                    return;
+                }
+                if (!apps) return;
+                const quint64 activeBit = quint64(1) << int(atspi::State::Active);
+                for (const AtspiApp &a : apps.value()) {
+                    for (const atspi::Node &n : a.nodes) {
+                        if ((n.states & activeBit) == 0) continue;
+                        const PrivacyAssessment res = PrivacyShield::classifyWindow(a.name, n.name, blocked);
+                        streamGuard->setPrivacyRedacted(res.sensitive, res.reason);
+                        return;
+                    }
+                }
+                streamGuard->setPrivacyRedacted(false);
+            });
+#endif
+    };
+    QObject::connect(&privacyShieldTimer, &QTimer::timeout, &app, probePrivacyShield);
+    QObject::connect(&controller, &AppController::configChanged, &screenStream,
+                     [&screenStream, &liveController, &privacyShieldTimer, probePrivacyShield](const Config &updated) {
+                         screenStream.setFastScaling(updated.live.lowLatencyMode);
+                         if (!updated.live.privacyShield) {
+                             privacyShieldTimer.stop();
+                             screenStream.setPrivacyRedacted(false);
+                         } else if (liveController.isActive()) {
+                             probePrivacyShield();
+                             if (!privacyShieldTimer.isActive()) privacyShieldTimer.start();
+                         }
+                     });
     QObject::connect(&liveController, &LiveModeController::activeChanged, &window,
-                     [&window, &controller, &executor, &liveController, liveApprovalSummary](bool active) {
+                     [&window, &controller, &executor, &liveController, &screenStream, &privacyShieldTimer,
+                      probePrivacyShield, liveApprovalSummary, liveApprovalTarget](bool active) {
                          window.setLiveModeActive(active);
                          controller.setLiveModeActive(active);
                          if (active) {
+                             if (controller.config().live.privacyShield) {
+                                 // Probe immediately at t=0 so an already-open password manager or incognito
+                                 // window is redacted before the first live frame is emitted.
+                                 probePrivacyShield();
+                                 privacyShieldTimer.start();
+                             }
                              executor.setLiveConfirmer(
-                                 [&liveController, liveApprovalSummary](const ConfirmRequest &request,
-                                                                        std::function<void(bool)> answer) {
+                                 [&liveController, liveApprovalSummary, liveApprovalTarget](
+                                     const ConfirmRequest &request, std::function<void(bool)> answer) {
+                                     const auto [targetPt, targetRef] = liveApprovalTarget(request);
                                      liveController.presentApproval(request.id, request.tool,
                                                                     liveApprovalSummary(request), request.risk,
-                                                                    std::move(answer));
+                                                                    std::move(answer), targetPt, targetRef);
                                  },
                                  false);
                          } else {
+                             privacyShieldTimer.stop();
+                             screenStream.setPrivacyRedacted(false);
                              executor.setLiveConfirmer({});
                          }
                      });
@@ -1006,25 +1212,34 @@ int main(int argc, char *argv[]) {
                      });
     controller.setVoiceInterceptor([&liveController](const QString &text) {
         if (!liveController.isActive()) return false;
-        // When Gemini Live owns raw 16 kHz mic PCM, ignore duplicate VoicePipeline wake hits.
-        if (liveController.engine() == LiveEngineKind::GeminiLive) return true;
+        // When a native realtime engine owns raw 16 kHz mic PCM, ignore duplicate VoicePipeline wake hits.
+        if (LiveModeController::isRealtimeEngine(liveController.engine())) return true;
         return liveController.handleVoiceUtterance(text);
     });
     auto *liveShortcut = new QAction(&window);
     liveShortcut->setShortcut(QKeySequence(u"Ctrl+Space"_s));
     QObject::connect(liveShortcut, &QAction::triggered, &liveController, &LiveModeController::toggle);
     window.addAction(liveShortcut);
-    QObject::connect(&shortcuts, &GlobalShortcuts::pressed, &liveController, [&liveController](const QString &id) {
-        if (id == u"live_mode"_s) liveController.toggle();
-    });
+    QObject::connect(&shortcuts, &GlobalShortcuts::pressed, &liveController,
+                     [&liveController, summonQuickAssist](const QString &id) {
+                         if (id == u"live_mode"_s) liveController.toggle();
+                         else if (id == u"quick_assist"_s) summonQuickAssist();
+                     });
 
     const bool scriptedRun = parser.isSet(askOption) || parser.isSet(screenshotOption)
         || parser.isSet(settingsShotsOption) || parser.isSet(hearOption) || parser.isSet(newInstanceOption)
         || parser.isSet(voiceFileOption) || parser.isSet(sayOption);
     if (!scriptedRun) {
+        proactive.start();
+        activeWindowTracker.setEnabled(controller.config().agent.activeWindowAwareness);
+        QObject::connect(&controller, &AppController::configChanged, &activeWindowTracker,
+                         [&activeWindowTracker](const Config &updated) {
+                             activeWindowTracker.setEnabled(updated.agent.activeWindowAwareness);
+                         });
         shortcuts.bind({
             {u"talk"_s, QObject::tr("Talk to Nexa (hold to speak)"), u"CTRL+ALT+space"_s},
             {u"live_mode"_s, QObject::tr("Toggle Nexa Live Mode"), u"CTRL+space"_s},
+            {u"quick_assist"_s, QObject::tr("Quick Assist on selected/clipboard text"), u"CTRL+SHIFT+space"_s},
             {u"panic"_s, QObject::tr("Stop everything Nexa is doing"), u"CTRL+ALT+Escape"_s},
         });
     }

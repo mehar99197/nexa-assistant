@@ -37,6 +37,7 @@ public:
 
     void sendAudioPcm16k(const QByteArray &pcm16kMono) override;
     void sendVideoFrameJpeg(const QByteArray &jpegBytes) override;
+    void clearScreenContext() override;
     void sendUserText(const QString &text, bool endOfTurn = true) override;
     void sendToolResponse(const QString &callId, const QString &toolName,
                           const QString &resultText, bool ok = true,
@@ -47,9 +48,6 @@ public:
     void setSetupTimeoutMs(int timeoutMs);
     void setMaxVideoBacklogBytes(qint64 bytes);
     quint64 droppedVideoFrames() const { return droppedVideoFrames_; }
-
-signals:
-    void goAwayReceived(const QString &timeLeft);
 
 private:
     struct PendingText {
@@ -92,6 +90,7 @@ private:
     bool closingIntentional_{false};
     bool failedEmitted_{false};
     bool localInterruptPending_{false};
+    int socketCallbackDepth_{0};
 };
 
 } // namespace nexa

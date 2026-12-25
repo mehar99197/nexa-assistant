@@ -36,6 +36,8 @@ add_library(nexa_core STATIC
     ai/GeminiProvider.h ai/GeminiProvider.cc
     ai/GeminiLiveProtocol.h ai/GeminiLiveProtocol.cc
     ai/GeminiLiveSession.h ai/GeminiLiveSession.cc
+    ai/OpenAiRealtimeProtocol.h ai/OpenAiRealtimeProtocol.cc
+    ai/OpenAiRealtimeSession.h ai/OpenAiRealtimeSession.cc
     ai/IAiProvider.h
     ai/ILiveSession.h
     ai/ToolCallAccumulator.h ai/ToolCallAccumulator.cc
@@ -49,6 +51,7 @@ add_library(nexa_core STATIC
     ai/ProviderChain.h ai/ProviderChain.cc
     ai/ProviderRegistry.h ai/ProviderRegistry.cc
     ai/SseChatStream.h ai/SseChatStream.cc
+    agent/ActiveWindowContext.h agent/ActiveWindowContext.cc
     agent/Agent.h agent/Agent.cc
     agent/AppContext.h agent/AppContext.cc
     agent/Attachments.h agent/Attachments.cc
@@ -75,12 +78,18 @@ add_library(nexa_core STATIC
     intent/MissionIntents.h intent/MissionIntents.cc
     intent/PcIntents.h intent/PcIntents.cc
     intent/PhoneIntents.h intent/PhoneIntents.cc
+    intent/ProactiveIntents.h intent/ProactiveIntents.cc
+    live/LiveMetrics.h live/LiveMetrics.cc
     live/LiveSafety.h live/LiveSafety.cc
     live/LiveSessionState.h live/LiveSessionState.cc
     live/LiveVoiceControl.h live/LiveVoiceControl.cc
+    live/PrivacyShield.h live/PrivacyShield.cc
     live/SteeringQueue.h live/SteeringQueue.cc
     memory/MemoryStore.h memory/MemoryStore.cc
     memory/MemoryTools.h memory/MemoryTools.cc
+    proactive/ProactiveEngine.h proactive/ProactiveEngine.cc
+    proactive/ProactiveTools.h proactive/ProactiveTools.cc
+    session/SessionStore.h session/SessionStore.cc
     mcp/McpClient.h mcp/McpClient.cc
     mcp/McpConnectors.h mcp/McpConnectors.cc
     mcp/McpTransport.h mcp/McpTransport.cc

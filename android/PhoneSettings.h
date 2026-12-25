@@ -7,6 +7,13 @@
 
 namespace nexa {
 
+// Which direct on-device provider Phone Live uses when not mirroring a paired PC:
+//   - Auto: Nexa AI automatically when the account holds a verified Pro/Team `nexaAi` entitlement
+//           (no third-party API key needed), else Gemini Live if a Gemini key is configured.
+//   - NexaAi: strictly requires verified Pro/Team `nexaAi` entitlement (fail-closed).
+//   - GeminiLive: direct Gemini Live WebSocket using the user's own Gemini API key.
+enum class PhoneLiveProvider { Auto, NexaAi, GeminiLive };
+
 // What the phone remembers between runs: where Nexa is, the token pairing handed out, the
 // certificate fingerprint the user trusted, and the name this phone gave itself (Repository over
 // QSettings — on Android that is the app's private storage; nothing in it leaves the phone).
@@ -31,7 +38,15 @@ public:
     // Unpaired: the token goes, the address stays for the next time.
     void forgetToken();
 
-    // Direct Phone Nexa Live (Gemini Live WebSocket directly on Android, optional).
+    // Direct Phone Nexa Live provider selection & settings.
+    PhoneLiveProvider liveProvider() const;
+    void setLiveProvider(PhoneLiveProvider provider);
+    QString nexaAiModel() const;
+    void setNexaAiModel(const QString &model);
+    QString nexaAiVoice() const;
+    void setNexaAiVoice(const QString &voice);
+
+    // Direct Phone Gemini Live (optional bring-your-own-key WebSocket).
     QString geminiApiKey() const;
     void setGeminiApiKey(const QString &apiKey);
     QString geminiModel() const;

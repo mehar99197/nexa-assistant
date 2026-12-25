@@ -1,5 +1,6 @@
 #pragma once
 
+#include "remote/RemoteProtocol.h"
 #include "ui/NexaCoreSpec.h"
 #include "ui/NexaTheme.h"
 
@@ -22,10 +23,6 @@ class QListWidgetItem;
 class QToolButton;
 
 namespace nexa {
-
-namespace remote {
-struct ThemeStyle;
-}
 
 class ElidedLabel;
 class MessageDelegate;
@@ -63,6 +60,8 @@ public:
     void setHandsFree(bool enabled);
     void setLiveActive(bool active);
     bool isMoreOpen() const;
+    bool isHubOpen() const;
+    void openHub(int tab = 0);                  // 0 = Chats, 1 = Mission, 2 = Timers & Watchers
     void closeMore();
     void clear();
     // Hardcore mode: the PC's keyboard and mouse are locked (a red bar with Unlock PC), and until when.
@@ -71,6 +70,12 @@ public:
     void addApproval(quint64 id, const QString &agent, const QString &tool, const QString &question);
     void settleApproval(quint64 id);
     void clearApprovals();
+    // Cross-device continuity sync (Pillar 4): Chat Sessions, Mission Control tasks, Proactive timers & alerts.
+    void setSessionsSnapshot(const remote::SessionsSnapshot &snapshot);
+    void setMissionSnapshot(const remote::MissionSnapshot &snapshot);
+    void setProactiveItems(const QList<remote::RemoteProactiveItem> &items);
+    void showProactiveAlert(const remote::RemoteProactiveAlert &alert);
+    void dismissProactiveAlert();
 
 signals:
     void askRequested(const QString &text);
@@ -85,6 +90,10 @@ signals:
     void liveRequested();
     void liveGuideRequested();
     void directLiveRequested();
+    void phoneLiveSetupRequested();
+    void sessionActionRequested(const QString &action, const QString &target, const QString &arg, bool allow);
+    void missionActionRequested(const QString &action, quint64 id, const QString &arg);
+    void proactiveActionRequested(const QString &action, const QString &target, const QString &arg, bool allow);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -99,11 +108,35 @@ private:
     void layoutPresence();
     void refreshIcons();
     QWidget *buildMoreSheet();
+    QWidget *buildHubSheet();
+    void rebuildSessionsList();
+    void rebuildMissionList();
+    void rebuildProactiveList();
+    void updateHubBadge();
 
     ThemeTokens tokens_;
     QStackedWidget *views_{nullptr};
     QWidget *chatView_{nullptr};
     QWidget *moreSheet_{nullptr};
+    QWidget *hubSheet_{nullptr};
+    QPushButton *hubButton_{nullptr};
+    QStackedWidget *hubTabs_{nullptr};
+    QPushButton *hubTabChats_{nullptr};
+    QPushButton *hubTabMission_{nullptr};
+    QPushButton *hubTabProactive_{nullptr};
+    QLineEdit *sessionSearchEdit_{nullptr};
+    QVBoxLayout *sessionsListLayout_{nullptr};
+    QLabel *missionSummaryLabel_{nullptr};
+    QLineEdit *missionAddEdit_{nullptr};
+    QVBoxLayout *missionListLayout_{nullptr};
+    QLineEdit *timerDurEdit_{nullptr};
+    QLineEdit *timerLabelEdit_{nullptr};
+    QVBoxLayout *proactiveListLayout_{nullptr};
+    QFrame *proactiveAlertBar_{nullptr};
+    QLabel *proactiveAlertLabel_{nullptr};
+    remote::SessionsSnapshot sessionsSnap_{.includeTurns = false};
+    remote::MissionSnapshot missionSnap_;
+    QList<remote::RemoteProactiveItem> proactiveItems_;
     QPushButton *handsFreeButton_{nullptr};
     ElidedLabel *status_{nullptr};      // cut with "…" to the width there is, never wider than the phone
     NexaCoreWidget *brandCore_{nullptr};

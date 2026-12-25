@@ -75,7 +75,7 @@ void ToolExecutor::execute(const QString &toolName, const QJsonObject &arguments
         return;
     }
 
-    const PolicyDecision decision = policy_->evaluate(tool->spec(), arguments);
+    const PolicyDecision decision = policy_->evaluate(tool->spec(), arguments, context.source);
     if (!decision.needsConfirmation) {
         invoke(id, action, tool, arguments, context, decision.destructive, false);
         return;

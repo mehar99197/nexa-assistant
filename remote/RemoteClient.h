@@ -108,6 +108,10 @@ public:
     // Nexa Live Mode remote controls & authenticated frame fetch.
     bool sendLiveAction(const QString &action, const QString &arg = {}, quint64 id = 0, bool allow = false);
     void fetchLiveFrame(std::function<void(Result<QByteArray>)> done);
+    // Cross-device continuity actions (Pillar 4): Chat Sessions, Mission Control tasks, Proactive timers/watchers.
+    bool sendSessionAction(const QString &action, const QString &target = {}, const QString &arg = {}, bool allow = false);
+    bool sendMissionAction(const QString &action, quint64 id = 0, const QString &arg = {});
+    bool sendProactiveAction(const QString &action, const QString &target = {}, const QString &arg = {}, bool allow = false);
 
     // GET a path on the server — the spoken reply — under the same trust rules.
     void fetch(const QString &path, std::function<void(Result<QByteArray>)> done);
@@ -123,6 +127,10 @@ signals:
     void liveStateChanged(const nexa::remote::LiveState &state);   // PC Nexa Live session updated
     void liveFrameAvailable(quint64 seq, int width, int height, int realWidth, int realHeight);
     void liveOverlayChanged(const QString &sceneJson);             // PC Guide overlay / AI cursor scene
+    void sessionsStateChanged(const nexa::remote::SessionsSnapshot &snapshot);
+    void missionStateChanged(const nexa::remote::MissionSnapshot &snapshot);
+    void proactiveStateChanged(const QList<nexa::remote::RemoteProactiveItem> &items);
+    void proactiveAlertReceived(const nexa::remote::RemoteProactiveAlert &alert);
     void unauthorized(const QString &reason);                       // the token was refused: pair again
     void certificateRejected(const QString &fingerprint);           // not the pinned one; nothing was sent
 

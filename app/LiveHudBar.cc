@@ -182,7 +182,7 @@ void LiveHudBar::buildUi() {
     // ---- Primary compact bar row ----
     auto *mainRow = new QHBoxLayout;
     mainRow->setContentsMargins(0, 0, 0, 0);
-    mainRow->setSpacing(6);
+    mainRow->setSpacing(5);
 
     core_ = new NexaCoreWidget(this);
     core_->setObjectName(u"liveCore"_s);
@@ -196,6 +196,14 @@ void LiveHudBar::buildUi() {
     phaseLabel_->setObjectName(u"livePhaseLabel"_s);
     phaseLabel_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     mainRow->addWidget(phaseLabel_);
+
+    latencyBadge_ = new QLabel(this);
+    latencyBadge_->setObjectName(u"liveLatencyBadge"_s);
+    latencyBadge_->setAlignment(Qt::AlignCenter);
+    latencyBadge_->setMinimumWidth(46);
+    latencyBadge_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    latencyBadge_->hide();
+    mainRow->addWidget(latencyBadge_);
 
     waveform_ = new detail::LiveWaveformWidget(this);
     waveform_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
@@ -252,7 +260,7 @@ void LiveHudBar::buildUi() {
     engineButton_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     engineButton_->setCursor(Qt::PointingHandCursor);
     engineButton_->setFocusPolicy(Qt::NoFocus);
-    engineButton_->setToolTip(tr("Switch Live engine (Gemini Live ↔ active Nexa provider)"));
+    engineButton_->setToolTip(tr("Switch Live engine (Gemini Live ↔ OpenAI Realtime ↔ active Nexa provider)"));
     connect(engineButton_, &QPushButton::clicked, this, &LiveHudBar::engineToggleRequested);
     mainRow->addWidget(engineButton_);
 
@@ -272,7 +280,7 @@ void LiveHudBar::buildUi() {
     textInput_->setObjectName(u"liveTextInput"_s);
     textInput_->setPlaceholderText(tr("Ask or steer… (Ctrl+D)"));
     textInput_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    textInput_->setMinimumWidth(136);
+    textInput_->setMinimumWidth(116);
     textInput_->setClearButtonEnabled(true);
     textInput_->installEventFilter(this);
     connect(textInput_, &QLineEdit::returnPressed, this, &LiveHudBar::submitTextField);
@@ -288,6 +296,20 @@ void LiveHudBar::buildUi() {
     doItButton_->hide();
     connect(doItButton_, &QPushButton::clicked, this, &LiveHudBar::doItForMeRequested);
     mainRow->addWidget(doItButton_);
+
+    // 1-click Screen Privacy Shield toggle (blinds screen vision while keeping voice/text active)
+    privacyButton_ = new QToolButton(this);
+    privacyButton_->setObjectName(u"livePrivacyButton"_s);
+    privacyButton_->setCheckable(true);
+    privacyButton_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    privacyButton_->setCursor(Qt::PointingHandCursor);
+    privacyButton_->setFocusPolicy(Qt::NoFocus);
+    privacyButton_->setToolTip(tr("Privacy Shield: hide screen from AI while keeping voice/text live"));
+    connect(privacyButton_, &QToolButton::clicked, this, [this](bool checked) {
+        setScreenBlinded(checked);
+        emit screenBlindedToggled(checked);
+    });
+    mainRow->addWidget(privacyButton_);
 
     // Stop button (error accent)
     stopButton_ = new QPushButton(tr("Stop"), this);
@@ -450,6 +472,33 @@ void LiveHudBar::applyTheme(const ThemePack &pack) {
             font-family: "%2";
             font-size: 11px;
             font-weight: 700;
+        }
+        QLabel#liveLatencyBadge {
+            background: %3;
+            color: %5;
+            border: 1px solid %4;
+            border-radius: 7px;
+            padding: 2px 6px;
+            font-family: "%2";
+            font-size: 10px;
+            font-weight: 600;
+        }
+        QToolButton#livePrivacyButton {
+            background: %3;
+            color: %1;
+            border: 1px solid %4;
+            border-radius: 9px;
+            padding: 3px 6px;
+            min-width: 20px;
+            min-height: 20px;
+        }
+        QToolButton#livePrivacyButton:hover {
+            background: %9;
+            border-color: %6;
+        }
+        QToolButton#livePrivacyButton:checked {
+            background: %12;
+            border-color: %14;
         }
         QFrame#liveModePill {
             background: %3;
@@ -702,6 +751,37 @@ void LiveHudBar::setInputMode(LiveInputMode inputMode) {
 void LiveHudBar::setMicMuted(bool muted) {
     micMuted_ = muted;
     applyVisualState();
+}
+
+void LiveHudBar::setScreenBlinded(bool blinded) {
+    if (screenBlinded_ == blinded) return;
+    screenBlinded_ = blinded;
+    applyVisualState();
+}
+
+void LiveHudBar::setLatencyMetrics(const QString &badgeText, const QString &tooltip) {
+    if (!latencyBadge_) return;
+    const QString clean = badgeText.trimmed();
+    const bool show = !clean.isEmpty();
+    const bool visibilityChanged = (latencyBadge_->isVisible() != show);
+    const bool textChanged = (latencyBadge_->text() != clean);
+    const bool tipChanged = (latencyBadge_->toolTip() != tooltip);
+    if (!visibilityChanged && !textChanged && !tipChanged) return;
+
+    if (tipChanged) latencyBadge_->setToolTip(tooltip);
+    if (textChanged) latencyBadge_->setText(clean);
+    if (visibilityChanged) latencyBadge_->setVisible(show);
+
+    // Avoid a 2–5 Hz full-window relayout/move jitter on every captured video frame: only re-run
+    // layout geometry when badge visibility toggles or the new text needs more width than allocated.
+    if (visibilityChanged || (textChanged && show && latencyBadge_->sizeHint().width() > latencyBadge_->width())) {
+        latencyBadge_->updateGeometry();
+        refreshLayoutGeometry();
+    }
+}
+
+QString LiveHudBar::latencyBadgeText() const {
+    return latencyBadge_ ? latencyBadge_->text() : QString();
 }
 
 void LiveHudBar::setAudioLevel(double level) {
@@ -971,12 +1051,26 @@ void LiveHudBar::applyVisualState() {
     if (engineButton_) {
         if (engine_ == LiveEngineKind::GeminiLive) {
             engineButton_->setText(tr("Gemini Live"));
+        } else if (engine_ == LiveEngineKind::OpenAiRealtime) {
+            engineButton_->setText(tr("OpenAI Realtime"));
         } else if (!providerLabel_.isEmpty()) {
             engineButton_->setText(providerLabel_);
         } else {
             engineButton_->setText(tr("Universal"));
         }
         engineButton_->updateGeometry();
+    }
+
+    if (privacyButton_) {
+        const QSignalBlocker bp(privacyButton_);
+        privacyButton_->setChecked(screenBlinded_);
+        privacyButton_->setIconSize(QSize(14, 14));
+        privacyButton_->setIcon(NexaIcons::icon(screenBlinded_ ? NexaIcons::Kind::Lock : NexaIcons::Kind::Eye,
+                                                screenBlinded_ ? t.error : t.muted, 14));
+        privacyButton_->setToolTip(
+            screenBlinded_ ? tr("Screen hidden (Privacy Shield ON) — click to resume watching")
+                           : tr("Privacy Shield: click to hide screen from AI while keeping voice/text live"));
+        privacyButton_->updateGeometry();
     }
 
     const bool voiceMutedVisual =

@@ -25,6 +25,7 @@ struct LiveSessionConfig {
     QString systemInstruction;
     QList<ToolSpec> tools;
     bool requestAudioOutput{true};  // false when using Nexa's own ZipVoice/Piper TTS
+    bool lowLatencyVad{true};       // snappy server VAD + immediate barge-in interruption
 };
 
 struct LiveToolCall {
@@ -51,6 +52,9 @@ public:
 
     virtual void sendAudioPcm16k(const QByteArray &pcm16kMono) = 0;
     virtual void sendVideoFrameJpeg(const QByteArray &jpegBytes) = 0;
+    // Clears any queued video frames and, for providers that keep screen frames in server-side
+    // conversation history (e.g. OpenAI Realtime), evicts the active screen item immediately.
+    virtual void clearScreenContext() {}
     virtual void sendUserText(const QString &text, bool endOfTurn = true) = 0;
     virtual void sendToolResponse(const QString &callId, const QString &toolName,
                                   const QString &resultText, bool ok = true,
@@ -68,6 +72,7 @@ signals:
     void toolCallCancelled(const QStringList &callIds);
     void turnComplete();
     void interrupted();
+    void goAwayReceived(const QString &timeLeft);
     void failed(const nexa::Error &error);
 };
 

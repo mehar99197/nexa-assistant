@@ -14,8 +14,10 @@ qt_add_executable(nexa_assistant
     MicButton.h MicButton.cc
     PhoneLink.h PhoneLink.cc
     PhonePanel.h PhonePanel.cc
+    QuickAssistPalette.h QuickAssistPalette.cc
     RemoteAccess.h RemoteAccess.cc
     RemoteBridge.h RemoteBridge.cc
+    SessionHistoryDrawer.h SessionHistoryDrawer.cc
     SingleInstance.h SingleInstance.cc
     TrayIcon.h TrayIcon.cc
     SettingsDialog.h SettingsDialog.cc

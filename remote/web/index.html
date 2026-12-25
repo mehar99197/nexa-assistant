@@ -14,8 +14,63 @@
 <body>
 <header>
   <span class="brand"><span id="brand-core" class="core core-mark" aria-hidden="true"></span>Nexa</span>
-  <span id="status" class="pill"><span class="dot" aria-hidden="true"></span><span id="status-text">connecting…</span></span>
+  <div class="header-right">
+    <button id="hub-open" type="button" class="hub-trigger" aria-label="Open workspace hub" aria-expanded="false" aria-controls="hub-drawer" hidden>Hub</button>
+    <span id="status" class="pill"><span class="dot" aria-hidden="true"></span><span id="status-text">connecting…</span></span>
+  </div>
 </header>
+
+<dialog class="Drawer" id="hub-drawer" aria-label="Workspace continuity drawer">
+  <div class="Drawer-scroller">
+    <div class="Drawer-sheet">
+      <div class="drawer-header">
+        <div class="drawer-tabs" role="tablist" aria-label="Continuity sections">
+          <button id="tab-chats" type="button" role="tab" aria-selected="true" aria-controls="panel-chats" class="tab-btn active">Chats</button>
+          <button id="tab-mission" type="button" role="tab" aria-selected="false" aria-controls="panel-mission" class="tab-btn">Mission</button>
+          <button id="tab-proactive" type="button" role="tab" aria-selected="false" aria-controls="panel-proactive" class="tab-btn">Timers</button>
+        </div>
+        <button id="hub-close" type="button" class="drawer-close" aria-label="Close workspace hub" autofocus>×</button>
+      </div>
+
+      <section id="panel-chats" role="tabpanel" aria-labelledby="tab-chats" class="drawer-panel">
+        <div class="drawer-toolbar">
+          <input id="session-search" type="search" placeholder="Search saved chats…" aria-label="Search saved chats">
+          <button id="session-new" type="button" class="primary compact-btn">+ New</button>
+        </div>
+        <ul id="sessions-list" class="hub-list"></ul>
+      </section>
+
+      <section id="panel-mission" role="tabpanel" aria-labelledby="tab-mission" class="drawer-panel" hidden>
+        <p id="mission-summary" class="hub-summary">Mission Control board is clear.</p>
+        <div class="drawer-toolbar">
+          <button id="mission-pause-all" type="button" class="compact-btn">Pause all</button>
+          <button id="mission-stop-all" type="button" class="compact-btn">Stop all</button>
+        </div>
+        <form id="mission-add-form" class="drawer-toolbar" autocomplete="off">
+          <input id="mission-add-input" type="text" placeholder="Add background task…" aria-label="Add background task">
+          <button type="submit" class="primary compact-btn">Add</button>
+        </form>
+        <ul id="mission-list" class="hub-list"></ul>
+      </section>
+
+      <section id="panel-proactive" role="tabpanel" aria-labelledby="tab-proactive" class="drawer-panel" hidden>
+        <div class="drawer-toolbar">
+          <button type="button" class="compact-btn timer-preset" data-sec="60">+1m</button>
+          <button type="button" class="compact-btn timer-preset" data-sec="300">+5m</button>
+          <button type="button" class="compact-btn timer-preset" data-sec="600">+10m</button>
+          <button type="button" class="compact-btn timer-preset" data-sec="1500">+25m</button>
+          <button id="proactive-cancel-all" type="button" class="compact-btn">Clear</button>
+        </div>
+        <form id="timer-add-form" class="drawer-toolbar" autocomplete="off">
+          <input id="timer-dur-input" type="text" placeholder="15m" aria-label="Timer duration">
+          <input id="timer-label-input" type="text" placeholder="Label" aria-label="Timer label">
+          <button type="submit" class="primary compact-btn">Start</button>
+        </form>
+        <ul id="proactive-list" class="hub-list"></ul>
+      </section>
+    </div>
+  </div>
+</dialog>
 
 <section id="pair" hidden>
   <div id="pair-core" class="core core-pair" aria-hidden="true"></div>
@@ -40,6 +95,10 @@
   <section id="lock-bar" hidden role="alert">
     <p id="lock-text">Your PC's keyboard and mouse are locked.</p>
     <button id="unlock" type="button" class="danger">Unlock PC</button>
+  </section>
+  <section id="proactive-banner" hidden role="status" aria-live="assertive">
+    <p id="proactive-banner-text"></p>
+    <button id="proactive-dismiss" type="button" class="compact-btn">Dismiss</button>
   </section>
   <ol id="approvals" aria-live="assertive"></ol>
   <ol id="messages" aria-live="polite"></ol>

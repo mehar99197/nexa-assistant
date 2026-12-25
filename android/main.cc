@@ -6,6 +6,7 @@
 #include "Recorder.h"
 #include "SpeechPlayer.h"
 #include "core/Logging.h"
+#include "core/account/AccountManager.h"
 #include "remote/RemoteClient.h"
 #include "ui/NexaTheme.h"
 
@@ -22,6 +23,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName(u"Nexa"_s);
     QCoreApplication::setApplicationName(u"Nexa Phone"_s);
+    QCoreApplication::setApplicationVersion(QString::fromLatin1(NEXA_VERSION));
     // One line in logcat that says whether OpenSSL is inside this build: Qt for Android has no TLS
     // without it, and then only http://localhost through adb can reach Nexa (plain qWarning: the
     // default category always reaches logcat, whatever the rules).
@@ -56,7 +58,10 @@ int main(int argc, char **argv) {
     nexa::RemoteClient client;
     nexa::Recorder recorder;
     nexa::SpeechPlayer player;
-    nexa::PhoneWindow window(&settings, &client, &recorder, &player);
+    nexa::AccountManager account;
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &account, &nexa::AccountManager::releaseSeat);
+    account.start();
+    nexa::PhoneWindow window(&settings, &client, &recorder, &player, &account);
     window.setScheme(scheme);
 #ifdef Q_OS_ANDROID
     window.showMaximized();

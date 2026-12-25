@@ -48,14 +48,22 @@ std::optional<IntentMatch> ControlIntent::match(const IntentInput &input) const 
     if (task.match(input.normalized).hasMatch()) return IntentMatch{.control = Control::StopTask};
 
     // Bilingual (English + Roman Urdu + Urdu Nastaliq) stop/quiet controls.
-    // Note: Pause/Resume stay with LiveModeController (in Live Mode) and MediaIntent/TaskIntent (outside Live Mode).
+    // Note: Pause/Resume stay with LiveModeController (in Live Mode) and MediaIntent/TaskIntent (outside Live Mode);
+    // Deny ("mat karo") and EndConversation ("bas") stay with TaskIntent outside Live Mode.
     const VoiceControlResult vc = LiveVoiceControl::parse(input.raw);
     switch (vc.kind) {
     case VoiceControlKind::StopEverything: return IntentMatch{.panic = true};
     case VoiceControlKind::StopSpeaking: return IntentMatch{.control = Control::StopSpeaking};
-    case VoiceControlKind::StopTask: return IntentMatch{.control = Control::StopTask};
+    case VoiceControlKind::StopTask:
+        if (input.normalized != u"mat karo"_s && input.normalized != u"مت کرو"_s
+            && input.normalized != u"bas"_s && input.normalized != u"بس"_s) {
+            return IntentMatch{.control = Control::StopTask};
+        }
+        break;
     case VoiceControlKind::Pause:
     case VoiceControlKind::Resume:
+    case VoiceControlKind::HideScreen:
+    case VoiceControlKind::ShowScreen:
     case VoiceControlKind::PreemptAndRun:
     case VoiceControlKind::None: break;
     }
@@ -131,6 +139,26 @@ std::optional<IntentMatch> MediaIntent::match(const IntentInput &input) const {
                           text)
                    .hasMatch()) {
         action = u"previous"_s;
+    } else if (matchWhole(u"(?:gaana|gana|music|song|video|media|گانا|میوزک|ویڈیو)\\s+(?:chalao|chala\\s+do|play\\s+karo|shuru\\s+karo|چلاؤ|چلا\\s+دو|شروع\\s+کرو)"_s,
+                          text)
+                   .hasMatch()) {
+        action = u"play"_s;
+    } else if (matchWhole(u"(?:gaana|gana|music|song|video|media|گانا|میوزک|ویڈیو)\\s+(?:roko|rok\\s+do|pause\\s+karo|روکو|روک\\s+دو|پاز\\s+کرو)"_s,
+                          text)
+                   .hasMatch()) {
+        action = u"pause"_s;
+    } else if (matchWhole(u"(?:gaana|gana|music|song|گانا|میوزک)\\s+(?:band\\s+karo|band\\s+kar\\s+do|بند\\s+کرو)"_s,
+                          text)
+                   .hasMatch()) {
+        action = u"stop"_s;
+    } else if (matchWhole(u"(?:agla|next|اگلا)\\s+(?:gaana|gana|song|track|گانا)(?:\\s+(?:chalao|lagao|چلاؤ|لگاؤ))?"_s,
+                          text)
+                   .hasMatch()) {
+        action = u"next"_s;
+    } else if (matchWhole(u"(?:pichla|previous|پچھلا)\\s+(?:gaana|gana|song|track|گانا)(?:\\s+(?:chalao|lagao|چلاؤ|لگاؤ))?"_s,
+                          text)
+                   .hasMatch()) {
+        action = u"previous"_s;
     } else {
         return std::nullopt;
     }
@@ -166,6 +194,43 @@ std::optional<IntentMatch> AudioIntent::match(const IntentInput &input) const {
             u"(mute|unmute)(?:\\s+(?:the\\s+)?(?:sound|audio|volume|speakers?|computer|pc))?"_s, text);
         m.hasMatch()) {
         return toolMatch(u"mute"_s, {{u"muted"_s, m.captured(1) == u"mute"}});
+    }
+    // Roman-Urdu & Urdu Nastaliq volume & mute commands ("awaaz 50 karo", "آواز بڑھاؤ", "میوٹ کرو")
+    if (QRegularExpressionMatch m = matchWhole(
+            u"(?:awaaz|awaz|volume|sound|آواز|والیوم)\\s+"_s + percent
+                + u"(?:\\s+(?:karo|kar\\s+do|par\\s+karo|set\\s+karo|کرو|کر\\s+دو|پر\\s+کرو))?"_s,
+            text);
+        m.hasMatch()) {
+        return toolMatch(u"set_volume"_s, {{u"level"_s, qMin(m.captured(1).toInt(), 100)}});
+    }
+    if (matchWhole(u"(?:full|poori|puri|پوری|فل)\\s+(?:awaaz|awaz|volume|آواز|والیوم)"
+                   u"|(?:awaaz|awaz|volume|آواز|والیوم)\\s+(?:full|poori|puri|پوری|فل)(?:\\s+(?:karo|kar\\s+do|کرو))?"_s,
+                   text)
+            .hasMatch()) {
+        return toolMatch(u"set_volume"_s, {{u"level"_s, 100}});
+    }
+    if (QRegularExpressionMatch m = matchWhole(
+            u"(?:awaaz|awaz|volume|sound|آواز|والیوم)\\s+"
+            u"(?:(?:"_s + percent + u")\\s+)?"
+            u"(barhao|badhao|barha\\s+do|tez\\s+karo|up\\s+karo|zyada\\s+karo|بڑھاؤ|بڑھا\\s+دو|تیز\\s+کرو|زیادہ\\s+کرو"
+            u"|kam\\s+karo|ahista\\s+karo|halki\\s+karo|down\\s+karo|کم\\s+کرو|آہستہ\\s+کرو|ہلکی\\s+کرو)"_s,
+            text);
+        m.hasMatch()) {
+        const QString dir = m.captured(2);
+        const bool up = dir.startsWith(u"barh"_s) || dir.startsWith(u"badh"_s) || dir.startsWith(u"tez"_s)
+                        || dir.startsWith(u"up"_s) || dir.startsWith(u"zyada"_s)
+                        || dir.startsWith(u"بڑھ"_s) || dir.startsWith(u"تیز"_s) || dir.startsWith(u"زیادہ"_s);
+        const int step = m.captured(1).isEmpty() ? 10 : qMin(m.captured(1).toInt(), 100);
+        return toolMatch(u"set_volume"_s, {{u"change"_s, up ? step : -step}});
+    }
+    if (QRegularExpressionMatch m = matchWhole(
+            u"(?:(?:sound|audio|pc|awaaz|awaz|آواز)\\s+)?(mute|unmute|میوٹ|ان\\s*میوٹ)\\s*(?:karo|kar\\s+do|کرو|کر\\s+دو)"
+            u"|(?:awaaz|awaz|sound|آواز)\\s+(kholo|khol\\s+do|کھولو|کھول\\s+دو)"_s,
+            text);
+        m.hasMatch()) {
+        const QString kw = m.captured(1);
+        const bool muted = (kw == u"mute"_s || kw == u"میوٹ"_s) && m.captured(2).isEmpty();
+        return toolMatch(u"mute"_s, {{u"muted"_s, muted}});
     }
     return std::nullopt;
 }
@@ -225,6 +290,30 @@ std::optional<IntentMatch> ScreenIntent::match(const IntentInput &input) const {
         return IntentMatch{.toolName = u"take_screenshot"_s, .forwardToAgent = true,
                            .agentPrompt = u"Describe what is on my screen."_s, .textToolName = u"screen_snapshot"_s};
     }
+    // Roman-Urdu & Urdu Nastaliq screen sharing & screenshot commands
+    static const QRegularExpression urduShareOn(
+        u"^(?:meri\\s+|apni\\s+)?(?:screen|اسکرین|سکرین)\\s+(?:share\\s+karo|شیئر\\s+کرو)$"_s,
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression urduShareOff(
+        u"^(?:meri\\s+)?(?:screen|اسکرین|سکرین)\\s+(?:share|sharing|شیئر|شیئرنگ)\\s+(?:band\\s+karo|roko|بند\\s+کرو|روکو)$"_s,
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression urduScreenshot(
+        u"^(?:screenshot\\s+(?:lo|le\\s+lo)|screen\\s+ki\\s+tasveer\\s+lo|(?:meri\\s+)?screen\\s+dekho"
+        u"|اسکرین\\s+شاٹ\\s+لو|سکرین\\s+شاٹ\\s+لو|(?:میری\\s+)?اسکرین\\s+دیکھو)$"_s,
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression urduScreenQuestion(
+        u"^(?:(?:meri\\s+)?screen\\s+par\\s+kya\\s+hai|(?:میری\\s+)?(?:اسکرین|سکرین)\\s+پر\\s+کیا\\s+ہے)$"_s,
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    if (urduShareOn.match(text).hasMatch()) return IntentMatch{.shareScreen = true};
+    if (urduShareOff.match(text).hasMatch()) return IntentMatch{.shareScreen = false};
+    if (urduScreenQuestion.match(text).hasMatch()) {
+        return IntentMatch{.toolName = u"take_screenshot"_s, .forwardToAgent = true, .agentPrompt = input.text,
+                           .textToolName = u"screen_snapshot"_s};
+    }
+    if (urduScreenshot.match(text).hasMatch()) {
+        return IntentMatch{.toolName = u"take_screenshot"_s, .forwardToAgent = true,
+                           .agentPrompt = u"Describe what is on my screen."_s, .textToolName = u"screen_snapshot"_s};
+    }
     return std::nullopt;
 }
 
@@ -263,6 +352,30 @@ std::optional<IntentMatch> AppIntent::match(const IntentInput &input) const {
     if (const QRegularExpressionMatch m = gluedClose.match(input.normalized); m.hasMatch()) {
         const QString name = m.captured(1);
         if (catalog_->score(name) >= 0.90) return toolMatch(u"close_app"_s, {{u"name"_s, name}});
+    }
+    // Roman-Urdu & Urdu Nastaliq app open/close ("firefox kholo", "chrome کھولو", "terminal band karo"):
+    // verified against `catalog_->score(name) >= kMinScore` so non-app nouns never match.
+    static const QRegularExpression urduOpenSuffix(
+        u"^(.+?)\\s+(?:app\\s+)?(?:kholo|khol\\s+do|chalao|chala\\s+do|open\\s+karo|start\\s+karo|on\\s+karo"
+        u"|کھولو|کھول\\s+دو|چلاؤ|چلا\\s+دو|آن\\s+کرو)$"_s,
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    if (const QRegularExpressionMatch m = urduOpenSuffix.match(input.normalized); m.hasMatch()) {
+        const QString name = m.captured(1).trimmed();
+        if (catalog_->score(name) >= kMinScore) return toolMatch(u"open_app"_s, {{u"name"_s, name}});
+    }
+    static const QRegularExpression urduOpenPrefix(
+        u"^(?:kholo|khol\\s+do|کھولو|کھول\\s+دو)\\s+(.+?)(?:\\s+app)?$"_s,
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    if (const QRegularExpressionMatch m = urduOpenPrefix.match(input.normalized); m.hasMatch()) {
+        const QString name = m.captured(1).trimmed();
+        if (catalog_->score(name) >= kMinScore) return toolMatch(u"open_app"_s, {{u"name"_s, name}});
+    }
+    static const QRegularExpression urduCloseSuffix(
+        u"^(.+?)\\s+(?:app\\s+)?(?:band\\s+karo|band\\s+kar\\s+do|close\\s+karo|quit\\s+karo|بند\\s+کرو|بند\\s+کر\\s+دو)$"_s,
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    if (const QRegularExpressionMatch m = urduCloseSuffix.match(input.normalized); m.hasMatch()) {
+        const QString name = m.captured(1).trimmed();
+        if (catalog_->score(name) >= kMinScore) return toolMatch(u"close_app"_s, {{u"name"_s, name}});
     }
     return std::nullopt;
 }

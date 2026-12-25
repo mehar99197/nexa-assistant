@@ -226,11 +226,16 @@ RemoteConfig RemoteConfig::fromJson(const QJsonObject &json) {
 }
 
 QJsonObject AgentConfig::toJson() const {
-    return QJsonObject{
+    QJsonObject json{
         {u"maxToolRounds"_s, maxToolRounds},
         {u"autoContinue"_s, autoContinue},
         {u"maxContinuations"_s, maxContinuations},
+        {u"activeWindowAwareness"_s, activeWindowAwareness},
     };
+    if (!workspaceFolders.isEmpty()) {
+        json.insert(u"workspaceFolders"_s, QJsonArray::fromStringList(workspaceFolders));
+    }
+    return json;
 }
 
 AgentConfig AgentConfig::fromJson(const QJsonObject &json) {
@@ -239,6 +244,13 @@ AgentConfig AgentConfig::fromJson(const QJsonObject &json) {
     config.autoContinue = json.value(u"autoContinue"_s).toBool(config.autoContinue);
     config.maxContinuations =
         std::clamp(json.value(u"maxContinuations"_s).toInt(config.maxContinuations), 0, kMaxContinuations);
+    config.activeWindowAwareness = json.value(u"activeWindowAwareness"_s).toBool(config.activeWindowAwareness);
+    for (const QJsonValue &entry : json.value(u"workspaceFolders"_s).toArray()) {
+        const QString folder = entry.toString().trimmed();
+        if (!folder.isEmpty() && !config.workspaceFolders.contains(folder)) {
+            config.workspaceFolders.append(folder);
+        }
+    }
     return config;
 }
 
@@ -394,6 +406,8 @@ QJsonObject LiveConfig::toJson() const {
         {u"engine"_s, engine},
         {u"geminiModel"_s, geminiModel},
         {u"geminiVoice"_s, geminiVoice},
+        {u"openaiRealtimeModel"_s, openaiRealtimeModel},
+        {u"openaiRealtimeVoice"_s, openaiRealtimeVoice},
         {u"useNexaVoice"_s, useNexaVoice},
         {u"smartSafeguards"_s, smartSafeguards},
         {u"mouseTakeover"_s, mouseTakeover},
@@ -403,6 +417,9 @@ QJsonObject LiveConfig::toJson() const {
         {u"defaultMode"_s, defaultMode},
         {u"actionSpeed"_s, actionSpeed},
         {u"parkUserCursor"_s, parkUserCursor},
+        {u"privacyShield"_s, privacyShield},
+        {u"privacyBlockedApps"_s, QJsonArray::fromStringList(privacyBlockedApps)},
+        {u"lowLatencyMode"_s, lowLatencyMode},
     };
 }
 
@@ -410,12 +427,18 @@ LiveConfig LiveConfig::fromJson(const QJsonObject &json) {
     const LiveConfig defaults;
     LiveConfig config;
     const QString engine = json.value(u"engine"_s).toString();
-    if (QStringList{u"auto"_s, u"gemini-live"_s, u"active-provider"_s}.contains(engine)) config.engine = engine;
+    if (QStringList{u"auto"_s, u"gemini-live"_s, u"openai-realtime"_s, u"active-provider"_s}.contains(engine)) {
+        config.engine = engine;
+    }
     const QString model = json.value(u"geminiModel"_s).toString().trimmed();
     config.geminiModel = model.isEmpty() ? defaults.geminiModel : model;
     static const QRegularExpression voiceId(u"^[A-Za-z][A-Za-z0-9_-]{0,31}$"_s);
     const QString voice = json.value(u"geminiVoice"_s).toString().trimmed();
     config.geminiVoice = voiceId.match(voice).hasMatch() ? voice : defaults.geminiVoice;
+    const QString oaiModel = json.value(u"openaiRealtimeModel"_s).toString().trimmed();
+    config.openaiRealtimeModel = oaiModel.isEmpty() ? defaults.openaiRealtimeModel : oaiModel;
+    const QString oaiVoice = json.value(u"openaiRealtimeVoice"_s).toString().trimmed();
+    config.openaiRealtimeVoice = voiceId.match(oaiVoice).hasMatch() ? oaiVoice : defaults.openaiRealtimeVoice;
     config.useNexaVoice = json.value(u"useNexaVoice"_s).toBool(defaults.useNexaVoice);
     config.smartSafeguards = json.value(u"smartSafeguards"_s).toBool(defaults.smartSafeguards);
     config.mouseTakeover = json.value(u"mouseTakeover"_s).toBool(defaults.mouseTakeover);
@@ -427,6 +450,16 @@ LiveConfig LiveConfig::fromJson(const QJsonObject &json) {
     const QString speed = json.value(u"actionSpeed"_s).toString();
     if (speed == u"deliberate"_s || speed == u"balanced"_s || speed == u"fast"_s) config.actionSpeed = speed;
     config.parkUserCursor = json.value(u"parkUserCursor"_s).toBool(defaults.parkUserCursor);
+    config.privacyShield = json.value(u"privacyShield"_s).toBool(defaults.privacyShield);
+    if (json.value(u"privacyBlockedApps"_s).isArray()) {
+        for (const QJsonValue &entry : json.value(u"privacyBlockedApps"_s).toArray()) {
+            const QString clean = entry.toString().trimmed();
+            if (!clean.isEmpty() && !config.privacyBlockedApps.contains(clean, Qt::CaseInsensitive)) {
+                config.privacyBlockedApps.append(clean);
+            }
+        }
+    }
+    config.lowLatencyMode = json.value(u"lowLatencyMode"_s).toBool(defaults.lowLatencyMode);
     return config;
 }
 

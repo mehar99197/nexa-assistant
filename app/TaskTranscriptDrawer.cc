@@ -53,6 +53,12 @@ TaskTranscriptDrawer::TaskTranscriptDrawer(MissionControl *mission, QWidget *par
     header->addWidget(stop_);
     column->addLayout(header);
 
+    checklistLabel_ = new QLabel(this);
+    checklistLabel_->setObjectName(u"sectionNote"_s);
+    checklistLabel_->setWordWrap(true);
+    checklistLabel_->hide();
+    column->addWidget(checklistLabel_);
+
     chat_ = new ChatView(this);
     column->addWidget(chat_, 1);
 
@@ -107,7 +113,13 @@ TaskTranscriptDrawer::TaskTranscriptDrawer(MissionControl *mission, QWidget *par
         chat_->addError(error.message);
     });
     connect(mission_, &MissionControl::taskChanged, this, [this, mine](quint64 id) {
-        if (mine(id)) refreshHeader();
+        if (mine(id)) {
+            refreshHeader();
+            refreshChecklist();
+        }
+    });
+    connect(mission_, &MissionControl::taskChecklistChanged, this, [this, mine](quint64 id) {
+        if (mine(id)) refreshChecklist();
     });
     connect(mission_, &MissionControl::taskRemoved, this, [this, mine](quint64 id) {
         if (!mine(id)) return;
@@ -150,7 +162,20 @@ void TaskTranscriptDrawer::showTask(quint64 id) {
         Q_UNUSED(open);     // a reply still running stays open, and goes on live
     }
     refreshHeader();
+    refreshChecklist();
     input_->setFocus();
+}
+
+void TaskTranscriptDrawer::refreshChecklist() {
+    if (!checklistLabel_) return;
+    const Task *task = mission_->task(task_);
+    if (!task || task->checklist.isEmpty()) {
+        checklistLabel_->clear();
+        checklistLabel_->hide();
+        return;
+    }
+    checklistLabel_->setText(formatChecklistLines(task->checklist));
+    checklistLabel_->show();
 }
 
 void TaskTranscriptDrawer::refreshHeader() {

@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.22)
 #   on the same machine (`./build/android/nexa-phone`);
 # - on its own with the Qt for Android kit, for the APK (README → "The phone app"):
 #     cmake -S android -B build-android -DCMAKE_TOOLCHAIN_FILE=…/android_arm64_v8a/lib/cmake/Qt6/qt.toolchain.cmake …
-project(NexaPhone VERSION 1.7.0 LANGUAGES CXX)
+project(NexaPhone VERSION 2.0.0 LANGUAGES CXX)
 
 set(NEXA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(NEXA_PHONE_STANDALONE OFF)
@@ -14,6 +14,37 @@ if(NOT TARGET nexa_remote)
     set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
+    option(NEXA_DEV_BUILD "Allow development/test license endpoint overrides" OFF)
+    option(NEXA_OBFUSCATE_LICENSE "Enable control-flow & value obfuscation on shipping license checks" ON)
+    set(NEXA_LICENSE_PUBLIC_KEY "" CACHE STRING "Hex-encoded Ed25519 public key for licenses")
+    if(NOT NEXA_LICENSE_PUBLIC_KEY AND EXISTS "${NEXA_ROOT}/packaging/license-public-key.txt")
+        file(READ "${NEXA_ROOT}/packaging/license-public-key.txt" _nexa_pubkey_raw)
+        string(STRIP "${_nexa_pubkey_raw}" _nexa_pubkey_raw)
+        if(_nexa_pubkey_raw)
+            set(NEXA_LICENSE_PUBLIC_KEY "${_nexa_pubkey_raw}")
+        endif()
+    endif()
+    if(NEXA_LICENSE_PUBLIC_KEY)
+        string(LENGTH "${NEXA_LICENSE_PUBLIC_KEY}" NEXA_LICENSE_KEY_LENGTH)
+        if(NOT NEXA_LICENSE_KEY_LENGTH EQUAL 64
+           OR NOT NEXA_LICENSE_PUBLIC_KEY MATCHES "^[0-9a-fA-F]+$")
+            message(FATAL_ERROR
+                "NEXA_LICENSE_PUBLIC_KEY must be exactly 64 hex characters (32-byte Ed25519 public key); "
+                "got ${NEXA_LICENSE_KEY_LENGTH} characters")
+        endif()
+        string(SHA256 NEXA_LICENSE_KEY_DIGEST "${NEXA_LICENSE_PUBLIC_KEY}")
+    elseif(NEXA_DEV_BUILD)
+        set(NEXA_LICENSE_KEY_DIGEST "")
+    else()
+        message(FATAL_ERROR
+            "NEXA_LICENSE_PUBLIC_KEY is required for a non-dev Android build.\n"
+            "  Ensure packaging/license-public-key.txt exists or pass -DNEXA_LICENSE_PUBLIC_KEY=<64-hex>.")
+    endif()
+    if(NOT DEFINED NEXA_CHECK_ROTATION_SEED OR "${NEXA_CHECK_ROTATION_SEED}" STREQUAL "")
+        string(SHA256 _nexa_rot_hash "nexa-license-guard-${PROJECT_VERSION}")
+        string(SUBSTRING "${_nexa_rot_hash}" 0 8 _nexa_rot_hex)
+        set(NEXA_CHECK_ROTATION_SEED "0x${_nexa_rot_hex}u")
+    endif()
     find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Widgets Network WebSockets Multimedia)
     qt_standard_project_setup()
 endif()
@@ -24,6 +55,7 @@ add_library(nexa_phone_ui STATIC
     LaunchIntent.h LaunchIntent.cc
     LivePage.h LivePage.cc
     MessageDelegate.h MessageDelegate.cc
+    NexaAiLiveSession.h NexaAiLiveSession.cc
     PairPage.h PairPage.cc
     PhoneLiveController.h PhoneLiveController.cc
     PhoneSettings.h PhoneSettings.cc
@@ -37,24 +69,48 @@ target_link_libraries(nexa_phone_ui PUBLIC
 )
 if(NEXA_PHONE_STANDALONE)
     # Shared with the PC side, so the two ends cannot drift: the wire format and the client, Nexa's
-    # WAV decoder for the spoken reply, its audio converter for the microphone, the shared Nexa Live
-    # Gemini WebSocket + 24 kHz streaming player + bilingual voice controls, and the look (ui/).
+    # verified account/licence stack for Pro Nexa AI Live, its OpenAI-compatible SSE + voice relay
+    # clients, WAV decoder, audio converter, shared Gemini Live WebSocket + 24 kHz streaming player
+    # + bilingual voice controls, and the look (ui/).
     target_sources(nexa_phone_ui PRIVATE
         "${NEXA_ROOT}/core/Logging.h" "${NEXA_ROOT}/core/Logging.cc"
+        "${NEXA_ROOT}/core/account/AccountManager.h" "${NEXA_ROOT}/core/account/AccountManager.cc"
+        "${NEXA_ROOT}/core/account/CredentialStore.h" "${NEXA_ROOT}/core/account/CredentialStore.cc"
+        "${NEXA_ROOT}/core/account/Entitlements.h" "${NEXA_ROOT}/core/account/Entitlements.cc"
+        "${NEXA_ROOT}/core/account/Guard.h" "${NEXA_ROOT}/core/account/Guard.cc"
+        "${NEXA_ROOT}/core/account/KeyIntegrity.h" "${NEXA_ROOT}/core/account/KeyIntegrity.cc"
+        "${NEXA_ROOT}/core/account/LicenseToken.h" "${NEXA_ROOT}/core/account/LicenseToken.cc"
+        "${NEXA_ROOT}/core/account/Obfuscation.h"
         "${NEXA_ROOT}/core/agent/Persona.h" "${NEXA_ROOT}/core/agent/Persona.cc"
         "${NEXA_ROOT}/core/ai/ChatRequest.h" "${NEXA_ROOT}/core/ai/ChatRequest.cc"
+        "${NEXA_ROOT}/core/ai/ChatStream.h" "${NEXA_ROOT}/core/ai/ChatStream.cc"
         "${NEXA_ROOT}/core/ai/GeminiLiveProtocol.h" "${NEXA_ROOT}/core/ai/GeminiLiveProtocol.cc"
         "${NEXA_ROOT}/core/ai/GeminiLiveSession.h" "${NEXA_ROOT}/core/ai/GeminiLiveSession.cc"
+        "${NEXA_ROOT}/core/ai/IAiProvider.h"
         "${NEXA_ROOT}/core/ai/ILiveSession.h"
+        "${NEXA_ROOT}/core/ai/OpenAiProvider.h" "${NEXA_ROOT}/core/ai/OpenAiProvider.cc"
+        "${NEXA_ROOT}/core/ai/SseChatStream.h" "${NEXA_ROOT}/core/ai/SseChatStream.cc"
+        "${NEXA_ROOT}/core/ai/ToolCallAccumulator.h" "${NEXA_ROOT}/core/ai/ToolCallAccumulator.cc"
+        "${NEXA_ROOT}/core/config/Config.h" "${NEXA_ROOT}/core/config/Config.cc"
+        "${NEXA_ROOT}/core/config/Portable.h" "${NEXA_ROOT}/core/config/Portable.cc"
         "${NEXA_ROOT}/core/live/LiveSessionState.h" "${NEXA_ROOT}/core/live/LiveSessionState.cc"
         "${NEXA_ROOT}/core/live/LiveVoiceControl.h" "${NEXA_ROOT}/core/live/LiveVoiceControl.cc"
+        "${NEXA_ROOT}/core/net/HttpClient.h" "${NEXA_ROOT}/core/net/HttpClient.cc"
+        "${NEXA_ROOT}/core/net/MultipartForm.h" "${NEXA_ROOT}/core/net/MultipartForm.cc"
+        "${NEXA_ROOT}/core/net/SseParser.h" "${NEXA_ROOT}/core/net/SseParser.cc"
         "${NEXA_ROOT}/core/tools/ToolSpec.h" "${NEXA_ROOT}/core/tools/ToolSpec.cc"
         "${NEXA_ROOT}/remote/RemoteClient.h" "${NEXA_ROOT}/remote/RemoteClient.cc"
         "${NEXA_ROOT}/remote/RemoteProtocol.h" "${NEXA_ROOT}/remote/RemoteProtocol.cc"
         "${NEXA_ROOT}/remote/RemoteRoutes.h" "${NEXA_ROOT}/remote/RemoteRoutes.cc"
         "${NEXA_ROOT}/voice/Wav.h" "${NEXA_ROOT}/voice/Wav.cc"
         "${NEXA_ROOT}/voice/capture/AudioConverter.h" "${NEXA_ROOT}/voice/capture/AudioConverter.cc"
+        "${NEXA_ROOT}/voice/stt/CloudRecognizer.h" "${NEXA_ROOT}/voice/stt/CloudRecognizer.cc"
+        "${NEXA_ROOT}/voice/stt/ISpeechRecognizer.h"
+        "${NEXA_ROOT}/voice/tts/AudioFileDecoder.h" "${NEXA_ROOT}/voice/tts/AudioFileDecoder.cc"
+        "${NEXA_ROOT}/voice/tts/CloudSynthesizer.h" "${NEXA_ROOT}/voice/tts/CloudSynthesizer.cc"
+        "${NEXA_ROOT}/voice/tts/ISpeechSynthesizer.h"
         "${NEXA_ROOT}/voice/tts/LiveAudioPlayer.h" "${NEXA_ROOT}/voice/tts/LiveAudioPlayer.cc"
+        "${NEXA_ROOT}/voice/tts/SentenceChunker.h" "${NEXA_ROOT}/voice/tts/SentenceChunker.cc"
         "${NEXA_ROOT}/ui/ElidedLabel.h" "${NEXA_ROOT}/ui/ElidedLabel.cc"
         "${NEXA_ROOT}/ui/NexaCorePainter.h" "${NEXA_ROOT}/ui/NexaCorePainter.cc"
         "${NEXA_ROOT}/ui/NexaCoreSpec.h" "${NEXA_ROOT}/ui/NexaCoreSpec.cc"
@@ -71,15 +127,33 @@ if(NEXA_PHONE_STANDALONE)
         PREFIX "/nexa/ui"
         FILES "${NEXA_ROOT}/ui/theme.qss" "${NEXA_ROOT}/ui/chevron-down.svg" "${NEXA_ROOT}/ui/check.svg"
     )
+    target_compile_definitions(nexa_phone_ui PRIVATE
+        NEXA_VERSION="${PROJECT_VERSION}"
+        $<$<AND:$<BOOL:${NEXA_OBFUSCATE_LICENSE}>,$<NOT:$<BOOL:${NEXA_DEV_BUILD}>>,$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>>:NEXA_OBFUSCATE_LICENSE=1>
+        NEXA_CHECK_ROTATION_SEED=${NEXA_CHECK_ROTATION_SEED}
+    )
+    if(NEXA_LICENSE_PUBLIC_KEY AND NOT NEXA_DEV_BUILD)
+        target_compile_definitions(nexa_phone_ui PRIVATE
+            NEXA_LICENSE_PUBLIC_KEY="${NEXA_LICENSE_PUBLIC_KEY}"
+            NEXA_LICENSE_KEY_DIGEST="${NEXA_LICENSE_KEY_DIGEST}"
+        )
+    endif()
+    if(NEXA_DEV_BUILD)
+        target_compile_definitions(nexa_phone_ui PRIVATE NEXA_DEV_BUILD=1)
+    endif()
     target_compile_options(nexa_phone_ui PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
 else()
-    target_link_libraries(nexa_phone_ui PUBLIC nexa_remote nexa_voice nexa_ui PRIVATE nexa_options)
+    # Keep nexa_phone_ui decoupled from nexa_account vs nexa_account_dev so nexa-phone links the
+    # production account library while nexa_tests links nexa_account_dev without ODR conflicts.
+    target_link_libraries(nexa_phone_ui PUBLIC nexa_core nexa_remote nexa_voice nexa_ui PRIVATE nexa_options)
 endif()
 
 qt_add_executable(nexa-phone main.cc)
 target_link_libraries(nexa-phone PRIVATE nexa_phone_ui)
-if(NOT NEXA_PHONE_STANDALONE)
-    target_link_libraries(nexa-phone PRIVATE nexa_options)
+if(NEXA_PHONE_STANDALONE)
+    target_compile_definitions(nexa-phone PRIVATE NEXA_VERSION="${PROJECT_VERSION}")
+else()
+    target_link_libraries(nexa-phone PRIVATE nexa_account nexa_options)
 endif()
 
 if(ANDROID)
@@ -95,7 +169,7 @@ if(ANDROID)
         QT_ANDROID_APP_NAME "Nexa"
         QT_ANDROID_APP_ICON "@drawable/icon"
         QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
-        QT_ANDROID_VERSION_CODE 172
+        QT_ANDROID_VERSION_CODE 200
         QT_ANDROID_MIN_SDK_VERSION 28
         QT_ANDROID_TARGET_SDK_VERSION ${_nexa_android_target_sdk}
     )
@@ -129,4 +203,7 @@ if(ANDROID)
         endif()
     endforeach()
     set_property(TARGET nexa-phone APPEND PROPERTY QT_ANDROID_EXTRA_LIBS ${nexa_openssl_libs})
+    # Link libcrypto_3.so directly so Android's dynamic linker binds OpenSSL 3 Ed25519 symbols
+    # (OPENSSL_3.0.0) deterministically at load time with build-time symbol verification.
+    target_link_libraries(nexa_phone_ui PRIVATE "${NEXA_ANDROID_OPENSSL_DIR}/ssl_3/${nexa_openssl_abi}/libcrypto_3.so")
 endif()

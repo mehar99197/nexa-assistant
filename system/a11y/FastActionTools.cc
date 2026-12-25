@@ -9,8 +9,10 @@
 #include "system/helper/HelperClient.h"
 #include "system/input/IInputBackend.h"
 #include "system/input/MouseTakeoverGuard.h"
+#include "system/screen/FrameDiff.h"
 #include "system/screen/IScreenStream.h"
 
+#include <QBuffer>
 #include <QClipboard>
 #include <QCursor>
 #include <QElapsedTimer>
@@ -37,8 +39,7 @@ using namespace toolargs;
 constexpr int kMaxBatchSteps = 20;
 constexpr int kMaxMultiClickTargets = 20;
 constexpr int kDefaultMultiClickIntervalMs = 15;
-constexpr int kMoveToClickSettleMs = 35;
-constexpr int kMoveToScrollSettleMs = 25;
+constexpr int kMinZoomExtent = 16;
 constexpr int kMaxCoord = 100'000;
 constexpr int kMaxRelMove = 10'000;
 constexpr int kMaxScrollSteps = 100;
@@ -48,7 +49,7 @@ constexpr int kDefaultHoverMs = 150;
 constexpr int kMaxHoverMs = 5'000;
 constexpr int kDefaultWaitStableMs = 1'500;
 constexpr int kMinWaitStableMs = 50;
-constexpr int kStablePollMs = 100;
+constexpr int kStablePollMs = 40;
 constexpr double kStableChangeThreshold = 0.01;
 constexpr int kCompactA11yMaxLines = 60;
 constexpr int kCompactA11yMaxChars = 2'500;
@@ -186,7 +187,7 @@ std::optional<QJsonArray> extractActionsArray(const QJsonValue &raw) {
 }
 
 bool stepRequiresInput(const ActionStep &step) {
-    return step.op != u"wait"_s && step.op != u"wait_stable"_s;
+    return step.op != u"wait"_s && step.op != u"wait_stable"_s && step.op != u"zoom"_s;
 }
 
 struct MappedPoint {
@@ -259,6 +260,7 @@ QString summarizeStep(const ActionStep &step) {
     if (step.op == u"scroll"_s) return u"scroll (%1,%2)"_s.arg(step.dx).arg(step.dy);
     if (step.op == u"wait"_s) return u"wait %1ms"_s.arg(step.ms);
     if (step.op == u"wait_stable"_s) return u"wait_stable"_s;
+    if (step.op == u"zoom"_s) return u"zoom (%1,%2 %3x%4)"_s.arg(step.x).arg(step.y).arg(step.w).arg(step.h);
     return step.op;
 }
 
@@ -285,6 +287,39 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
     bool keepPointerAtTarget{false};
     std::optional<QPoint> savedUserPointer;
     QSize savedPointerScreen;
+    QElapsedTimer batchClock;
+    qint64 actionsFinishedMs{0};
+    QImage preActionImage;
+    std::optional<ScreenFrame> zoomedFrame;
+    QString zoomNote;
+    QMetaObject::Connection activeStableConn;
+    bool hadMutatingStep{false};
+
+    QString speedMode() const {
+        if (!shared->deps.actionSpeed) return u"fast"_s;
+        return shared->deps.actionSpeed().trimmed().toLower();
+    }
+
+    int moveToClickSettleMs() const {
+        const QString s = speedMode();
+        if (s == u"deliberate"_s) return 35;
+        if (s == u"balanced"_s) return 25;
+        return 15;
+    }
+
+    int moveToScrollSettleMs() const {
+        const QString s = speedMode();
+        if (s == u"deliberate"_s) return 25;
+        if (s == u"balanced"_s) return 20;
+        return 12;
+    }
+
+    int postActionSettleMs() const {
+        const QString s = speedMode();
+        if (s == u"deliberate"_s) return 130;
+        if (s == u"balanced"_s) return 75;
+        return 45;
+    }
 
     void startGesture() {
         if (shared->deps.takeoverGuard) {
@@ -307,6 +342,10 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
     void finish(Result<ToolResult> result) {
         if (finished) return;
         finished = true;
+        if (activeStableConn) {
+            QObject::disconnect(activeStableConn);
+            activeStableConn = {};
+        }
         while (activeGestures > 0) endGesture();
         if (shared->generation == generation) shared->cancelActive = nullptr;
         if (ITool::Done cb = std::exchange(done, nullptr)) {
@@ -375,7 +414,7 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
                     self->shared->deps.takeoverGuard->noteSyntheticMove(QPoint(pt.x, pt.y));
                 }
                 QTimer::singleShot(
-                    kMoveToClickSettleMs, &self->shared->anchor,
+                    self->moveToClickSettleMs(), &self->shared->anchor,
                     [self, mapped, targets, idx, intervalMs, pt, tgt, advance = std::move(advance)]() mutable {
                         if (self->isCancelled()) return;
                         if (self->shared->deps.allowed && !self->shared->deps.allowed()) {
@@ -462,7 +501,7 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
 
         if (step.op == u"wait_stable"_s) {
             if (!shared->deps.screenStream || !shared->deps.screenStream->isRunning()) {
-                QTimer::singleShot(std::min(step.ms, 250), &shared->anchor, [self, advance] {
+                QTimer::singleShot(std::min(step.ms, 180), &shared->anchor, [self, advance] {
                     if (self->isCancelled()) return;
                     advance(QString());
                 });
@@ -473,8 +512,178 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
             const quint64 initialSeq = latest ? latest->sequence : 0;
             auto lastSeenSeq = std::make_shared<quint64>(initialSeq);
             auto lastChangeAtMs = std::make_shared<qint64>(0);
-            pollStable(step.ms, timer, lastSeenSeq, lastChangeAtMs, advance);
+            auto settled = std::make_shared<bool>(false);
+            auto finishStable = [self, settled, advance]() mutable {
+                if (*settled) return;
+                *settled = true;
+                if (self->activeStableConn) {
+                    QObject::disconnect(self->activeStableConn);
+                    self->activeStableConn = {};
+                }
+                if (!self->isCancelled()) advance(QString());
+            };
+            // Event-driven wake on frameReady eliminates 100 ms polling lag while a 40 ms timer guarantees timeout.
+            // Use weak_ptr so cancellation or destruction never leaks BatchRun on shared->anchor.
+            std::weak_ptr<BatchRun> weakSelf = self;
+            activeStableConn = QObject::connect(
+                shared->deps.screenStream, &IScreenStream::frameReady, &shared->anchor,
+                [weakSelf, timeoutMs = step.ms, timer, lastSeenSeq, lastChangeAtMs, settled,
+                 finishStable](const ScreenFrame &f) mutable {
+                    const auto locked = weakSelf.lock();
+                    if (!locked || locked->isCancelled() || *settled) {
+                        if (locked && locked->activeStableConn) {
+                            QObject::disconnect(locked->activeStableConn);
+                            locked->activeStableConn = {};
+                        }
+                        return;
+                    }
+                    const qint64 elapsed = timer->elapsed();
+                    *lastSeenSeq = f.sequence;
+                    if (f.changeScore >= kStableChangeThreshold) {
+                        *lastChangeAtMs = elapsed;
+                        if (elapsed >= timeoutMs) finishStable();
+                    } else if (elapsed >= 120) {
+                        finishStable();
+                    }
+                });
+            pollStable(step.ms, timer, lastSeenSeq, lastChangeAtMs, settled, finishStable);
             return;
+        }
+
+        if (step.op == u"zoom"_s) {
+            if (!shared->deps.screenStream) {
+                finish(Error{ErrorCode::NotSupported, u"Screen stream is unavailable for zoom inspection."_s});
+                return;
+            }
+            auto runZoomOnFrame = [self, step, advance](const std::optional<ScreenFrame> &baseFrame) mutable {
+                if (self->isCancelled()) return;
+                const double frameScaleX = (baseFrame && baseFrame->imageSize.width() > 0 && baseFrame->realSize.width() > 0)
+                                               ? double(baseFrame->realSize.width()) / double(baseFrame->imageSize.width())
+                                               : ((baseFrame && baseFrame->scale > 0.0) ? baseFrame->scale : 1.0);
+                const double frameScaleY = (baseFrame && baseFrame->imageSize.height() > 0 && baseFrame->realSize.height() > 0)
+                                               ? double(baseFrame->realSize.height()) / double(baseFrame->imageSize.height())
+                                               : frameScaleX;
+
+                // Convert space="screen" ROIs into image coordinates before calling cropRegion().
+                QRect imageRoi(step.x, step.y, step.w, step.h);
+                if (!self->imageSpace) {
+                    imageRoi = QRect(int(std::floor(step.x / frameScaleX)),
+                                     int(std::floor(step.y / frameScaleY)),
+                                     std::max(8, int(std::ceil(step.w / frameScaleX))),
+                                     std::max(8, int(std::ceil(step.h / frameScaleY))));
+                }
+
+                std::optional<ScreenFrame> crop = self->shared->deps.screenStream->cropRegion(imageRoi);
+                if (!crop && baseFrame && !baseFrame->image.isNull()) {
+                    const QRect bounded = imageRoi.intersected(baseFrame->image.rect());
+                    if (bounded.width() >= 8 && bounded.height() >= 8) {
+                        QImage cut = baseFrame->image.copy(bounded);
+                        ScreenFrame fb;
+                        QBuffer buf(&fb.jpeg);
+                        if (buf.open(QIODevice::WriteOnly) && cut.save(&buf, "JPEG", 85)) {
+                            fb.image = std::move(cut);
+                            fb.imageSize = fb.image.size();
+                            fb.cropScreenRect = QRect(int(std::lround(bounded.x() * frameScaleX)),
+                                                      int(std::lround(bounded.y() * frameScaleY)),
+                                                      std::max(1, int(std::lround(bounded.width() * frameScaleX))),
+                                                      std::max(1, int(std::lround(bounded.height() * frameScaleY))));
+                            fb.realSize = fb.cropScreenRect.size();
+                            fb.scale = frameScaleX;
+                            fb.timestampMs = baseFrame->timestampMs;
+                            fb.sequence = baseFrame->sequence;
+                            fb.privacyRedacted = baseFrame->privacyRedacted;
+                            fb.privacyReason = baseFrame->privacyReason;
+                            crop = std::move(fb);
+                        }
+                    }
+                }
+                if (!crop || crop->jpeg.isEmpty()) {
+                    self->finish(Error{ErrorCode::Io, u"Could not crop region (%1,%2 %3x%4) from current live frame."_s
+                                                          .arg(step.x).arg(step.y).arg(step.w).arg(step.h)});
+                    return;
+                }
+                // Derive the exact post-clamping screen & full-image rectangles so edge-clipped or HiDPI
+                // crops produce zero coordinate drift when mapping crop clicks back to screen/image space.
+                QRect screenRoi = crop->cropScreenRect;
+                if (!screenRoi.isValid() || screenRoi.isEmpty()) {
+                    const QRect clampedImg = (baseFrame && !baseFrame->imageSize.isEmpty())
+                                                 ? imageRoi.intersected(QRect(QPoint(0, 0), baseFrame->imageSize))
+                                                 : imageRoi;
+                    const QRect effImg = clampedImg.isEmpty() ? imageRoi : clampedImg;
+                    screenRoi = QRect(int(std::lround(effImg.x() * frameScaleX)),
+                                      int(std::lround(effImg.y() * frameScaleY)),
+                                      crop->realSize.width() > 0 ? crop->realSize.width()
+                                                                 : std::max(1, int(std::lround(effImg.width() * frameScaleX))),
+                                      crop->realSize.height() > 0 ? crop->realSize.height()
+                                                                  : std::max(1, int(std::lround(effImg.height() * frameScaleY))));
+                }
+                const double imgOriginX = double(screenRoi.x()) / frameScaleX;
+                const double imgOriginY = double(screenRoi.y()) / frameScaleY;
+                const double imgSpanW = double(screenRoi.width()) / frameScaleX;
+                const double imgSpanH = double(screenRoi.height()) / frameScaleY;
+                const double mapImgX = crop->imageSize.width() > 0 ? imgSpanW / double(crop->imageSize.width()) : 1.0;
+                const double mapImgY = crop->imageSize.height() > 0 ? imgSpanH / double(crop->imageSize.height()) : 1.0;
+                const double mapScrX =
+                    crop->imageSize.width() > 0 ? double(screenRoi.width()) / double(crop->imageSize.width()) : 1.0;
+                const double mapScrY =
+                    crop->imageSize.height() > 0 ? double(screenRoi.height()) / double(crop->imageSize.height()) : 1.0;
+
+                if (self->shared->deps.onVisualFeedback) {
+                    self->shared->deps.onVisualFeedback(screenRoi.center(), u"zoom"_s);
+                }
+                self->zoomNote =
+                    u"Zoomed native-resolution crop attached: full-image ROI (%1,%2 %3x%4) -> screen (%5,%6 %7x%8); "
+                    "crop JPEG %9x%10 (map crop point (cx,cy) to full image via x=%1 + cx*%11, y=%2 + cy*%12; "
+                    "or screen via sx=%5 + cx*%13, sy=%6 + cy*%14)."_s
+                        .arg(int(std::lround(imgOriginX)))
+                        .arg(int(std::lround(imgOriginY)))
+                        .arg(std::max(1, int(std::lround(imgSpanW))))
+                        .arg(std::max(1, int(std::lround(imgSpanH))))
+                        .arg(screenRoi.x())
+                        .arg(screenRoi.y())
+                        .arg(screenRoi.width())
+                        .arg(screenRoi.height())
+                        .arg(crop->imageSize.width())
+                        .arg(crop->imageSize.height())
+                        .arg(mapImgX, 0, 'f', 3)
+                        .arg(mapImgY, 0, 'f', 3)
+                        .arg(mapScrX, 0, 'f', 3)
+                        .arg(mapScrY, 0, 'f', 3);
+                if (crop->privacyRedacted) {
+                    self->zoomNote += u" [Privacy Shield redacted this region]"_s;
+                }
+                self->zoomedFrame = std::move(crop);
+                advance(QString());
+            };
+
+            // If earlier steps in this same batch mutated the screen (e.g. [click, zoom]), wait briefly
+            // and fetch a fresh post-action frame before cropping so we never zoom a stale pre-click frame.
+            if (hadMutatingStep && shared->deps.screenStream->isRunning()) {
+                const int settleMs = postActionSettleMs();
+                QTimer::singleShot(settleMs, &shared->anchor, [self, runZoomOnFrame = std::move(runZoomOnFrame)]() mutable {
+                    if (self->isCancelled() || !self->shared->deps.screenStream) return;
+                    self->shared->deps.screenStream->requestFreshFrame(
+                        [self, runZoomOnFrame = std::move(runZoomOnFrame)](Result<ScreenFrame> fresh) mutable {
+                            if (self->isCancelled()) return;
+                            const std::optional<ScreenFrame> chosen =
+                                fresh ? std::optional<ScreenFrame>(fresh.value())
+                                      : (self->shared->deps.screenStream ? self->shared->deps.screenStream->latestFrame()
+                                                                         : std::nullopt);
+                            runZoomOnFrame(chosen);
+                        });
+                });
+                return;
+            }
+            runZoomOnFrame(latest);
+            return;
+        }
+
+        // Any mutating input step invalidates an earlier zoom crop so finalizeBatchResult returns the
+        // fresh post-action full frame instead of a stale pre-action zoom.
+        if (stepRequiresInput(step)) {
+            hadMutatingStep = true;
+            zoomedFrame.reset();
+            zoomNote.clear();
         }
 
         if (step.op == u"type"_s) {
@@ -596,7 +805,7 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
                     self->shared->deps.takeoverGuard->noteSyntheticMove(QPoint(pt.x, pt.y));
                 }
                 // Brief hover settle so Wayland/Chromium/Canva deliver wl_pointer::enter & hit-test before press.
-                QTimer::singleShot(kMoveToClickSettleMs, &self->shared->anchor, [self, pt, button, count, advance] {
+                QTimer::singleShot(self->moveToClickSettleMs(), &self->shared->anchor, [self, pt, button, count, advance] {
                     if (self->isCancelled()) return;
                     if (self->shared->deps.allowed && !self->shared->deps.allowed()) {
                         self->endGesture();
@@ -703,7 +912,7 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
                 if (self->shared->deps.takeoverGuard) {
                     self->shared->deps.takeoverGuard->noteSyntheticMove(QPoint(pt.x, pt.y));
                 }
-                QTimer::singleShot(kMoveToScrollSettleMs, &self->shared->anchor, [self, pt, dx, dy, advance] {
+                QTimer::singleShot(self->moveToScrollSettleMs(), &self->shared->anchor, [self, pt, dx, dy, advance] {
                     if (self->isCancelled()) return;
                     if (self->shared->deps.allowed && !self->shared->deps.allowed()) {
                         self->endGesture();
@@ -726,11 +935,16 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
     void pollStable(int timeoutMs, const std::shared_ptr<QElapsedTimer> &timer,
                     const std::shared_ptr<quint64> &lastSeenSeq,
                     const std::shared_ptr<qint64> &lastChangeAtMs,
-                    std::function<void(Result<QString>)> advance) {
-        if (isCancelled()) return;
+                    const std::shared_ptr<bool> &settled,
+                    std::function<void()> finishStable) {
+        if (*settled) return;
+        if (isCancelled()) {
+            finishStable();
+            return;
+        }
         const qint64 elapsed = timer->elapsed();
         if (elapsed >= timeoutMs) {
-            advance(QString());
+            finishStable();
             return;
         }
         if (shared->deps.screenStream) {
@@ -739,20 +953,21 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
                     *lastSeenSeq = f->sequence;
                     if (f->changeScore >= kStableChangeThreshold) {
                         *lastChangeAtMs = elapsed;
-                    } else if (elapsed >= 150) {
-                        advance(QString());
+                    } else if (elapsed >= 120) {
+                        finishStable();
                         return;
                     }
-                } else if (elapsed - *lastChangeAtMs >= 250) {
-                    advance(QString());
+                } else if (elapsed - *lastChangeAtMs >= 160) {
+                    finishStable();
                     return;
                 }
             }
         }
         const auto self = shared_from_this();
         QTimer::singleShot(kStablePollMs, &shared->anchor,
-                           [self, timeoutMs, timer, lastSeenSeq, lastChangeAtMs, advance = std::move(advance)]() mutable {
-            self->pollStable(timeoutMs, timer, lastSeenSeq, lastChangeAtMs, std::move(advance));
+                           [self, timeoutMs, timer, lastSeenSeq, lastChangeAtMs, settled,
+                            finishStable = std::move(finishStable)]() mutable {
+            self->pollStable(timeoutMs, timer, lastSeenSeq, lastChangeAtMs, settled, std::move(finishStable));
         });
     }
 
@@ -787,13 +1002,20 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
 
     void finalizeBatchResult() {
         if (isCancelled()) return;
+        actionsFinishedMs = batchClock.elapsed();
         const QString summary = u"Executed %1 %2: %3."_s
                                     .arg(stepLog.size())
                                     .arg(stepLog.size() == 1 ? u"action"_s : u"actions"_s, stepLog.join(u", "_s));
 
         const auto self = shared_from_this();
-        const auto attachA11yAndFinish = [self](QString textOut, std::optional<ImageAttachment> imageOut) {
+        const auto attachA11yAndFinish = [self](QString textOut, std::optional<ImageAttachment> imageOut,
+                                                double visualDiffScore = -1.0) {
             if (self->isCancelled()) return;
+            if (self->shared->deps.onBatchMetrics) {
+                const qint64 totalMs = self->batchClock.elapsed();
+                const qint64 settleMs = std::max<qint64>(0, totalMs - self->actionsFinishedMs);
+                self->shared->deps.onBatchMetrics(totalMs, settleMs, visualDiffScore);
+            }
             if (!self->includeA11y || !self->shared->deps.screenReader || !self->shared->deps.screenReader->isAvailable()) {
                 self->finish(ToolResult{std::move(textOut), std::move(imageOut)});
                 return;
@@ -828,16 +1050,23 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
             });
         };
 
+        // If the batch included a high-resolution op="zoom" step, return that crisp crop immediately (0 ms settle).
+        if (zoomedFrame && !zoomedFrame->jpeg.isEmpty()) {
+            const QString desc = zoomNote.isEmpty() ? summary : (summary + u"\n"_s + zoomNote);
+            attachA11yAndFinish(desc, ImageAttachment{zoomedFrame->jpeg, u"image/jpeg"_s}, 1.0);
+            return;
+        }
+
         if (!returnFrame || !shared->deps.screenStream) {
             attachA11yAndFinish(summary, std::nullopt);
             return;
         }
 
-        // Wait briefly for the target app to repaint before snapping the post-action frame,
-        // unless the batch already ended with a wait / wait_stable step.
+        // Speed-aware tight post-action paint settle (45 ms fast / 75 ms balanced / 130 ms deliberate),
+        // skipping settle when the batch already ended with wait / wait_stable.
         const bool alreadyWaited = !steps.isEmpty()
                                    && (steps.constLast().op == u"wait"_s || steps.constLast().op == u"wait_stable"_s);
-        const int settleMs = (alreadyWaited || !shared->deps.screenStream->isRunning()) ? 0 : 180;
+        const int settleMs = (alreadyWaited || !shared->deps.screenStream->isRunning()) ? 0 : postActionSettleMs();
         auto fetchPostFrame = [self, summary, attachA11yAndFinish]() mutable {
             if (self->isCancelled() || !self->shared->deps.screenStream) return;
             self->shared->deps.screenStream->requestFreshFrame(
@@ -853,7 +1082,7 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
                         }
                     }
                     if (chosen) {
-                        const QString desc =
+                        QString desc =
                             summary
                             + u"\nPost-action frame attached: %1x%2 JPEG; 1 image pixel = %3 screen pixels (screen %4x%5)."_s
                                   .arg(chosen->imageSize.width())
@@ -861,7 +1090,22 @@ struct BatchRun : public std::enable_shared_from_this<BatchRun> {
                                   .arg(chosen->scale, 0, 'f', 2)
                                   .arg(chosen->realSize.width())
                                   .arg(chosen->realSize.height());
-                        attachA11yAndFinish(desc, ImageAttachment{chosen->jpeg, u"image/jpeg"_s});
+                        double visualDiffScore = -1.0;
+                        if (!self->preActionImage.isNull() && !chosen->image.isNull()) {
+                            const FrameDiff diff = computeFrameDiff(self->preActionImage, chosen->image);
+                            visualDiffScore = diff.changeScore;
+                            if (diff.changeScore >= 0.002) {
+                                desc += u"\nVisual diff: %1% changed (dirty rect %2,%3 %4x%5)."_s
+                                            .arg(diff.changeScore * 100.0, 0, 'f', 1)
+                                            .arg(diff.dirtyRect.x())
+                                            .arg(diff.dirtyRect.y())
+                                            .arg(diff.dirtyRect.width())
+                                            .arg(diff.dirtyRect.height());
+                            } else {
+                                desc += u"\nVisual diff: 0.0% (no visible screen change — check target coordinates or window focus)."_s;
+                            }
+                        }
+                        attachA11yAndFinish(desc, ImageAttachment{chosen->jpeg, u"image/jpeg"_s}, visualDiffScore);
                     } else {
                         attachA11yAndFinish(summary, std::nullopt);
                     }
@@ -1117,10 +1361,30 @@ Result<QList<ActionStep>> parseActionBatch(const QJsonObject &arguments) {
             } else {
                 step.ms = kDefaultWaitStableMs;
             }
+        } else if (op == u"zoom"_s) {
+            const std::optional<int> x = intArg(obj, u"x"_s);
+            const std::optional<int> y = intArg(obj, u"y"_s);
+            const std::optional<int> w = intArg(obj, u"w"_s);
+            const std::optional<int> h = intArg(obj, u"h"_s);
+            if (!x || !y || !w || !h) {
+                return Error{ErrorCode::InvalidArgument,
+                             u"Step %1 (zoom): provide integer \"x\", \"y\", \"w\", and \"h\"."_s.arg(idx + 1)};
+            }
+            if (const Result<void> vx = validateCoord(*x, u"x"_s, idx); !vx) return vx.error();
+            if (const Result<void> vy = validateCoord(*y, u"y"_s, idx); !vy) return vy.error();
+            if (*w < kMinZoomExtent || *w > kMaxCoord || *h < kMinZoomExtent || *h > kMaxCoord) {
+                return Error{ErrorCode::InvalidArgument,
+                             u"Step %1 (zoom): \"w\" and \"h\" must be between %2 and %3."_s
+                                 .arg(idx + 1).arg(kMinZoomExtent).arg(kMaxCoord)};
+            }
+            step.x = *x;
+            step.y = *y;
+            step.w = *w;
+            step.h = *h;
         } else {
             return Error{ErrorCode::InvalidArgument,
                          u"Step %1: unknown op \"%2\". Supported: move, click, double_click, right_click, multi_click, "
-                         "drag, hover, type, paste, key, scroll, wait, wait_stable."_s.arg(idx + 1).arg(op)};
+                         "drag, hover, type, paste, key, scroll, wait, wait_stable, zoom."_s.arg(idx + 1).arg(op)};
         }
 
         out.append(std::move(step));
@@ -1144,9 +1408,11 @@ void registerFastActionTools(ToolRegistry &registry, FastActionDeps deps) {
         {u"op"_s, schema::choice(u"Action operation"_s,
                                  {u"move"_s, u"click"_s, u"double_click"_s, u"right_click"_s, u"multi_click"_s,
                                   u"drag"_s, u"hover"_s, u"type"_s, u"paste"_s, u"key"_s, u"scroll"_s,
-                                  u"wait"_s, u"wait_stable"_s})},
+                                  u"wait"_s, u"wait_stable"_s, u"zoom"_s})},
         {u"x"_s, schema::integer(u"Horizontal position"_s, 0, kMaxCoord)},
         {u"y"_s, schema::integer(u"Vertical position"_s, 0, kMaxCoord)},
+        {u"w"_s, schema::integer(u"Zoom crop width in image coordinates (op=zoom)"_s, kMinZoomExtent, kMaxCoord)},
+        {u"h"_s, schema::integer(u"Zoom crop height in image coordinates (op=zoom)"_s, kMinZoomExtent, kMaxCoord)},
         {u"to_x"_s, schema::integer(u"Drag destination X"_s, 0, kMaxCoord)},
         {u"to_y"_s, schema::integer(u"Drag destination Y"_s, 0, kMaxCoord)},
         {u"dx"_s, schema::integer(u"Relative X delta or horizontal scroll steps"_s, -kMaxRelMove, kMaxRelMove)},
@@ -1173,9 +1439,11 @@ void registerFastActionTools(ToolRegistry &registry, FastActionDeps deps) {
     ToolSpec spec{
         u"screen_act"_s,
         u"Execute a fast sequential batch of up to 20 desktop GUI actions (move, click, double_click, right_click, "
-        "multi_click, drag, hover, type, paste, key, scroll, wait, wait_stable) in a single turn, and return the "
-        "post-action screen frame. Use multi_click for rapid multi-target clicking with simultaneous AI cursors, and "
-        "paste (or type) for Urdu/Unicode or long text. Coordinates default to the latest screen image space."_s,
+        "multi_click, drag, hover, type, paste, key, scroll, wait, wait_stable, zoom) in a single turn, and return the "
+        "post-action screen frame with automatic visual-diff verification. Use op=\"zoom\" (x,y,w,h) for instant "
+        "native-resolution inspection of small icons/cells, multi_click for rapid multi-target clicking with "
+        "simultaneous AI cursors, and paste (or type) for Urdu/Unicode or long text. Coordinates default to the latest "
+        "screen image space."_s,
         schema::object(
             {{u"actions"_s, actionsSchema},
              {u"space"_s, schema::choice(u"Coordinate space: \"image\" (latest frame, default) or \"screen\""_s,
@@ -1228,10 +1496,15 @@ void registerFastActionTools(ToolRegistry &registry, FastActionDeps deps) {
             run->returnFrame = boolArg(arguments, u"return_frame"_s).value_or(true);
             run->includeA11y = boolArg(arguments, u"include_a11y"_s).value_or(false);
             run->done = std::move(done);
+            run->batchClock.start();
 
-            // Capture user's real pointer position upfront so parked-cursor mode can restore it after clicks.
+            // Capture user's real pointer position and pre-action frame upfront for parked-cursor restore
+            // and zero-cost post-action visual diff verification.
             const std::optional<ScreenFrame> initialFrame =
                 shared->deps.screenStream ? shared->deps.screenStream->latestFrame() : std::nullopt;
+            if (initialFrame && !initialFrame->image.isNull()) {
+                run->preActionImage = initialFrame->image;
+            }
             const bool anyPointerStep =
                 std::any_of(run->steps.cbegin(), run->steps.cend(), stepMovesPointer);
             if (anyPointerStep && shared->deps.parkUserCursor && shared->deps.parkUserCursor()) {

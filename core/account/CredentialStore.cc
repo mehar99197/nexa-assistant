@@ -83,6 +83,56 @@ bool removeSecret(const char *slot) {
     return CredDeleteW(name.c_str(), CRED_TYPE_GENERIC, 0) != FALSE || GetLastError() == ERROR_NOT_FOUND;
 }
 
+#elif defined(Q_OS_ANDROID)
+
+constexpr QFileDevice::Permissions kPrivateFile = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+constexpr QFileDevice::Permissions kPrivateDir =
+    QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+
+QString fallbackPath() {
+    return portable::configDir() + u"/credentials.json"_s;
+}
+
+QJsonObject loadFallback() {
+    QFile file(fallbackPath());
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) return {};
+    QFile::setPermissions(fallbackPath(), kPrivateFile);
+    return QJsonDocument::fromJson(file.readAll()).object();
+}
+
+bool saveFallback(const QJsonObject &obj) {
+    const QString path = fallbackPath();
+    if (obj.isEmpty()) {
+        return !QFile::exists(path) || QFile::remove(path);
+    }
+    const QString dir = QFileInfo(path).absolutePath();
+    if (!QDir().mkpath(dir)) return false;
+    QFile::setPermissions(dir, kPrivateDir);
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) return false;
+    file.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    if (!file.commit()) return false;
+    return QFile::setPermissions(path, kPrivateFile);
+}
+
+// Android isolates each app's config directory under its own Linux UID; store credentials
+// directly in 0600 private storage without spawning desktop SecretService helpers.
+QString readSecret(const char *slot) {
+    return loadFallback().value(QString::fromLatin1(slot)).toString();
+}
+
+bool writeSecret(const char *slot, const QString &value) {
+    QJsonObject obj = loadFallback();
+    obj.insert(QString::fromLatin1(slot), value);
+    return saveFallback(obj);
+}
+
+bool removeSecret(const char *slot) {
+    QJsonObject obj = loadFallback();
+    obj.remove(QString::fromLatin1(slot));
+    return saveFallback(obj);
+}
+
 #else
 
 constexpr QFileDevice::Permissions kPrivateFile = QFileDevice::ReadOwner | QFileDevice::WriteOwner;

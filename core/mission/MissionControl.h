@@ -5,6 +5,7 @@
 #include "core/config/Config.h"
 #include "core/intent/IIntentHandler.h"
 #include "core/mission/ActivityFeed.h"
+#include "core/mission/DelegateTool.h"
 #include "core/mission/ModelFit.h"
 #include "core/mission/Task.h"
 #include "core/mission/TaskRunner.h"
@@ -41,6 +42,10 @@ public:
     virtual QString describeChoice(const ModelChoice &choice) = 0;
     virtual QList<ProviderFacts> providerFacts() = 0;
     virtual QString systemPrompt(const QString &source, AgentRole role) = 0;
+    virtual QString systemPromptForRequest(const QString &source, AgentRole role, const QString &requestText) {
+        Q_UNUSED(requestText);
+        return systemPrompt(source, role);
+    }
     virtual int maxSteps() = 0;
     virtual bool autoContinue() { return true; }
     virtual int maxContinuations() { return 3; }
@@ -62,6 +67,7 @@ struct TaskRequest {
     std::optional<ModelChoice> model;           // none: what the role is given (Settings → Mission, ModelFit)
     std::optional<AgentRole> role;              // none: from the words (RoleClassifier) or the fast path's tool
     std::optional<TaskId> continues;            // the task whose conversation this one carries on
+    QList<ChatMessage> seedMessages;            // restored session history when resuming a persisted session
     std::optional<TaskId> parent;               // delegate_task's sub-task of this task
     bool hardcore{false};                       // lock the keyboard and mouse while it is active (a sub-task: its lead's)
     bool liveSession{false};                    // Nexa Live turn: fast sliding-window history + screen role
@@ -120,6 +126,10 @@ public:
     void setFallbackConfirmer(ToolExecutor::Confirmer confirmer) { fallbackConfirmer_ = std::move(confirmer); }
     // delegate_task: a sub-task of `parent` for an agent of `role`; `done` gets its final answer.
     void delegate(TaskId parent, AgentRole role, const QString &text, const QString &context, ITool::Done done);
+    // delegate_parallel: multi-agent fan-out across Mission Control slots, returning aggregated answers in order.
+    void delegateParallel(TaskId parent, const QList<DelegatedSubTask> &subTasks, ITool::Done done);
+    // task_checklist: live step/checklist progress update for a task.
+    Result<QString> updateChecklist(TaskId id, const QList<TaskStepItem> &steps);
     // A line of the voice's for the live activity ("wake word armed").
     void noteVoice(const QString &text);
 
@@ -142,6 +152,7 @@ public:
 signals:
     void taskAdded(quint64 id);
     void taskChanged(quint64 id);
+    void taskChecklistChanged(quint64 id);
     void taskRemoved(quint64 id);
     void queueChanged();
     void countsChanged();
@@ -179,6 +190,16 @@ private:
         TaskId parent{0};
         ITool::Done done;
     };
+    struct ParallelDelegationGroup {
+        TaskId parent{0};
+        QList<TaskId> children;
+        QHash<TaskId, QString> childSummaries;
+        int succeeded{0};
+        int remaining{0};
+        bool spawning{false};
+        bool returned{false};
+        ITool::Done done;
+    };
 
     Task *find(TaskId id);
     bool blockedByLiveDesktop(const Task &task) const;
@@ -192,6 +213,9 @@ private:
     void onFailed(TaskId id, const Error &error);
     void conclude(TaskId id);                       // a task ended: its parent, the slots, the counts
     void returnToParent(TaskId child);
+    void onParallelChildConcluded(TaskId child);
+    void finalizeParallelGroup(const std::shared_ptr<ParallelDelegationGroup> &group);
+    int computeTaskProgress(const Task &task) const;
     void settleApprovals(TaskId id);
     void haltChildren(TaskId id);                   // a lead paused or stopped: its sub-tasks stop
     void setState(Task &task, TaskState state);
@@ -210,6 +234,7 @@ private:
     QList<TaskId> queue_;
     QHash<TaskId, Pending> pending_;
     QHash<TaskId, Delegation> delegations_;         // by the sub-task
+    QHash<TaskId, std::shared_ptr<ParallelDelegationGroup>> parallelDelegations_; // by each parallel sub-task
     QMap<quint64, std::pair<Approval, std::function<void(bool)>>> approvals_;
     QHash<TaskId, int> activityThisSecond_;
     std::optional<TaskId> warm_;                    // the last finished task whose provider is kept for a follow-on

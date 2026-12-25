@@ -76,10 +76,15 @@ public:
     VoiceState state() const { return state_; }
     bool canListen() const { return recognizer_ != nullptr; }
     bool canSpeak() const { return speech_ != nullptr; }
+    [[nodiscard]] bool isFollowUpOpen() const { return followUp_; }
+    [[nodiscard]] bool lastReplyAskedQuestion() const { return replyAskedQuestion_; }
+    [[nodiscard]] int effectiveFollowUpMs() const;
     // Keeps the microphone open in hands-free Live Mode (no wake word needed while Live bar is open
     // and unmuted; strictly closed on pause/mute/exit).
     void setLiveHandsFree(bool active);
     bool isLiveHandsFree() const { return liveHandsFree_; }
+    void setLiveLowLatency(bool enabled);
+    bool isLiveLowLatency() const { return liveLowLatency_; }
     // Temporarily suspends microphone capture without altering user settings (e.g. while Gemini Live
     // owns raw 16 kHz PCM capture directly, eliminating dual-mic contention).
     void setSuspended(bool suspended);
@@ -212,7 +217,12 @@ private:
     bool replyActive_{false};
     bool speakReply_{false};
     bool spokeReply_{false};
+    bool replyAskedQuestion_{false};
+    bool questionFollowUpRetried_{false};
+    bool transcribingFollowUp_{false};
+    bool suppressNextFollowUp_{false};
     bool liveHandsFree_{false};
+    bool liveLowLatency_{true};
     bool suspended_{false};
     qint64 liveMuteUntilSample_{0};
     QByteArray pendingLiveUtterance_;

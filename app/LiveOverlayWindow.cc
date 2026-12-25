@@ -188,6 +188,12 @@ void LiveOverlayWindow::addAnnotation(const OverlayAnnotationRequest &req) {
     syncVisualState();
 }
 
+void LiveOverlayWindow::removeAnnotation(const QString &id) {
+    if (scene_.remove(id)) {
+        syncVisualState();
+    }
+}
+
 void LiveOverlayWindow::clearAnnotations() {
     scene_.clearAnnotations();
     syncVisualState();

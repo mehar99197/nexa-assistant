@@ -7,7 +7,33 @@
 #include <QJsonValue>
 #include <QTimeZone>
 
+#ifdef Q_OS_ANDROID
+#include <cstddef>
+
+extern "C" {
+struct evp_pkey_st;
+struct evp_md_ctx_st;
+struct evp_pkey_ctx_st;
+struct evp_md_st;
+struct engine_st;
+
+struct evp_pkey_st *EVP_PKEY_new_raw_public_key(int type, struct engine_st *e, const unsigned char *pub,
+                                                std::size_t len);
+struct evp_md_ctx_st *EVP_MD_CTX_new(void);
+int EVP_DigestVerifyInit(struct evp_md_ctx_st *ctx, struct evp_pkey_ctx_st **pctx, const struct evp_md_st *type,
+                         struct engine_st *e, struct evp_pkey_st *pkey);
+int EVP_DigestVerify(struct evp_md_ctx_st *ctx, const unsigned char *sigret, std::size_t siglen,
+                     const unsigned char *tbs, std::size_t tbslen);
+void EVP_MD_CTX_free(struct evp_md_ctx_st *ctx);
+void EVP_PKEY_free(struct evp_pkey_st *pkey);
+}
+
+using EVP_PKEY = evp_pkey_st;
+using EVP_MD_CTX = evp_md_ctx_st;
+constexpr int EVP_PKEY_ED25519 = 1087; // NID_ED25519 in OpenSSL 1.1.1 / 3.x
+#else
 #include <openssl/evp.h>
+#endif
 
 using namespace Qt::StringLiterals;
 

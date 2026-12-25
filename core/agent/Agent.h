@@ -4,6 +4,7 @@
 #include "core/ai/ChatRequest.h"
 #include "core/ai/ChatStream.h"
 #include "core/live/SteeringQueue.h"
+#include "core/tools/ITool.h"
 #include "core/tools/TextToolParser.h"
 
 #include <QElapsedTimer>
@@ -79,6 +80,14 @@ signals:
     void steered(const QString &text, const QString &source);
 
 private:
+    struct BatchSlot {
+        ToolCall call;
+        QJsonObject arguments;
+        bool finished{false};
+        QString resultText;
+        std::optional<ImageAttachment> image;
+    };
+
     void requestStep();
     void sendStep();                            // the request of the current step (again, after a refusal)
     QString takeSteeringMessage();
@@ -87,6 +96,11 @@ private:
     bool refusesImages(const Error &error) const;       // a 400-class error refusing image content
     static bool hasImages(const ChatRequest &request);
     static void stripImages(ChatRequest &request);      // images out, a note in their place
+    bool hasToolInFlight() const { return currentCall_.has_value() || !activeBatch_.isEmpty(); }
+    bool isParallelizableReadOnly(const ToolCall &call, QJsonObject *parsedOut) const;
+    void recordCallOutcome(const ToolCall &call, const Result<ToolResult> &result, QString *outText,
+                           std::optional<ImageAttachment> *outImage);
+    void finishParallelBatch();
     void runNextTool();
     // Every tool call the model made needs a result, or the next request is rejected.
     void closeOpenCalls(const QString &text);
@@ -114,6 +128,9 @@ private:
     std::shared_ptr<ChatStream> stream_;
     QList<ToolCall> pendingCalls_;
     std::optional<ToolCall> currentCall_;
+    QList<BatchSlot> activeBatch_;
+    int activeBatchRemaining_{0};
+    bool batchLaunching_{false};
     QList<ImageAttachment> pendingImages_;
     QList<ImageAttachment> steeringImages_;
     SteeringQueue steering_;

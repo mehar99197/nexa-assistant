@@ -16,7 +16,7 @@ TtsFileRenderer::~TtsFileRenderer() {
 }
 
 QString TtsFileRenderer::speakable(const QString &markdown, qsizetype maxCharacters) {
-    SentenceChunker chunker;
+    SentenceChunker chunker(/*eagerFirstClause=*/false);
     QStringList sentences = chunker.feed(markdown);
     sentences += chunker.finish();
     QString text;

@@ -30,8 +30,9 @@ class LivePreviewCanvas;
 //   - PcLive: controls and mirrors the paired PC's Nexa Live session 1:1 (Act/Guide, Engine switch,
 //     live PC screen + Guide overlays & AI cursors, mid-task voice/text steering, inline Smart Live
 //     Safeguards Approve/Deny, mouse-takeover Paused Resume/Stop, Do it for me, Stop & Exit).
-//   - PhoneLive: runs Gemini Live directly on Android (live phone mic 16 kHz PCM, native 24 kHz audio
-//     playback, optional live phone camera vision, text steering, and bilingual voice controls).
+//   - PhoneLive: runs directly on Android via Nexa AI (Pro/Team managed relay, zero third-party
+//     API keys) or optional Gemini Live (user's own key), with live phone mic 16 kHz PCM, 24 kHz
+//     audio playback, optional live phone camera vision, text steering, and bilingual voice controls.
 class LivePage : public QWidget {
     Q_OBJECT
 public:
@@ -50,7 +51,9 @@ public:
     void applyPcLiveState(const remote::LiveState &state);
     void setPhoneLiveState(bool active, const QString &phaseKey, const QString &ticker,
                            bool paused, const QString &pauseReason, bool micMuted,
-                           bool cameraOn, const QString &voiceLabel);
+                           bool cameraOn, const QString &voiceLabel,
+                           const QString &engineKey = QStringLiteral("gemini-live"),
+                           const QString &engineLabel = {});
 
     void setPreviewFrame(const QImage &frame);
     void setOverlaySceneJson(const QString &json);
@@ -63,6 +66,9 @@ public:
     void setStatusNote(const QString &text);
 
     QString phaseKey() const { return phaseKey_; }
+    QString engine() const { return engine_; }
+    bool isScreenBlinded() const { return screenBlinded_; }
+    bool hasPreviewFrame() const;
     QString tickerText() const { return tickerText_; }
     bool isApprovalVisible() const;
     bool isPausedVisible() const;
@@ -116,6 +122,7 @@ private:
     QString engineLabel_;
     QString inputMode_{QStringLiteral("voice")};
     bool micMuted_{false};
+    bool screenBlinded_{false};
     QString tickerText_;
     bool paused_{false};
     QString pauseReason_;

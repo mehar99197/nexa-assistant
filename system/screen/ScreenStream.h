@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/live/PrivacyShield.h"
 #include "system/screen/IScreenStream.h"
 
 #include <QElapsedTimer>
@@ -36,17 +37,31 @@ public:
     std::optional<ScreenFrame> latestFrame() const override { return latestFrame_; }
     void requestFreshFrame(std::function<void(Result<ScreenFrame>)> done) override;
     QString backendName() const override;
+    void clearCachedFrame() override;
+    std::optional<ScreenFrame> cropRegion(const QRect &imageRect, int maxSide = 960, int quality = 85) const override;
 
-    // Optional tuning & fallback injection (safe to call before or after start).
+    // Optional tuning, Privacy Shield, & fallback injection (safe to call before or after start).
     void setPortalFallback(ScreenCapture *fallback);
     void setRemoteDesktopSession(RemoteDesktopSession *session);
     void setMaxSide(int maxSide);
     void setJpegQuality(int quality);
+    void setFastScaling(bool enabled);
+    void setPrivacyMasks(QList<PrivacyMask> masks);
+    void setPrivacyRedacted(bool redacted, QString reason = {});
 
-    // Pure encoding + diff helper executed on the background thread (exposed for unit tests).
+    // Pure in-RAM pixel redaction helper (exposed for unit tests).
+    static bool applyPrivacyRedaction(QImage &image, bool fullRedaction, const QString &reason,
+                                      const QList<PrivacyMask> &masks);
+
+    // Pure encoding + diff-first zero-encode helper executed on the background thread (exposed for unit tests).
     static ScreenFrame encodeFrame(const QImage &rawImage, const QImage &previousEncoded,
                                    quint64 sequence, qint64 timestampMs,
                                    int maxSide = 1280, int quality = 75);
+    static ScreenFrame encodeFrame(const QImage &rawImage, const QImage &previousEncoded,
+                                   const QByteArray &previousJpeg, quint64 sequence, qint64 timestampMs,
+                                   int maxSide = 1280, int quality = 75, bool fastScale = true,
+                                   bool fullRedaction = false, const QString &redactionReason = {},
+                                   const QList<PrivacyMask> &privacyMasks = {});
 
 private:
     enum class Backend { None, PipeWire, QtMultimedia, GrabWindow, Portal };
@@ -64,7 +79,9 @@ private:
     void pollGrabWindow();
     void pollPortalFrame();
     void submitImageForEncoding(const QImage &rawImage);
-    void onFrameEncoded(quint64 generation, ScreenFrame frame);
+    void onFrameEncoded(quint64 generation, ScreenFrame frame, QImage rawImage = {});
+    void redactLatestFrameInPlace();
+    void applyPrivacyToPortalFrame(ScreenFrame &frame) const;
     void resolveFreshWaiters(const Result<ScreenFrame> &result);
     void failFreshWaiters(const Error &error);
     void nudgeFreshRequest();
@@ -75,6 +92,11 @@ private:
     int maxFps_{2};
     int maxSide_{1280};
     int jpegQuality_{75};
+    int lastEncodedQuality_{-1};
+    bool fastScaling_{true};
+    bool privacyRedacted_{false};
+    QString privacyReason_;
+    QList<PrivacyMask> privacyMasks_;
     int staticStreak_{0};
     quint64 sequence_{0};
     quint64 generation_{0};
@@ -85,6 +107,7 @@ private:
 
     QElapsedTimer sinceLastSubmit_;
     std::optional<ScreenFrame> latestFrame_;
+    QImage latestRawImage_;
     QList<std::function<void(Result<ScreenFrame>)>> freshWaiters_;
 
     std::unique_ptr<QMediaCaptureSession> session_;

@@ -10,11 +10,13 @@
 
 namespace nexa {
 
+struct ProactiveAlert;
 class AppController;
 class HttpClient;
 class IScreenStream;
 class LiveModeController;
 class LiveOverlayWindow;
+class RemoteServer;
 class SherpaRuntime;
 class ISpeechRecognizer;
 class TtsFileRenderer;
@@ -34,6 +36,8 @@ public:
     void applyConfig(const Config &config);
     // Attach Nexa Live collaborators so paired phones mirror and control Live Mode 1:1.
     void setLiveCollaborators(LiveModeController *live, IScreenStream *screenStream, LiveOverlayWindow *overlay);
+    // Wire PC SessionStore, MissionControl, and ProactiveEngine signals to RemoteServer for real-time sync.
+    void connectContinuity(RemoteServer *server);
 
     bool isBusy() const override;
     void submit(const QString &text, const QString &source) override;
@@ -54,6 +58,16 @@ public:
     QString liveOverlayJson() const override;
     void handleLiveAction(const QString &action, const QString &arg, quint64 id, bool allow) override;
     bool handleLiveVoice(const QString &transcript) override;
+
+    bool supportsContinuitySync() const override { return true; }
+    remote::SessionsSnapshot sessionsSnapshot(bool includeTurns = true) const override;
+    void handleSessionAction(const QString &action, const QString &target, const QString &arg, bool allow) override;
+    remote::MissionSnapshot missionSnapshot() const override;
+    void handleMissionAction(const QString &action, quint64 id, const QString &arg) override;
+    QList<remote::RemoteProactiveItem> proactiveItems() const override;
+    void handleProactiveAction(const QString &action, const QString &target, const QString &arg, bool allow) override;
+
+    static remote::RemoteProactiveAlert toRemoteAlert(const ProactiveAlert &alert);
 
 private:
     void build() const;

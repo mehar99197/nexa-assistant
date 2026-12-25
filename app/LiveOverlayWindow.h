@@ -46,6 +46,7 @@ signals:
 public:
     // IOverlaySink
     void addAnnotation(const OverlayAnnotationRequest &req) override;
+    void removeAnnotation(const QString &id);
     void clearAnnotations() override;
     void showClickRipple(QPoint screenPos, QSize refSize) override;
     void showDragTrail(QPoint from, QPoint to, QSize refSize) override;

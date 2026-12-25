@@ -58,8 +58,10 @@ public:
     void start(const QString &systemPrompt, const QString &text, const QList<ImageAttachment> &images = {});
     // The fast path's tool for `text`; the model takes over when the tool cannot resolve it (NotFound) or the
     // match forwards its result (a screenshot to describe).
-    void startFastPath(const QString &systemPrompt, const QString &text, const IntentMatch &match);
-    void startFastPath(PromptProvider systemPrompt, const QString &text, const IntentMatch &match);
+    void startFastPath(const QString &systemPrompt, const QString &text, const IntentMatch &match,
+                       const QList<ImageAttachment> &fallbackImages = {});
+    void startFastPath(PromptProvider systemPrompt, const QString &text, const IntentMatch &match,
+                       const QList<ImageAttachment> &fallbackImages = {});
     // Multi-step fast-path or prefix-to-agent pipeline executed immediately at t=0ms via ToolExecutor,
     // warming the AI provider in parallel when `agentTail` is non-empty and evaluating `systemPrompt`
     // after pre-steps finish so AppContext and browserTarget are current.
@@ -81,6 +83,7 @@ signals:
     void rerouted(const QString &route, const QString &reason);
     void toolStarted(const QString &tool, const QJsonObject &arguments);
     void toolFinished(const QString &tool, bool ok, const QString &summary, qint64 elapsedMs);
+    void checklistUpdated(const QList<nexa::TaskStepItem> &steps);
     void notice(const QString &message);
     void finished(nexa::FinishReason reason, bool empty);
     void failed(const nexa::Error &error);

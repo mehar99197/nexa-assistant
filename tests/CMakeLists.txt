@@ -19,6 +19,10 @@ add_executable(nexa_tests
     ScriptedProvider.h
     MissionRig.h
     AgentTest.cc
+    Assistant2Pillar1Test.cc
+    Assistant2Pillar2Test.cc
+    Assistant2Pillar3Test.cc
+    Assistant2Pillar4Test.cc
     AttachmentsTest.cc
     CompletionGuardTest.cc
     PersonaTest.cc
@@ -70,14 +74,17 @@ add_executable(nexa_tests
     FastActionBatchTest.cc
     IntentRouterTest.cc
     LiveHudBarTest.cc ../app/LiveHudBar.cc
-    LiveModeIntegrationTest.cc ../app/LiveModeController.cc
+    LiveModeIntegrationTest.cc ../app/LiveModeController.cc ../app/RemoteBridge.cc
+    LiveEnhancementsTest.cc
     LivePolicyMatrixTest.cc
     LiveSafetyTest.cc
     LiveSessionStateTest.cc
     LiveVoiceControlTest.cc
     MouseTakeoverGuardTest.cc
+    OpenAiRealtimeTest.cc
     OverlaySceneTest.cc
     OverlayToolsTest.cc ../app/LiveOverlayWindow.cc
+    PrivacyShieldAndMetricsTest.cc
     ScreenStreamDiffTest.cc
     SteeringQueueTest.cc
     LatencyBenchmarkTest.cc
@@ -110,6 +117,7 @@ add_executable(nexa_tests
     # The Providers tab's sign-in block and the provider gallery, built from app/ like the Phone panel above.
     ProviderSignInBlockTest.cc ../app/ProviderSignInBlock.cc
     AppControllerTest.cc ../app/AppController.cc ../app/MicrophoneLeveler.cc
+        ../app/SessionHistoryDrawer.cc ../app/QuickAssistPalette.cc
     MissionBoardTest.cc AgentsRailTest.cc ActivityStreamTest.cc AddTasksDialogTest.cc TaskTranscriptDrawerTest.cc
         ../app/MissionPanel.cc ../app/TaskListModel.cc ../app/AgentsRail.cc ../app/MissionBoard.cc ../app/ActivityStream.cc
         ../app/AddTasksDialog.cc ../app/TaskTranscriptDrawer.cc ../app/TaskStrip.cc ../app/MetricsTiles.cc ../app/CoreCard.cc
@@ -223,5 +231,6 @@ endif()
 
 # The phone app's screens against the real server: only with the phone app built for the desktop (NEXA_BUILD_PHONE).
 if(NEXA_BUILD_PHONE)
-    target_sources(nexa_tests PRIVATE PhoneWindowTest.cc)
+    target_sources(nexa_tests PRIVATE PhoneWindowTest.cc AndroidNexaAiLiveTest.cc)
+    target_compile_definitions(nexa_tests PRIVATE NEXA_HAS_PHONE_UI=1)
 endif()

@@ -4,6 +4,8 @@
 
 #include <QDir>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
 #include <QJsonValue>
 #include <QRegularExpression>
 #include <QSet>
@@ -203,6 +205,55 @@ void setReason(QString *reasonOut, const QString &reason) {
     if (reasonOut) *reasonOut = reason;
 }
 
+QString pythonLikeToJson(const QString &input) {
+    QString out;
+    out.reserve(input.size() + 16);
+    bool inSingle = false;
+    bool inDouble = false;
+    bool escaped = false;
+    for (const QChar ch : input) {
+        if (escaped) {
+            out.append(ch);
+            escaped = false;
+            continue;
+        }
+        if (ch == u'\\' && (inSingle || inDouble)) {
+            out.append(ch);
+            escaped = true;
+            continue;
+        }
+        if (ch == u'"' && !inSingle) {
+            inDouble = !inDouble;
+            out.append(ch);
+            continue;
+        }
+        if (ch == u'\'' && !inDouble) {
+            inSingle = !inSingle;
+            out.append(u'"');
+            continue;
+        }
+        if (ch == u'"' && inSingle) {
+            out.append(u"\\\""_s);
+            continue;
+        }
+        out.append(ch);
+    }
+    return out;
+}
+
+QJsonArray extractArrayValue(const QJsonValue &raw) {
+    if (raw.isArray()) return raw.toArray();
+    if (!raw.isString()) return {};
+    const QString text = raw.toString().trimmed();
+    if (!text.startsWith(u'[')) return {};
+    QJsonParseError err{};
+    QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8(), &err);
+    if (err.error == QJsonParseError::NoError && doc.isArray()) return doc.array();
+    doc = QJsonDocument::fromJson(pythonLikeToJson(text).toUtf8(), &err);
+    if (err.error == QJsonParseError::NoError && doc.isArray()) return doc.array();
+    return {};
+}
+
 } // namespace
 
 bool LiveSafety::isGuiNavigationTool(const QString &toolName) {
@@ -319,15 +370,22 @@ bool LiveSafety::looksSensitiveTextOrAction(const QString &toolName, const QJson
     collectGuiTexts(arguments, texts, chords);
 
     if (name == u"screen_act"_s) {
-        const QJsonArray actions = arguments.value(u"actions"_s).toArray();
+        // Parse both JSON arrays and stringified JSON/Python arrays (matching FastActionTools) so
+        // string-encoded action batches can never bypass Smart Live Safeguards.
+        const QJsonArray actions = extractArrayValue(arguments.value(u"actions"_s));
         for (const QJsonValue &entry : actions) {
             if (!entry.isObject()) continue;
-            collectGuiTexts(entry.toObject(), texts, chords);
+            const QJsonObject stepObj = entry.toObject();
+            collectGuiTexts(stepObj, texts, chords);
+            // Also inspect every target inside op="multi_click" so sensitive button labels can never bypass safeguards.
+            for (const QJsonValue &targetVal : extractArrayValue(stepObj.value(u"targets"_s))) {
+                if (targetVal.isObject()) collectGuiTexts(targetVal.toObject(), texts, chords);
+            }
         }
     }
 
     if (name == u"browser_fill_form"_s) {
-        const QJsonArray fields = arguments.value(u"fields"_s).toArray();
+        const QJsonArray fields = extractArrayValue(arguments.value(u"fields"_s));
         for (const QJsonValue &entry : fields) {
             if (!entry.isObject()) continue;
             collectGuiTexts(entry.toObject(), texts, chords);

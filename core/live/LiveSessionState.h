@@ -8,7 +8,7 @@
 namespace nexa {
 
 enum class LiveModeKind { Act, Guide };
-enum class LiveEngineKind { GeminiLive, Universal };
+enum class LiveEngineKind { GeminiLive, OpenAiRealtime, Universal };
 enum class LiveInputMode { Voice, Text };
 enum class LivePhase {
     Off,
@@ -46,6 +46,8 @@ public:
     void setInputMode(LiveInputMode input);
     void setMicMuted(bool muted);
     bool isMicMuted() const { return micMuted_; }
+    void setScreenBlinded(bool blinded);
+    bool isScreenBlinded() const { return screenBlinded_; }
     void pauseByUser(const QString &reason);
     void resumeFromPause();
     QString pauseReason() const { return pauseReason_; }
@@ -60,6 +62,7 @@ private:
     LiveEngineKind engine_{LiveEngineKind::Universal};
     LiveInputMode inputMode_{LiveInputMode::Voice};
     bool micMuted_{false};
+    bool screenBlinded_{false};
     QString pauseReason_;
     std::optional<qint64> lastEscapeMs_;
 };

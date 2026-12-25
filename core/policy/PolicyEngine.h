@@ -37,7 +37,13 @@ public:
     void setLiveSafeguards(bool active) { liveSafeguardsActive_ = active; }
     void setLiveClassifier(LiveClassifier classifier) { liveClassifier_ = std::move(classifier); }
 
-    PolicyDecision evaluate(const ToolSpec &spec, const QJsonObject &arguments) const;
+    PolicyDecision evaluate(const ToolSpec &spec, const QJsonObject &arguments,
+                            const QString &source = {}) const;
+
+    // Safe-Unattended Policy for scheduled/proactive background jobs: auto-runs read-only and safe
+    // local tools while holding destructive, root/privileged, input-injection, or sensitive actions
+    // for explicit Desktop or Phone approval.
+    static bool isUnattendedSource(const QString &source);
 
     // Returns why a shell command is destructive (rm -r, mkfs, dd of=, shutdown, …), or an empty string.
     static QString destructiveReason(const QString &command);

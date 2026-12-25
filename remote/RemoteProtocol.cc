@@ -85,12 +85,14 @@ QJsonObject encodeLiveState(const LiveState &s) {
         {u"engineLabel"_s, s.engineLabel},
         {u"inputMode"_s, s.inputMode},
         {u"micMuted"_s, s.micMuted},
+        {u"screenBlinded"_s, s.screenBlinded},
         {u"ticker"_s, s.ticker},
         {u"paused"_s, s.paused},
         {u"pauseReason"_s, s.pauseReason},
         {u"guidedAvailable"_s, s.guidedAvailable},
         {u"guidedLabel"_s, s.guidedLabel},
         {u"geminiAvailable"_s, s.geminiAvailable},
+        {u"openAiRealtimeAvailable"_s, s.openAiRealtimeAvailable},
     };
     if (s.approvalId > 0) {
         obj.insert(u"approvalId"_s, qint64(s.approvalId));
@@ -110,12 +112,14 @@ LiveState decodeLiveState(const QJsonObject &o) {
     s.engineLabel = o.value(u"engineLabel"_s).toString();
     s.inputMode = o.value(u"inputMode"_s).toString();
     s.micMuted = o.value(u"micMuted"_s).toBool();
+    s.screenBlinded = o.value(u"screenBlinded"_s).toBool();
     s.ticker = o.value(u"ticker"_s).toString();
     s.paused = o.value(u"paused"_s).toBool();
     s.pauseReason = o.value(u"pauseReason"_s).toString();
     s.guidedAvailable = o.value(u"guidedAvailable"_s).toBool();
     s.guidedLabel = o.value(u"guidedLabel"_s).toString();
     s.geminiAvailable = o.value(u"geminiAvailable"_s).toBool();
+    s.openAiRealtimeAvailable = o.value(u"openAiRealtimeAvailable"_s).toBool();
     s.approvalId = quint64(std::max<qint64>(0, o.value(u"approvalId"_s).toInteger()));
     s.approvalTool = o.value(u"approvalTool"_s).toString();
     s.approvalSummary = o.value(u"approvalSummary"_s).toString();
@@ -130,6 +134,203 @@ bool isKnownLiveAction(const QString &action) {
         {u"do_it"_s, true},     {u"answer"_s, true},     {u"input_mode"_s, true}, {u"mic_mute"_s, true},
     };
     return allowed.contains(action);
+}
+
+bool parsePositiveId(const QJsonValue &val, quint64 *out) {
+    if (!val.isDouble()) return false;
+    const double number = val.toDouble();
+    if (number < 1 || number > 9.0e15 || number != std::floor(number)) return false;
+    *out = quint64(number);
+    return true;
+}
+
+QJsonObject encodeSessionsSnapshot(const SessionsSnapshot &s) {
+    QJsonArray list;
+    for (const RemoteSessionSummary &item : s.sessions) {
+        list.append(QJsonObject{
+            {u"id"_s, item.id},
+            {u"title"_s, item.title},
+            {u"preview"_s, item.preview},
+            {u"pinned"_s, item.pinned},
+            {u"turnCount"_s, item.turnCount},
+            {u"updatedMs"_s, item.updatedMs},
+        });
+    }
+    QJsonObject obj{
+        {u"activeId"_s, s.activeSessionId},
+        {u"activeTitle"_s, s.activeTitle},
+        {u"includeTurns"_s, s.includeTurns},
+        {u"sessions"_s, list},
+    };
+    if (s.includeTurns) {
+        QJsonArray turns;
+        for (const RemoteSessionTurn &turn : s.activeTurns) {
+            QJsonObject t{
+                {u"role"_s, turn.role},
+                {u"text"_s, turn.text},
+            };
+            if (!turn.source.isEmpty()) t.insert(u"source"_s, turn.source);
+            if (!turn.attachments.isEmpty()) t.insert(u"attachments"_s, turn.attachments);
+            if (!turn.steps.isEmpty()) t.insert(u"steps"_s, QJsonArray::fromStringList(turn.steps));
+            turns.append(t);
+        }
+        obj.insert(u"turns"_s, turns);
+    }
+    return obj;
+}
+
+SessionsSnapshot decodeSessionsSnapshot(const QJsonObject &o) {
+    SessionsSnapshot s;
+    s.activeSessionId = o.value(u"activeId"_s).toString();
+    s.activeTitle = o.value(u"activeTitle"_s).toString();
+    s.includeTurns = o.value(u"includeTurns"_s).toBool(o.contains(u"turns"_s));
+    for (const QJsonValue &v : o.value(u"sessions"_s).toArray()) {
+        if (!v.isObject()) continue;
+        const QJsonObject item = v.toObject();
+        RemoteSessionSummary sum;
+        sum.id = item.value(u"id"_s).toString();
+        sum.title = item.value(u"title"_s).toString();
+        sum.preview = item.value(u"preview"_s).toString();
+        sum.pinned = item.value(u"pinned"_s).toBool();
+        sum.turnCount = item.value(u"turnCount"_s).toInt();
+        sum.updatedMs = item.value(u"updatedMs"_s).toInteger();
+        if (!sum.id.isEmpty()) s.sessions.append(std::move(sum));
+    }
+    if (s.includeTurns) {
+        for (const QJsonValue &v : o.value(u"turns"_s).toArray()) {
+            if (!v.isObject()) continue;
+            const QJsonObject item = v.toObject();
+            RemoteSessionTurn turn;
+            turn.role = item.value(u"role"_s).toString();
+            turn.text = item.value(u"text"_s).toString();
+            turn.source = item.value(u"source"_s).toString();
+            turn.attachments = item.value(u"attachments"_s).toString();
+            for (const QJsonValue &step : item.value(u"steps"_s).toArray()) {
+                if (step.isString()) turn.steps.append(step.toString());
+            }
+            s.activeTurns.append(std::move(turn));
+        }
+    }
+    return s;
+}
+
+QJsonObject encodeMissionSnapshot(const MissionSnapshot &m) {
+    QJsonArray tasks;
+    for (const RemoteTaskItem &item : m.tasks) {
+        QJsonObject t{
+            {u"id"_s, qint64(item.id)},
+            {u"parentId"_s, qint64(item.parentId)},
+            {u"agentId"_s, item.agentId},
+            {u"role"_s, item.role},
+            {u"title"_s, item.title},
+            {u"state"_s, item.state},
+            {u"subStatus"_s, item.subStatus},
+            {u"progress"_s, item.progress},
+            {u"steps"_s, item.steps},
+            {u"toolCalls"_s, item.toolCalls},
+        };
+        if (!item.checklist.isEmpty()) t.insert(u"checklist"_s, QJsonArray::fromStringList(item.checklist));
+        if (!item.lastError.isEmpty()) t.insert(u"lastError"_s, item.lastError);
+        tasks.append(t);
+    }
+    return QJsonObject{
+        {u"running"_s, m.running},
+        {u"queued"_s, m.queued},
+        {u"awaiting"_s, m.awaiting},
+        {u"slotsTotal"_s, m.slotsTotal},
+        {u"doneToday"_s, m.doneToday},
+        {u"tasks"_s, tasks},
+    };
+}
+
+MissionSnapshot decodeMissionSnapshot(const QJsonObject &o) {
+    MissionSnapshot m;
+    m.running = o.value(u"running"_s).toInt();
+    m.queued = o.value(u"queued"_s).toInt();
+    m.awaiting = o.value(u"awaiting"_s).toInt();
+    m.slotsTotal = o.value(u"slotsTotal"_s).toInt();
+    m.doneToday = o.value(u"doneToday"_s).toInt();
+    for (const QJsonValue &v : o.value(u"tasks"_s).toArray()) {
+        if (!v.isObject()) continue;
+        const QJsonObject item = v.toObject();
+        RemoteTaskItem t;
+        t.id = quint64(std::max<qint64>(0, item.value(u"id"_s).toInteger()));
+        t.parentId = quint64(std::max<qint64>(0, item.value(u"parentId"_s).toInteger()));
+        t.agentId = item.value(u"agentId"_s).toString();
+        t.role = item.value(u"role"_s).toString();
+        t.title = item.value(u"title"_s).toString();
+        t.state = item.value(u"state"_s).toString();
+        t.subStatus = item.value(u"subStatus"_s).toString();
+        t.progress = item.value(u"progress"_s).toInt();
+        t.steps = item.value(u"steps"_s).toInt();
+        t.toolCalls = item.value(u"toolCalls"_s).toInt();
+        for (const QJsonValue &c : item.value(u"checklist"_s).toArray()) {
+            if (c.isString()) t.checklist.append(c.toString());
+        }
+        t.lastError = item.value(u"lastError"_s).toString();
+        if (t.id > 0) m.tasks.append(std::move(t));
+    }
+    return m;
+}
+
+QJsonArray encodeProactiveItems(const QList<RemoteProactiveItem> &items) {
+    QJsonArray arr;
+    for (const RemoteProactiveItem &item : items) {
+        arr.append(QJsonObject{
+            {u"id"_s, item.id},
+            {u"kind"_s, item.kind},
+            {u"label"_s, item.label},
+            {u"action"_s, item.action},
+            {u"detail"_s, item.detail},
+            {u"enabled"_s, item.enabled},
+            {u"dueAtMs"_s, item.dueAtMs},
+            {u"durationSec"_s, item.durationSec},
+        });
+    }
+    return arr;
+}
+
+QList<RemoteProactiveItem> decodeProactiveItems(const QJsonArray &arr) {
+    QList<RemoteProactiveItem> out;
+    for (const QJsonValue &v : arr) {
+        if (!v.isObject()) continue;
+        const QJsonObject o = v.toObject();
+        RemoteProactiveItem item;
+        item.id = o.value(u"id"_s).toString();
+        item.kind = o.value(u"kind"_s).toString();
+        item.label = o.value(u"label"_s).toString();
+        item.action = o.value(u"action"_s).toString();
+        item.detail = o.value(u"detail"_s).toString();
+        item.enabled = o.value(u"enabled"_s).toBool(true);
+        item.dueAtMs = o.value(u"dueAtMs"_s).toInteger();
+        item.durationSec = o.value(u"durationSec"_s).toInt();
+        if (!item.id.isEmpty()) out.append(std::move(item));
+    }
+    return out;
+}
+
+QJsonObject encodeProactiveAlert(const RemoteProactiveAlert &a) {
+    return QJsonObject{
+        {u"itemId"_s, a.itemId},
+        {u"kind"_s, a.kind},
+        {u"title"_s, a.title},
+        {u"message"_s, a.message},
+        {u"action"_s, a.action},
+        {u"missedCatchUp"_s, a.missedCatchUp},
+        {u"triggeredAtMs"_s, a.triggeredAtMs},
+    };
+}
+
+RemoteProactiveAlert decodeProactiveAlert(const QJsonObject &o) {
+    RemoteProactiveAlert a;
+    a.itemId = o.value(u"itemId"_s).toString();
+    a.kind = o.value(u"kind"_s).toString();
+    a.title = o.value(u"title"_s).toString();
+    a.message = o.value(u"message"_s).toString();
+    a.action = o.value(u"action"_s).toString();
+    a.missedCatchUp = o.value(u"missedCatchUp"_s).toBool();
+    a.triggeredAtMs = o.value(u"triggeredAtMs"_s).toInteger();
+    return a;
 }
 
 } // namespace
@@ -185,6 +386,59 @@ std::optional<ClientMessage> decode(QByteArrayView frame) {
         } else if (action == u"mic_mute") {
             parsed.allow = object.value(u"allow"_s).toBool();
         }
+    } else if (type == u"session_action") {
+        const QString action = object.value(u"action"_s).toString().trimmed().toLower();
+        const QString target = object.value(u"target"_s).toString().trimmed();
+        const QString arg = object.value(u"arg"_s).toString().trimmed();
+        if (action == u"new") {
+            // Optional `arg` holds custom title.
+        } else if (action == u"switch" || action == u"delete") {
+            if (target.isEmpty()) return std::nullopt;
+        } else if (action == u"rename") {
+            if (target.isEmpty() || arg.isEmpty()) return std::nullopt;
+        } else if (action == u"pin") {
+            if (target.isEmpty() || !object.value(u"allow"_s).isBool()) return std::nullopt;
+            parsed.allow = object.value(u"allow"_s).toBool();
+        } else {
+            return std::nullopt;
+        }
+        parsed.type = ClientMessage::Type::SessionAction;
+        parsed.action = action;
+        parsed.target = target;
+        parsed.arg = arg;
+    } else if (type == u"mission_action") {
+        const QString action = object.value(u"action"_s).toString().trimmed().toLower();
+        const QString arg = object.value(u"arg"_s).toString().trimmed();
+        quint64 id = 0;
+        if (action == u"pause" || action == u"resume" || action == u"stop" || action == u"remove") {
+            if (!parsePositiveId(object.value(u"id"_s), &id)) return std::nullopt;
+        } else if (action == u"add") {
+            if (arg.isEmpty()) return std::nullopt;
+        } else if (action != u"pause_all" && action != u"stop_all") {
+            return std::nullopt;
+        }
+        parsed.type = ClientMessage::Type::MissionAction;
+        parsed.action = action;
+        parsed.id = id;
+        parsed.arg = arg;
+    } else if (type == u"proactive_action") {
+        const QString action = object.value(u"action"_s).toString().trimmed().toLower();
+        const QString target = object.value(u"target"_s).toString().trimmed();
+        const QString arg = object.value(u"arg"_s).toString().trimmed();
+        if (action == u"add_timer") {
+            if (arg.isEmpty()) return std::nullopt;
+        } else if (action == u"cancel_timer" || action == u"remove") {
+            if (target.isEmpty()) return std::nullopt;
+        } else if (action == u"toggle") {
+            if (target.isEmpty() || !object.value(u"allow"_s).isBool()) return std::nullopt;
+            parsed.allow = object.value(u"allow"_s).toBool();
+        } else {
+            return std::nullopt;
+        }
+        parsed.type = ClientMessage::Type::ProactiveAction;
+        parsed.action = action;
+        parsed.target = target;
+        parsed.arg = arg;
     } else {
         return std::nullopt;
     }
@@ -284,6 +538,22 @@ QByteArray liveOverlay(const QString &sceneJson) {
     return message(u"live_overlay"_s, {{u"scene"_s, sceneJson}});
 }
 
+QByteArray sessionsState(const SessionsSnapshot &snapshot) {
+    return message(u"sessions_state"_s, encodeSessionsSnapshot(snapshot));
+}
+
+QByteArray missionState(const MissionSnapshot &snapshot) {
+    return message(u"mission_state"_s, encodeMissionSnapshot(snapshot));
+}
+
+QByteArray proactiveState(const QList<RemoteProactiveItem> &items) {
+    return message(u"proactive_state"_s, {{u"items"_s, encodeProactiveItems(items)}});
+}
+
+QByteArray proactiveAlert(const RemoteProactiveAlert &alert) {
+    return message(u"proactive_alert"_s, encodeProactiveAlert(alert));
+}
+
 std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
     QJsonParseError error{};
     const QJsonDocument document = QJsonDocument::fromJson(frame.toByteArray(), &error);
@@ -299,6 +569,10 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
         {u"lock"_s, Type::Lock},           {u"approval"_s, Type::Approval},   {u"settled"_s, Type::Settled},
         {u"routes"_s, Type::Routes},       {u"theme"_s, Type::Theme},         {u"live_state"_s, Type::LiveState},
         {u"live_frame"_s, Type::LiveFrame}, {u"live_overlay"_s, Type::LiveOverlay},
+        {u"sessions_state"_s, Type::SessionsState},
+        {u"mission_state"_s, Type::MissionState},
+        {u"proactive_state"_s, Type::ProactiveState},
+        {u"proactive_alert"_s, Type::ProactiveAlert},
     };
     const auto type = types.constFind(object.value(u"t"_s).toString());
     if (type == types.cend()) return std::nullopt;
@@ -335,6 +609,14 @@ std::optional<ServerMessage> decodeServer(QByteArrayView frame) {
         parsed.realHeight = object.value(u"realH"_s).toInt();
     } else if (parsed.type == Type::LiveOverlay) {
         parsed.overlayJson = object.value(u"scene"_s).toString();
+    } else if (parsed.type == Type::SessionsState) {
+        parsed.sessions = decodeSessionsSnapshot(object);
+    } else if (parsed.type == Type::MissionState) {
+        parsed.mission = decodeMissionSnapshot(object);
+    } else if (parsed.type == Type::ProactiveState) {
+        parsed.proactiveItems = decodeProactiveItems(object.value(u"items"_s).toArray());
+    } else if (parsed.type == Type::ProactiveAlert) {
+        parsed.proactiveAlert = decodeProactiveAlert(object);
     }
     for (const QJsonValue &node : object.value(u"nodes"_s).toArray()) {
         if (node.isString()) parsed.nodes.append(node.toString());
@@ -372,6 +654,29 @@ QByteArray liveAction(const QString &action, const QString &arg, quint64 id, boo
     if (id > 0) fields.insert(u"id"_s, qint64(id));
     if (action == u"answer" || action == u"mic_mute") fields.insert(u"allow"_s, allow);
     return message(u"live_action"_s, fields);
+}
+
+QByteArray sessionAction(const QString &action, const QString &target, const QString &arg, bool allow) {
+    QJsonObject fields{{u"action"_s, action}};
+    if (!target.isEmpty()) fields.insert(u"target"_s, target);
+    if (!arg.isEmpty()) fields.insert(u"arg"_s, arg);
+    if (action == u"pin") fields.insert(u"allow"_s, allow);
+    return message(u"session_action"_s, fields);
+}
+
+QByteArray missionAction(const QString &action, quint64 id, const QString &arg) {
+    QJsonObject fields{{u"action"_s, action}};
+    if (id > 0) fields.insert(u"id"_s, qint64(id));
+    if (!arg.isEmpty()) fields.insert(u"arg"_s, arg);
+    return message(u"mission_action"_s, fields);
+}
+
+QByteArray proactiveAction(const QString &action, const QString &target, const QString &arg, bool allow) {
+    QJsonObject fields{{u"action"_s, action}};
+    if (!target.isEmpty()) fields.insert(u"target"_s, target);
+    if (!arg.isEmpty()) fields.insert(u"arg"_s, arg);
+    if (action == u"toggle") fields.insert(u"allow"_s, allow);
+    return message(u"proactive_action"_s, fields);
 }
 
 } // namespace nexa::remote

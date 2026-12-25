@@ -62,6 +62,8 @@ public:
     [[nodiscard]] bool isTrial() const { return trial_; }
     [[nodiscard]] QDateTime expiresAt() const { return expires_; }
     [[nodiscard]] QString licenseToken() const { return licenseToken_; }
+    [[nodiscard]] bool hasFreshLicenseToken(int minRemainingSecs = 30) const;
+    [[nodiscard]] bool isValidating() const { return reply_ != nullptr; }
     [[nodiscard]] int seats() const { return features_.seats; }
     [[nodiscard]] int activeSeats() const { return activeSeats_; }
     [[nodiscard]] bool hasLicenseKey() const { return !licenseKey_.isEmpty(); }

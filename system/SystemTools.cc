@@ -21,15 +21,20 @@
 
 #include "proto/KeyMap.h"
 
+#include <QCoreApplication>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QMetaObject>
 #include <QRegularExpression>
 #include <QScreen>
+#include <QThreadPool>
 
+#include <atomic>
 #include <cmath>
+#include <memory>
 
 using namespace Qt::StringLiterals;
 
@@ -378,15 +383,21 @@ void addScreenTool(ToolRegistry &registry, ScreenCapture *screen, IScreenStream 
 
 void addFileTools(ToolRegistry &registry, FileAccess *files) {
 #ifdef Q_OS_WIN
-    const QString fileLocation = u"in the user's home folder or Temp folder"_s;
+    const QString fileLocation = u"in the user's home folder, Temp folder, or configured workspace folders"_s;
     const QString pathHint = u"File path (e.g. C:\\Users\\... or ~\\Documents\\...)"_s;
 #else
-    const QString fileLocation = u"in the user's home folder or /tmp"_s;
+    const QString fileLocation = u"in the user's home folder, /tmp, or configured workspace folders"_s;
     const QString pathHint = u"File path; ~ is the home folder"_s;
 #endif
     registry.add(FunctionTool::sync(
-        ToolSpec{u"read_file"_s, u"Read a text file "_s + fileLocation + u"."_s,
+        ToolSpec{u"read_file"_s,
+                 u"Read a text file "_s + fileLocation
+                     + u". Optionally give `start_line` and `end_line` (1-indexed inclusive) to inspect a slice of "
+                       "large source files with line numbers."_s,
                  schema::object({{u"path"_s, schema::string(pathHint)},
+                                 {u"start_line"_s, schema::integer(u"First line to read, 1-indexed (optional)"_s, 1, 10'000'000)},
+                                 {u"end_line"_s, schema::integer(u"Last line to read, 1-indexed inclusive (optional)"_s, 1, 10'000'000)},
+                                 {u"line_numbers"_s, schema::boolean(u"Prefix each line with its 1-indexed line number"_s)},
                                  {u"max_bytes"_s, schema::integer(u"Read at most this many bytes (default 65536)"_s,
                                                                   1, 1024 * 1024)}},
                                 {u"path"_s}),
@@ -394,7 +405,11 @@ void addFileTools(ToolRegistry &registry, FileAccess *files) {
         [files](const QJsonObject &arguments) -> Result<ToolResult> {
             const Result<QString> path = requiredString(arguments, u"path"_s);
             if (!path) return path.error();
-            const Result<QString> content = files->read(path.value(), intArg(arguments, u"max_bytes"_s).value_or(65536));
+            const std::optional<int> startLine = intArg(arguments, u"start_line"_s);
+            const std::optional<int> endLine = intArg(arguments, u"end_line"_s);
+            const bool numberLines = boolArg(arguments, u"line_numbers"_s).value_or(false);
+            const qint64 maxBytes = intArg(arguments, u"max_bytes"_s).value_or(65536);
+            const Result<QString> content = files->readLines(path.value(), startLine, endLine, maxBytes, numberLines);
             if (!content) return content.error();
             return text(content.value());
         }));
@@ -402,7 +417,8 @@ void addFileTools(ToolRegistry &registry, FileAccess *files) {
     registry.add(FunctionTool::sync(
         ToolSpec{u"write_file"_s,
                  u"Write a text file "_s + fileLocation
-                     + u" (creates missing folders). Overwrites the file unless append=true."_s,
+                     + u" (creates missing folders). Overwrites the file unless append=true. For modifying existing "
+                       "code or text files, prefer edit_file."_s,
                  schema::object({{u"path"_s, schema::string(pathHint)},
                                  {u"content"_s, schema::string(u"Text to write"_s)},
                                  {u"append"_s, schema::boolean(u"Append instead of overwriting"_s)}},
@@ -418,6 +434,164 @@ void addFileTools(ToolRegistry &registry, FileAccess *files) {
                             .arg(written.value())
                             .arg(resolved ? resolved.value() : path.value()));
         }));
+
+    registry.add(FunctionTool::sync(
+        ToolSpec{
+            u"edit_file"_s,
+            u"Surgically edit an existing text or source file "_s + fileLocation
+                + u" atomically without rewriting the whole file. Pass `old_text` and `new_text` for one change "
+                  "(include enough surrounding lines so `old_text` is unique, or set `replace_all=true`), or pass "
+                  "`edits` as an array of `{old_text, new_text, replace_all}` hunks applied atomically together."_s,
+            schema::object(
+                {{u"path"_s, schema::string(pathHint)},
+                 {u"old_text"_s, schema::string(u"Exact existing text to replace (including indentation)"_s)},
+                 {u"new_text"_s, schema::string(u"Replacement text (empty string to delete old_text)"_s)},
+                 {u"replace_all"_s, schema::boolean(u"Replace every occurrence of old_text instead of requiring uniqueness"_s)},
+                 {u"edits"_s,
+                  schema::array(
+                      u"Multiple non-overlapping {old_text, new_text, replace_all} edits to apply in one atomic save"_s,
+                      schema::object(
+                          {{u"old_text"_s, schema::string(u"Exact existing text to replace"_s)},
+                           {u"new_text"_s, schema::string(u"Replacement text"_s)},
+                           {u"replace_all"_s, schema::boolean(u"Replace all occurrences"_s)}},
+                          {u"old_text"_s, u"new_text"_s}))}},
+                {u"path"_s})},
+        [files](const QJsonObject &arguments) -> Result<ToolResult> {
+            const Result<QString> path = requiredString(arguments, u"path"_s);
+            if (!path) return path.error();
+
+            QList<FileAccess::EditHunk> hunks;
+            if (arguments.value(u"edits"_s).isArray()) {
+                for (const QJsonValue &val : arguments.value(u"edits"_s).toArray()) {
+                    if (!val.isObject()) {
+                        return Error{ErrorCode::InvalidArgument, u"Each item in `edits` must be an object"_s};
+                    }
+                    const QJsonObject item = val.toObject();
+                    if (!item.contains(u"old_text"_s) || !item.contains(u"new_text"_s)) {
+                        return Error{ErrorCode::InvalidArgument,
+                                     u"Each item in `edits` requires `old_text` and `new_text`"_s};
+                    }
+                    hunks.append(FileAccess::EditHunk{
+                        .oldText = item.value(u"old_text"_s).toString(),
+                        .newText = item.value(u"new_text"_s).toString(),
+                        .replaceAll = boolArg(item, u"replace_all"_s).value_or(false),
+                    });
+                }
+            } else if (arguments.contains(u"old_text"_s)) {
+                if (!arguments.contains(u"new_text"_s)) {
+                    return Error{ErrorCode::InvalidArgument, u"`new_text` is required with `old_text`"_s};
+                }
+                hunks.append(FileAccess::EditHunk{
+                    .oldText = arguments.value(u"old_text"_s).toString(),
+                    .newText = arguments.value(u"new_text"_s).toString(),
+                    .replaceAll = boolArg(arguments, u"replace_all"_s).value_or(false),
+                });
+            } else {
+                return Error{ErrorCode::InvalidArgument,
+                             u"Provide either `old_text` + `new_text` or a non-empty `edits` array"_s};
+            }
+
+            const Result<FileAccess::EditOutcome> edited = files->edit(path.value(), hunks);
+            if (!edited) return edited.error();
+            const FileAccess::EditOutcome &out = edited.value();
+            return text(u"Edited %1 (%2 replacement%3, +%4/-%5 lines)"_s.arg(out.resolvedPath)
+                            .arg(out.replacements)
+                            .arg(out.replacements == 1 ? QString() : u"s"_s)
+                            .arg(out.addedLines)
+                            .arg(out.removedLines));
+        }));
+
+    auto searchCancel = std::make_shared<std::atomic<bool>>(false);
+    registry.add(std::make_unique<FunctionTool>(
+        ToolSpec{u"search_files"_s,
+                 u"Find files by glob pattern (e.g. \"*.cc\", \"*Agent*.h\", \"*.{ts,tsx}\") or filename substring "_s
+                     + fileLocation + u". Fast native C++ search; skips .git, node_modules, and protected secrets."_s,
+                 schema::object({{u"pattern"_s, schema::string(u"Glob pattern or filename substring to match"_s)},
+                                 {u"path"_s, schema::string(u"Root folder to search (default: home folder)"_s)},
+                                 {u"max_results"_s, schema::integer(u"Maximum matching paths to return (default 100)"_s, 1, 500)},
+                                 {u"include_hidden"_s, schema::boolean(u"Include hidden dot-files/folders (secrets remain blocked)"_s)}},
+                                {u"pattern"_s}),
+                 false},
+        [files, searchCancel](const QJsonObject &arguments, ITool::Done done) {
+            const Result<QString> pattern = requiredString(arguments, u"pattern"_s);
+            if (!pattern) {
+                done(pattern.error());
+                return;
+            }
+            FileAccess::SearchFilesOptions opts;
+            opts.pattern = pattern.value();
+            opts.rootPath = arguments.value(u"path"_s).toString();
+            opts.maxResults = intArg(arguments, u"max_results"_s).value_or(100);
+            opts.includeHidden = boolArg(arguments, u"include_hidden"_s).value_or(false);
+
+            searchCancel->store(false, std::memory_order_relaxed);
+            QObject *contextObj = QCoreApplication::instance();
+            QThreadPool::globalInstance()->start([files, opts, searchCancel, contextObj, done = std::move(done)]() mutable {
+                Result<QString> found = files->searchFiles(opts, searchCancel.get());
+                Result<ToolResult> res = found ? Result<ToolResult>(text(found.value())) : Result<ToolResult>(found.error());
+                if (contextObj) {
+                    QMetaObject::invokeMethod(
+                        contextObj, [done = std::move(done), res = std::move(res)]() mutable { done(std::move(res)); },
+                        Qt::QueuedConnection);
+                } else {
+                    done(std::move(res));
+                }
+            });
+        },
+        [searchCancel] { searchCancel->store(true, std::memory_order_relaxed); }));
+
+    auto grepCancel = std::make_shared<std::atomic<bool>>(false);
+    registry.add(std::make_unique<FunctionTool>(
+        ToolSpec{u"grep_files"_s,
+                 u"Search text or code contents across files "_s + fileLocation
+                     + u" using regular expressions or literal strings, returning `path:line: content` matches. Fast "
+                       "native C++ search; skips binaries, .git, node_modules, and protected secrets."_s,
+                 schema::object({{u"query"_s, schema::string(u"Regular expression or literal string to search for"_s)},
+                                 {u"pattern"_s, schema::string(u"Alias for `query`"_s)},
+                                 {u"path"_s, schema::string(u"File or folder to search in (default: home folder)"_s)},
+                                 {u"glob"_s, schema::string(u"Optional filename glob filter, e.g. \"*.cc\" or \"*.{h,cc}\""_s)},
+                                 {u"case_sensitive"_s, schema::boolean(u"Match case-sensitively (default false)"_s)},
+                                 {u"fixed_strings"_s, schema::boolean(u"Treat query as a literal string rather than regex"_s)},
+                                 {u"is_regex"_s, schema::boolean(u"Treat query as a regular expression (default true unless fixed_strings=true)"_s)},
+                                 {u"context_lines"_s, schema::integer(u"Lines of surrounding context to include (0..5)"_s, 0, 5)},
+                                 {u"max_matches"_s, schema::integer(u"Maximum matches to return (default 100)"_s, 1, 500)}},
+                                {}),
+                 false},
+        [files, grepCancel](const QJsonObject &arguments, ITool::Done done) {
+            QString queryText = arguments.value(u"query"_s).toString();
+            if (queryText.isEmpty()) queryText = arguments.value(u"pattern"_s).toString();
+            if (queryText.isEmpty()) {
+                done(Error{ErrorCode::InvalidArgument, u"Missing required string argument: query"_s});
+                return;
+            }
+            FileAccess::GrepFilesOptions opts;
+            opts.query = queryText;
+            opts.path = arguments.value(u"path"_s).toString();
+            opts.fileGlob = arguments.value(u"glob"_s).toString();
+            opts.caseSensitive = boolArg(arguments, u"case_sensitive"_s).value_or(false);
+            if (const auto fixed = boolArg(arguments, u"fixed_strings"_s)) {
+                opts.fixedStrings = *fixed;
+            } else if (const auto isRegex = boolArg(arguments, u"is_regex"_s)) {
+                opts.fixedStrings = !*isRegex;
+            }
+            opts.contextLines = intArg(arguments, u"context_lines"_s).value_or(0);
+            opts.maxMatches = intArg(arguments, u"max_matches"_s).value_or(100);
+
+            grepCancel->store(false, std::memory_order_relaxed);
+            QObject *contextObj = QCoreApplication::instance();
+            QThreadPool::globalInstance()->start([files, opts, grepCancel, contextObj, done = std::move(done)]() mutable {
+                Result<QString> found = files->grepFiles(opts, grepCancel.get());
+                Result<ToolResult> res = found ? Result<ToolResult>(text(found.value())) : Result<ToolResult>(found.error());
+                if (contextObj) {
+                    QMetaObject::invokeMethod(
+                        contextObj, [done = std::move(done), res = std::move(res)]() mutable { done(std::move(res)); },
+                        Qt::QueuedConnection);
+                } else {
+                    done(std::move(res));
+                }
+            });
+        },
+        [grepCancel] { grepCancel->store(true, std::memory_order_relaxed); }));
 }
 
 void addInfoTool(ToolRegistry &registry) {

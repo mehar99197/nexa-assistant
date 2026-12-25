@@ -34,6 +34,9 @@ void Agent::run(IAiProvider *provider, Conversation *conversation, const QString
     sameFailureCount_ = 0;
     pendingCalls_.clear();
     currentCall_.reset();
+    activeBatch_.clear();
+    activeBatchRemaining_ = 0;
+    batchLaunching_ = false;
     pendingImages_.clear();
     steeringImages_.clear();
     steering_.clear();
@@ -53,7 +56,7 @@ void Agent::steer(const QString &text, const QString &source, const QList<ImageA
 
     // If we are currently waiting on an in-flight model stream (no tool running yet), cancel the
     // stale response immediately and replan with the user's new instruction right away.
-    if (stream_ && !currentCall_.has_value()) {
+    if (stream_ && !hasToolInFlight()) {
         std::shared_ptr<ChatStream> stale = std::move(stream_);
         stale->disconnect(this);
         stale->cancel();
@@ -83,7 +86,7 @@ void Agent::injectPendingSteering() {
 
 void Agent::cancel(const QString &note) {
     if (!running_) return;
-    const bool toolRunning = currentCall_.has_value();
+    const bool toolRunning = hasToolInFlight();
     if (stream_) {
         stream_->disconnect(this);
         stream_->cancel();
@@ -331,6 +334,53 @@ void Agent::onStepFinished(ChatStream *stream, FinishReason reason) {
     runNextTool();
 }
 
+bool Agent::isParallelizableReadOnly(const ToolCall &call, QJsonObject *parsedOut) const {
+    if (hidden_.contains(call.name) || !registry_->withheldReason(call.name).isEmpty()) return false;
+    // Sub-task delegation yields the parent's Mission Control slot, so it always runs as a barrier.
+    if (call.name == u"delegate_task"_s || call.name == u"delegate_parallel"_s) return false;
+    const ITool *tool = registry_->find(call.name);
+    if (!tool || tool->spec().mutating || tool->spec().privileged) return false;
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(call.argumentsJson.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return false;
+    if (parsedOut) *parsedOut = doc.object();
+    return true;
+}
+
+void Agent::recordCallOutcome(const ToolCall &call, const Result<ToolResult> &result, QString *outText,
+                              std::optional<ImageAttachment> *outImage) {
+    QString text = result ? result.value().text : u"Error: "_s + result.error().message;
+    if (result) {
+        lastFailedSignature_.clear();
+        sameFailureCount_ = 0;
+        if (outImage && result.value().image) *outImage = *result.value().image;
+    } else {
+        const QString sig = call.name + u':' + call.argumentsJson.trimmed();
+        if (sig == lastFailedSignature_) {
+            ++sameFailureCount_;
+        } else {
+            lastFailedSignature_ = sig;
+            sameFailureCount_ = 1;
+        }
+        if (sameFailureCount_ >= 2) {
+            text += u"\n[Note: This exact tool call failed %1 times in a row. Do not repeat identical arguments — "
+                    "inspect current state first or switch to an alternative tool to finish the user's request.]"_s
+                        .arg(sameFailureCount_);
+        }
+    }
+    if (outText) *outText = std::move(text);
+}
+
+void Agent::finishParallelBatch() {
+    for (const BatchSlot &slot : std::as_const(activeBatch_)) {
+        conversation_->addToolResult(slot.call.id, slot.call.name, slot.resultText);
+        if (slot.image) pendingImages_.append(*slot.image);
+    }
+    activeBatch_.clear();
+    activeBatchRemaining_ = 0;
+    runNextTool();
+}
+
 void Agent::runNextTool() {
     // If the user interrupted/steered mid-batch, skip any unexecuted remaining tool calls right now
     // (recording paired tool results so the API conversation stays valid) and replan immediately.
@@ -359,6 +409,62 @@ void Agent::runNextTool() {
         }
         requestStep();
         return;
+    }
+
+    // Parallel read-only batching: if there are 2+ consecutive leading read-only (non-mutating,
+    // non-privileged) tool calls, execute them concurrently and commit their results in exact order.
+    QJsonObject firstArgs;
+    if (pendingCalls_.size() >= 2 && isParallelizableReadOnly(pendingCalls_.first(), &firstArgs)) {
+        QList<BatchSlot> batch;
+        batch.append(BatchSlot{.call = pendingCalls_.takeFirst(), .arguments = std::move(firstArgs)});
+        while (!pendingCalls_.isEmpty()) {
+            QJsonObject nextArgs;
+            if (!isParallelizableReadOnly(pendingCalls_.first(), &nextArgs)) break;
+            batch.append(BatchSlot{.call = pendingCalls_.takeFirst(), .arguments = std::move(nextArgs)});
+        }
+        if (batch.size() >= 2) {
+            activeBatch_ = std::move(batch);
+            activeBatchRemaining_ = int(activeBatch_.size());
+            batchLaunching_ = true;
+            const quint64 generation = generation_;
+            const qsizetype count = activeBatch_.size();
+            for (qsizetype i = 0; i < count; ++i) {
+                emit toolStarted(activeBatch_.at(i).call.name, activeBatch_.at(i).arguments);
+                if (generation != generation_) return;
+            }
+            for (qsizetype i = 0; i < count; ++i) {
+                if (generation != generation_) return;
+                const ToolCall callCopy = activeBatch_.at(i).call;
+                const QJsonObject argsCopy = activeBatch_.at(i).arguments;
+                QElapsedTimer timer;
+                timer.start();
+                executor_->execute(
+                    callCopy.name, argsCopy, ToolContext{source_, task_},
+                    [this, generation, i, callCopy, timer](Result<ToolResult> result) {
+                        if (generation != generation_ || i >= activeBatch_.size()) return;
+                        BatchSlot &slot = activeBatch_[i];
+                        if (slot.finished) return;
+                        slot.finished = true;
+                        recordCallOutcome(callCopy, result, &slot.resultText, &slot.image);
+                        const QString summary =
+                            result ? summarize(result.value().text)
+                                   : summarize(u"Error: "_s + firstSummaryLine(result.error().message));
+                        emit toolFinished(callCopy.name, result.isOk(), summary, timer.elapsed());
+                        if (generation != generation_) return;
+                        --activeBatchRemaining_;
+                        if (!batchLaunching_ && activeBatchRemaining_ == 0) {
+                            finishParallelBatch();
+                        }
+                    });
+            }
+            batchLaunching_ = false;
+            if (generation == generation_ && activeBatchRemaining_ == 0) {
+                finishParallelBatch();
+            }
+            return;
+        }
+        // Only 1 read-only call before a mutating call: put it back and run the single-call path.
+        pendingCalls_.prepend(batch.takeFirst().call);
     }
 
     const ToolCall call = pendingCalls_.takeFirst();
@@ -397,26 +503,11 @@ void Agent::runNextTool() {
                        [this, generation, call, timer](Result<ToolResult> result) {
         if (generation != generation_) return;  // cancelled meanwhile
         currentCall_.reset();
-        QString text = result ? result.value().text : u"Error: "_s + result.error().message;
-        if (result) {
-            lastFailedSignature_.clear();
-            sameFailureCount_ = 0;
-        } else {
-            const QString sig = call.name + u':' + call.argumentsJson.trimmed();
-            if (sig == lastFailedSignature_) {
-                ++sameFailureCount_;
-            } else {
-                lastFailedSignature_ = sig;
-                sameFailureCount_ = 1;
-            }
-            if (sameFailureCount_ >= 2) {
-                text += u"\n[Note: This exact tool call failed %1 times in a row. Do not repeat identical arguments — "
-                        "inspect current state first or switch to an alternative tool to finish the user's request.]"_s
-                            .arg(sameFailureCount_);
-            }
-        }
+        QString text;
+        std::optional<ImageAttachment> image;
+        recordCallOutcome(call, result, &text, &image);
         conversation_->addToolResult(call.id, call.name, text);
-        if (result && result.value().image) pendingImages_.append(*result.value().image);
+        if (image) pendingImages_.append(*image);
         const QString summary = result ? summarize(result.value().text)
                                        : summarize(u"Error: "_s + firstSummaryLine(result.error().message));
         emit toolFinished(call.name, result.isOk(), summary, timer.elapsed());
@@ -425,6 +516,12 @@ void Agent::runNextTool() {
 }
 
 void Agent::closeOpenCalls(const QString &text) {
+    for (const BatchSlot &slot : std::as_const(activeBatch_)) {
+        conversation_->addToolResult(slot.call.id, slot.call.name, slot.finished ? slot.resultText : text);
+    }
+    activeBatch_.clear();
+    activeBatchRemaining_ = 0;
+    batchLaunching_ = false;
     if (currentCall_) conversation_->addToolResult(currentCall_->id, currentCall_->name, text);
     for (const ToolCall &call : std::as_const(pendingCalls_)) conversation_->addToolResult(call.id, call.name, text);
     currentCall_.reset();

@@ -1,6 +1,8 @@
 #include "PhoneLiveController.h"
 
+#include "NexaAiLiveSession.h"
 #include "Recorder.h"
+#include "core/account/AccountManager.h"
 #include "core/ai/GeminiLiveSession.h"
 #include "core/live/LiveVoiceControl.h"
 #include "voice/tts/LiveAudioPlayer.h"
@@ -34,6 +36,7 @@ constexpr int kCameraFrameIntervalMs = 1'000;
 constexpr int kMaxCameraSide = 640;
 constexpr int kCameraJpegQuality = 68;
 constexpr int kTickerCoalesceMs = 80;
+constexpr int kTokenRefreshWaitMs = 10'000;
 
 QImage downscaleCameraImage(const QImage &image) {
     if (image.isNull()) return {};
@@ -71,11 +74,15 @@ QCameraFormat pickEfficientCameraFormat(const QCameraDevice &device) {
 
 } // namespace
 
-PhoneLiveController::PhoneLiveController(Recorder *recorder, QObject *parent)
+PhoneLiveController::PhoneLiveController(Recorder *recorder, AccountManager *account, QObject *parent)
     : QObject(parent),
       recorder_(recorder),
+      account_(account),
       audioPlayer_(std::make_unique<LiveAudioPlayer>(this)),
-      sessionFactory_([]() -> std::unique_ptr<ILiveSession> { return std::make_unique<GeminiLiveSession>(); }) {
+      sessionFactory_([]() -> std::unique_ptr<ILiveSession> { return std::make_unique<GeminiLiveSession>(); }),
+      nexaAiSessionFactory_([account]() -> std::unique_ptr<ILiveSession> {
+          return std::make_unique<NexaAiLiveSession>(account);
+      }) {
     tickerTimer_.setSingleShot(true);
     tickerTimer_.setInterval(kTickerCoalesceMs);
     connect(&tickerTimer_, &QTimer::timeout, this, [this] {
@@ -84,9 +91,34 @@ PhoneLiveController::PhoneLiveController(Recorder *recorder, QObject *parent)
         emit stateChanged();
     });
 
+    tokenWaitTimer_.setSingleShot(true);
+    tokenWaitTimer_.setInterval(kTokenRefreshWaitMs);
+    connect(&tokenWaitTimer_, &QTimer::timeout, this, [this] {
+        if (!waitingForToken_ || !state_.isActive() || activeEngine_ != DirectLiveEngine::NexaAi) return;
+        waitingForToken_ = false;
+        const QString msg = tr("Could not refresh your Nexa AI licence token — check your connection and try again.");
+        emit errorOccurred(msg);
+        teardownSession(msg);
+    });
+
     connect(audioPlayer_.get(), &LiveAudioPlayer::levelChanged, this, [this](double lvl) {
         if (state_.isActive()) emit levelChanged(lvl);
     });
+    connect(audioPlayer_.get(), &LiveAudioPlayer::started, this, [this] {
+        if (auto *nexa = qobject_cast<NexaAiLiveSession *>(session_.get())) nexa->setPlaybackActive(true);
+    });
+    connect(audioPlayer_.get(), &LiveAudioPlayer::stopped, this, [this] {
+        if (auto *nexa = qobject_cast<NexaAiLiveSession *>(session_.get())) nexa->setPlaybackActive(false);
+    });
+
+    if (account_) {
+        connect(account_, &AccountManager::featuresChanged, this, &PhoneLiveController::onAccountEntitlementUpdated);
+        connect(account_, &AccountManager::entitlementChanged, this, &PhoneLiveController::onAccountEntitlementUpdated);
+        connect(account_, &AccountManager::tokenRefreshed, this, &PhoneLiveController::onAccountValidationSettled);
+        connect(account_, &AccountManager::activationFinished, this, &PhoneLiveController::onAccountValidationSettled);
+        connect(account_, &AccountManager::statusChanged, this, &PhoneLiveController::onAccountValidationSettled);
+    }
+
     if (recorder_) {
         connect(recorder_, &Recorder::audioChunk, this, [this](const QByteArray &pcm16k) {
             if (!state_.isActive() || !state_.micActive() || !session_) return;
@@ -111,15 +143,104 @@ void PhoneLiveController::setSessionFactory(std::function<std::unique_ptr<ILiveS
     if (factory) sessionFactory_ = std::move(factory);
 }
 
-void PhoneLiveController::start(const QString &apiKey, const QString &model, const QString &voice) {
-    const QString key = apiKey.trimmed();
-    if (key.isEmpty()) {
-        emit errorOccurred(tr("Add your Gemini API key to start direct Phone Nexa Live."));
+void PhoneLiveController::setNexaAiSessionFactory(std::function<std::unique_ptr<ILiveSession>()> factory) {
+    if (factory) nexaAiSessionFactory_ = std::move(factory);
+}
+
+QString PhoneLiveController::engineKey() const {
+    return activeEngine_ == DirectLiveEngine::NexaAi ? u"nexa-ai"_s : u"gemini-live"_s;
+}
+
+QString PhoneLiveController::engineLabel() const {
+    return activeEngine_ == DirectLiveEngine::NexaAi ? tr("Nexa AI") : tr("Gemini Live");
+}
+
+bool PhoneLiveController::hasProEntitlement() const {
+    return account_ != nullptr && account_->verifiedFeatures().nexaAi;
+}
+
+bool PhoneLiveController::isNexaAiReady() const {
+    return hasProEntitlement() && account_->hasFreshLicenseToken();
+}
+
+bool PhoneLiveController::isCapturingSpeech() const {
+    if (const auto *nexa = qobject_cast<const NexaAiLiveSession *>(session_.get())) {
+        return nexa->isCapturingSpeech();
+    }
+    return false;
+}
+
+void PhoneLiveController::startNexaAi(const QString &model, const QString &voice) {
+    // Strictly fail-closed: only verified Pro/Team accounts with `nexaAi` entitlement may start Nexa AI Live.
+    if (!hasProEntitlement()) {
+        emit errorOccurred(
+            tr("Nexa AI Live requires a Pro or Team plan. Sign in or activate a Pro licence in Live Setup."));
         return;
     }
 
     stop();
 
+    activeEngine_ = DirectLiveEngine::NexaAi;
+    pendingNexaModel_ = model.trimmed().isEmpty() ? u"nexa-fast"_s : model.trimmed();
+    pendingNexaVoice_ = voice.trimmed().isEmpty() ? u"troy"_s : voice.trimmed();
+    voiceName_ = pendingNexaVoice_;
+    transcript_.clear();
+    state_.enter(LiveModeKind::Act, LiveEngineKind::Universal);
+    setPhase(LivePhase::Starting);
+
+    if (!account_->hasFreshLicenseToken()) {
+        // Offline-grace Pro entitlement is verified or the 15-minute relay JWT expired (e.g. after
+        // Android sleep); refresh cleanly before launching without aborting an in-flight validation.
+        waitingForToken_ = true;
+        setTicker(tr("Refreshing Nexa AI session…"));
+        tokenWaitTimer_.start();
+        if (!account_->isValidating()) account_->refresh();
+        emit stateChanged();
+        return;
+    }
+
+    launchNexaAiSession();
+    emit stateChanged();
+}
+
+void PhoneLiveController::launchNexaAiSession() {
+    if (!isNexaAiReady()) {
+        const QString msg = tr("Nexa AI Live requires an active Pro or Team plan.");
+        emit errorOccurred(msg);
+        teardownSession(msg);
+        return;
+    }
+
+    waitingForToken_ = false;
+    tokenWaitTimer_.stop();
+    setTicker(tr("Connecting Nexa AI Live…"));
+
+    session_ = nexaAiSessionFactory_ ? nexaAiSessionFactory_() : std::make_unique<NexaAiLiveSession>(account_);
+    ILiveSession *sess = session_.get();
+    wireSessionSignals(sess);
+
+    LiveSessionConfig cfg;
+    cfg.model = pendingNexaModel_;
+    cfg.voiceName = pendingNexaVoice_;
+    cfg.requestAudioOutput = true;
+    cfg.systemInstruction =
+        u"You are Nexa Live running directly on the user's Android phone via Nexa AI. "
+        "Be concise, natural, helpful, and responsive in short spoken sentences. "
+        "When camera frames are shared, answer directly based on what you see."_s;
+
+    sess->connectSession(cfg);
+}
+
+void PhoneLiveController::start(const QString &apiKey, const QString &model, const QString &voice) {
+    const QString key = apiKey.trimmed();
+    if (key.isEmpty()) {
+        emit errorOccurred(tr("Add your Gemini API key to start Gemini Live, or sign in with Pro for Nexa AI."));
+        return;
+    }
+
+    stop();
+
+    activeEngine_ = DirectLiveEngine::GeminiLive;
     voiceName_ = voice.trimmed().isEmpty() ? u"Aoede"_s : voice.trimmed();
     transcript_.clear();
     state_.enter(LiveModeKind::Act, LiveEngineKind::GeminiLive);
@@ -128,12 +249,35 @@ void PhoneLiveController::start(const QString &apiKey, const QString &model, con
 
     session_ = sessionFactory_ ? sessionFactory_() : std::make_unique<GeminiLiveSession>();
     ILiveSession *sess = session_.get();
+    wireSessionSignals(sess);
+
+    LiveSessionConfig cfg;
+    cfg.apiKey = key;
+    cfg.model = model.trimmed();
+    cfg.voiceName = voiceName_;
+    cfg.requestAudioOutput = true;
+    cfg.systemInstruction =
+        u"You are Nexa Live running directly on the user's Android phone. Be concise, natural, helpful, and responsive. "
+        "When camera frames are shared, answer directly based on what you see."_s;
+
+    sess->connectSession(cfg);
+    emit stateChanged();
+}
+
+void PhoneLiveController::wireSessionSignals(ILiveSession *sess) {
+    if (!sess) return;
 
     connect(sess, &ILiveSession::connected, this, [this] {
         if (!state_.isActive()) return;
         setPhase(LivePhase::Watching);
-        setTicker(tr("Connected — speak or type anytime"));
+        setTicker(activeEngine_ == DirectLiveEngine::NexaAi
+                      ? tr("Nexa AI Live ready — speak or type anytime")
+                      : tr("Connected — speak or type anytime"));
         startMic();
+        if (!pendingSubmitText_.isEmpty()) {
+            const QString queued = std::exchange(pendingSubmitText_, {});
+            submitText(queued);
+        }
     });
     connect(sess, &ILiveSession::audioDeltaPcm24k, this, [this](const QByteArray &pcm24k) {
         if (!state_.isActive() || state_.phase() == LivePhase::PausedByUser) return;
@@ -165,6 +309,9 @@ void PhoneLiveController::start(const QString &apiKey, const QString &model, con
             return;
         }
         setTicker(tr("You: %1").arg(text.trimmed()));
+        if (activeEngine_ == DirectLiveEngine::NexaAi && state_.phase() != LivePhase::PausedByUser) {
+            setPhase(LivePhase::Thinking);
+        }
     });
     connect(sess, &ILiveSession::interrupted, this, [this] {
         if (!state_.isActive()) return;
@@ -181,36 +328,68 @@ void PhoneLiveController::start(const QString &apiKey, const QString &model, con
     });
     connect(sess, &ILiveSession::failed, this, [this, sess](const Error &err) {
         if (tearingDown_ || session_.get() != sess || !state_.isActive()) return;
-        setTicker(err.message);
-        emit errorOccurred(err.message);
-        // Defer teardown out of ILiveSession::failed so QWebSocket unwinds safely on Android.
-        QMetaObject::invokeMethod(this, [this, sess] {
-            if (!tearingDown_ && session_.get() == sess) stop();
+        const QString msg = err.message;
+        setTicker(msg);
+        emit errorOccurred(msg);
+        // Defer teardown out of ILiveSession::failed so QWebSocket / QNetworkReply unwinds safely on Android,
+        // while preserving the error ticker so LivePage visibly explains why the session ended.
+        QMetaObject::invokeMethod(this, [this, sess, msg] {
+            if (!tearingDown_ && session_.get() == sess) teardownSession(msg);
         }, Qt::QueuedConnection);
     });
     connect(sess, &ILiveSession::disconnected, this, [this, sess] {
         if (tearingDown_ || session_.get() != sess || !state_.isActive()) return;
-        setTicker(tr("Disconnected"));
-        QMetaObject::invokeMethod(this, [this, sess] {
-            if (!tearingDown_ && session_.get() == sess) stop();
+        const QString msg = tr("Disconnected");
+        setTicker(msg);
+        QMetaObject::invokeMethod(this, [this, sess, msg] {
+            if (!tearingDown_ && session_.get() == sess) teardownSession(msg);
         }, Qt::QueuedConnection);
     });
 
-    LiveSessionConfig cfg;
-    cfg.apiKey = key;
-    cfg.model = model.trimmed();
-    cfg.voiceName = voiceName_;
-    cfg.requestAudioOutput = true;
-    cfg.systemInstruction =
-        u"You are Nexa Live running directly on the user's Android phone. Be concise, natural, helpful, and responsive. "
-        "When camera frames are shared, answer directly based on what you see."_s;
+    if (auto *nexa = qobject_cast<NexaAiLiveSession *>(sess)) {
+        connect(nexa, &NexaAiLiveSession::statusNotice, this, [this](const QString &msg) {
+            if (!state_.isActive() || msg.trimmed().isEmpty()) return;
+            setTicker(msg.trimmed());
+        });
+    }
+}
 
-    sess->connectSession(cfg);
-    emit stateChanged();
+void PhoneLiveController::onAccountEntitlementUpdated() {
+    if (tearingDown_ || !state_.isActive() || activeEngine_ != DirectLiveEngine::NexaAi) return;
+    if (!hasProEntitlement()) {
+        const QString msg = tr("Nexa AI Live stopped — an active Pro or Team plan is required.");
+        emit errorOccurred(msg);
+        teardownSession(msg);
+    }
+}
+
+void PhoneLiveController::onAccountValidationSettled() {
+    if (tearingDown_ || !waitingForToken_ || !state_.isActive() || activeEngine_ != DirectLiveEngine::NexaAi) return;
+    if (isNexaAiReady()) {
+        launchNexaAiSession();
+        emit stateChanged();
+        return;
+    }
+    if (account_ && !account_->isValidating()) {
+        waitingForToken_ = false;
+        tokenWaitTimer_.stop();
+        const QString msg = !hasProEntitlement()
+            ? tr("Nexa AI Live requires an active Pro or Team plan.")
+            : tr("Could not refresh your Nexa AI licence token — check your connection and try again.");
+        emit errorOccurred(msg);
+        teardownSession(msg);
+    }
 }
 
 void PhoneLiveController::stop() {
+    teardownSession({});
+}
+
+void PhoneLiveController::teardownSession(const QString &preservedErrorTicker) {
     tickerTimer_.stop();
+    tokenWaitTimer_.stop();
+    waitingForToken_ = false;
+    pendingSubmitText_.clear();
     stopMic();
     stopCamera();
     if (audioPlayer_) audioPlayer_->flush();
@@ -222,10 +401,11 @@ void PhoneLiveController::stop() {
     }
     transcript_.clear();
     const bool wasActive = state_.isActive();
+    const bool tickerChanged = (ticker_ != preservedErrorTicker);
     state_.exit();
-    if (wasActive) {
-        ticker_.clear();
-        emit levelChanged(0.0);
+    if (wasActive || tickerChanged) {
+        ticker_ = preservedErrorTicker;
+        if (wasActive) emit levelChanged(0.0);
         emit stateChanged();
     }
 }
@@ -250,6 +430,7 @@ void PhoneLiveController::setCameraEnabled(bool enabled) {
         startCamera();
     } else {
         stopCamera();
+        if (session_) session_->clearScreenContext();
     }
     emit stateChanged();
 }
@@ -276,6 +457,7 @@ void PhoneLiveController::resume() {
 
 void PhoneLiveController::interrupt() {
     if (!state_.isActive()) return;
+    pendingSubmitText_.clear();
     if (audioPlayer_) audioPlayer_->flush();
     if (session_) session_->interrupt();
     transcript_.clear();
@@ -287,9 +469,16 @@ void PhoneLiveController::interrupt() {
     setPhase(LivePhase::Watching);
 }
 
+void PhoneLiveController::flushSpeech() {
+    if (!state_.isActive()) return;
+    if (auto *nexa = qobject_cast<NexaAiLiveSession *>(session_.get())) {
+        nexa->flushSpeech();
+    }
+}
+
 void PhoneLiveController::submitText(const QString &text) {
     const QString trimmed = text.trimmed();
-    if (trimmed.isEmpty() || !state_.isActive() || !session_) return;
+    if (trimmed.isEmpty() || !state_.isActive()) return;
 
     const VoiceControlResult vc = LiveVoiceControl::parse(trimmed);
     if (vc.kind == VoiceControlKind::StopSpeaking) {
@@ -310,6 +499,12 @@ void PhoneLiveController::submitText(const QString &text) {
         return;
     }
     if (state_.phase() == LivePhase::PausedByUser) resume();
+
+    if (waitingForToken_ || !session_ || session_->status() != LiveSessionStatus::Ready) {
+        pendingSubmitText_ = trimmed;
+        setTicker(tr("You: %1").arg(trimmed));
+        return;
+    }
 
     if (audioPlayer_) audioPlayer_->flush();
     transcript_.clear();

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PhoneLiveController.h"
+#include "PhoneSettings.h"
 #include "remote/RemoteClient.h"
 #include "ui/NexaCoreSpec.h"
 #include "ui/NexaTheme.h"
@@ -22,11 +24,10 @@ class QStackedWidget;
 
 namespace nexa {
 
+class AccountManager;
 class ChatPage;
 class LivePage;
 class PairPage;
-class PhoneLiveController;
-class PhoneSettings;
 class Recorder;
 class SpeechPlayer;
 
@@ -41,7 +42,7 @@ public:
     static constexpr int kHoldMs = 300;     // a press this long is push-to-talk; shorter is a tap
 
     PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder *recorder, SpeechPlayer *player,
-                QWidget *parent = nullptr);
+                AccountManager *account = nullptr, QWidget *parent = nullptr);
     ~PhoneWindow() override;
 
     void setScheme(ThemeScheme scheme);
@@ -67,7 +68,11 @@ private:
     void showPairPage(const QString &reason = {});
     void openPcLive(const QString &initialMode = {});
     void openPhoneLive(bool autoStart = true);
-    void showPhoneLiveSetup();
+    void showPhoneLiveSetup(const QString &notice = {});
+    DirectLiveEngine resolvePhoneLiveEngine() const;
+    bool startPhoneLiveForEngine(DirectLiveEngine engine, bool openSetupOnMissing);
+    void refreshAccountSetupUi();
+    void updateSetupProviderVisibility();
     void syncPhoneLiveView();
     void fetchPcLiveFrameNow();
     void applyLiveThemeFromRemote(const remote::ThemeStyle &style);
@@ -98,6 +103,7 @@ private:
     RemoteClient *client_;
     Recorder *recorder_;
     SpeechPlayer *player_;
+    AccountManager *account_{nullptr};
     QStackedWidget *pages_{nullptr};
     PairPage *pair_{nullptr};
     ChatPage *chat_{nullptr};
@@ -107,6 +113,26 @@ private:
     QPlainTextEdit *trustFingerprintEdit_{nullptr};
     std::optional<PendingTrust> pendingTrust_;
     QWidget *setupPage_{nullptr};
+    QWidget *setupReturnPage_{nullptr};
+    QButtonGroup *setupProviderGroup_{nullptr};
+    PhoneLiveProvider selectedProvider_{PhoneLiveProvider::Auto};
+    QWidget *setupNexaSection_{nullptr};
+    QLabel *setupAccountPlanLabel_{nullptr};
+    QLabel *setupAccountUsageLabel_{nullptr};
+    QLabel *setupSignInCodeLabel_{nullptr};
+    QLabel *setupAccountFeedbackLabel_{nullptr};
+    QPushButton *setupSignInButton_{nullptr};
+    QPushButton *setupOpenBrowserButton_{nullptr};
+    QPushButton *setupCancelSignInButton_{nullptr};
+    QPushButton *setupSignOutButton_{nullptr};
+    QPushButton *setupRefreshAccountButton_{nullptr};
+    QLineEdit *setupLicenseKeyEdit_{nullptr};
+    QPushButton *setupActivateKeyButton_{nullptr};
+    QPushButton *setupDeactivateKeyButton_{nullptr};
+    QLineEdit *setupNexaModelEdit_{nullptr};
+    QButtonGroup *setupNexaVoiceGroup_{nullptr};
+    QString selectedNexaVoice_;
+    QWidget *setupGeminiSection_{nullptr};
     QLineEdit *setupKeyEdit_{nullptr};
     QLineEdit *setupModelEdit_{nullptr};
     QButtonGroup *setupVoiceGroup_{nullptr};

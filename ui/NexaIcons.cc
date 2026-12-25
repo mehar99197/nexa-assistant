@@ -238,6 +238,28 @@ void NexaIcons::paint(QPainter &p, Kind kind, const QRectF &box, const QColor &c
         p.drawPath(shoulders);
         break;
     }
+    case Kind::History: {
+        // Clock circle + hands + counter-clockwise history arrow.
+        const QRectF arc(-0.34 * s, -0.34 * s, 0.68 * s, 0.68 * s);
+        p.drawArc(arc, -40 * 16, 300 * 16);
+        const QPointF tip = polar(120.0, 0.34 * s);
+        p.drawPolyline(QPolygonF{tip + QPointF(0.02 * s, 0.18 * s), tip, tip + QPointF(0.18 * s, 0.02 * s)});
+        p.drawPolyline(QPolygonF{QPointF(0, -0.18 * s), QPointF(0, 0), QPointF(0.14 * s, 0.09 * s)});
+        break;
+    }
+    case Kind::Sparkle: {
+        // Four-point quick-assist star + secondary glint.
+        QPainterPath star;
+        star.moveTo(0, -0.36 * s);
+        star.quadTo(0, 0, 0.36 * s, 0);
+        star.quadTo(0, 0, 0, 0.36 * s);
+        star.quadTo(0, 0, -0.36 * s, 0);
+        star.quadTo(0, 0, 0, -0.36 * s);
+        p.drawPath(star);
+        p.drawLine(QPointF(0.24 * s, -0.32 * s), QPointF(0.24 * s, -0.18 * s));
+        p.drawLine(QPointF(0.17 * s, -0.25 * s), QPointF(0.31 * s, -0.25 * s));
+        break;
+    }
     }
     p.restore();
 }
