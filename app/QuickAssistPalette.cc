@@ -278,8 +278,7 @@ void QuickAssistPalette::setStreamingUi(bool streaming) {
 }
 
 void QuickAssistPalette::cancelStream() {
-    if (stream_) {
-        std::shared_ptr<ChatStream> active = std::exchange(stream_, nullptr);
+    if (auto active = std::exchange(stream_, nullptr)) {
         active->disconnect(this);
         active->cancel();
     }

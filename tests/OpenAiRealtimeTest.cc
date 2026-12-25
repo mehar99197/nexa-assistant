@@ -35,6 +35,7 @@ public:
         connect(&server_, &QWebSocketServer::newConnection, this, [this] {
             while (QWebSocket *raw = server_.nextPendingConnection()) {
                 client_ = raw;
+                ++connectionCount_;
                 capturedAuthHeader_ = raw->request().rawHeader("Authorization");
                 capturedBetaHeader_ = raw->request().rawHeader("OpenAI-Beta");
                 capturedRequestUrl_ = raw->requestUrl();
@@ -59,6 +60,9 @@ public:
     bool waitForClient(int timeoutMs = 3000) const {
         return QTest::qWaitFor([this] { return client_ != nullptr; }, timeoutMs);
     }
+    bool waitForConnectionCount(int count, int timeoutMs = 3000) const {
+        return QTest::qWaitFor([this, count] { return connectionCount_ >= count && client_ != nullptr; }, timeoutMs);
+    }
     bool waitForMessageCount(qsizetype count, int timeoutMs = 3000) const {
         return QTest::qWaitFor([this, count] { return received_.size() >= count; }, timeoutMs);
     }
@@ -78,6 +82,7 @@ public:
 private:
     QWebSocketServer server_;
     QWebSocket *client_{nullptr};
+    int connectionCount_{0};
     QList<QJsonObject> received_;
     QByteArray capturedAuthHeader_;
     QByteArray capturedBetaHeader_;
@@ -418,7 +423,7 @@ TEST_CASE("OpenAiRealtimeSession: full loopback handshake, audio/video/text/tool
             ephemeral.reset(); // Synchronous destruction during handleServerPayload()!
         });
         ephemeral->connectSession(cfg);
-        REQUIRE(server.waitForClient());
+        REQUIRE(server.waitForConnectionCount(2));
         server.sendJson(QJsonObject{{u"type"_s, u"session.created"_s}});
         REQUIRE(QTest::qWaitFor([&] { return watch && watch->status() == LiveSessionStatus::Ready; }, 3000));
         server.sendJson(QJsonObject{
@@ -429,14 +434,16 @@ TEST_CASE("OpenAiRealtimeSession: full loopback handshake, audio/video/text/tool
         CHECK(watch.isNull());
     }
 
-    // Verify zero API-key leakage on connection error.
+    // Verify zero API-key leakage on connection error (Windows loopback SYN retries can exceed 3s,
+    // so cap setup timeout and allow ample wait for either ConnectionRefused or Timeout).
     OpenAiRealtimeSession badSession;
+    badSession.setSetupTimeoutMs(1500);
     QSignalSpy failedSpy(&badSession, &ILiveSession::failed);
     LiveSessionConfig badCfg;
     badCfg.apiKey = secret;
     badCfg.endpointUrl = u"ws://127.0.0.1:%1/ws?key=%2"_s.arg(unusedLoopbackPort()).arg(secret);
     badSession.connectSession(badCfg);
-    REQUIRE(QTest::qWaitFor([&] { return failedSpy.count() == 1; }, 3000));
+    REQUIRE(QTest::qWaitFor([&] { return failedSpy.count() == 1; }, 8000));
     const Error err = qvariant_cast<Error>(failedSpy.first().first());
     CHECK_FALSE(err.message.contains(secret));
 }

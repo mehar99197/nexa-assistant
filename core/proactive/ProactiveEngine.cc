@@ -532,10 +532,6 @@ Result<ProactiveItem> ProactiveEngine::addRoutine(const QString &schedule, const
     const qint64 now = nowMs();
     const Result<qint64> nextRun = nextScheduleRunMs(schedule, now);
     if (!nextRun) return nextRun.error();
-    if ((action == ProactiveAction::Prompt || action == ProactiveAction::Skill) && payload.trimmed().isEmpty()
-        && cleanLabel.isEmpty()) {
-        return Error{ErrorCode::InvalidArgument, u"Prompt/skill routine needs instructions or a skill name."_s};
-    }
     if (items_.size() >= kMaxItems) {
         return Error{ErrorCode::InvalidArgument, u"Too many proactive items (%1 max)."_s.arg(kMaxItems)};
     }

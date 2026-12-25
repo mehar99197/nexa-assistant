@@ -50,7 +50,7 @@ class LiveWaveformWidget : public QWidget {
 public:
     explicit LiveWaveformWidget(QWidget *parent = nullptr) : QWidget(parent) {
         setObjectName(u"liveWaveform"_s);
-        setFixedSize(40, 20);
+        setFixedSize(32, 20);
         setAttribute(Qt::WA_TransparentForMouseEvents, true);
     }
 
@@ -176,13 +176,13 @@ LiveHudBar::~LiveHudBar() = default;
 
 void LiveHudBar::buildUi() {
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(10, 8, 10, 8);
+    root->setContentsMargins(8, 7, 8, 7);
     root->setSpacing(6);
 
     // ---- Primary compact bar row ----
     auto *mainRow = new QHBoxLayout;
     mainRow->setContentsMargins(0, 0, 0, 0);
-    mainRow->setSpacing(5);
+    mainRow->setSpacing(4);
 
     core_ = new NexaCoreWidget(this);
     core_->setObjectName(u"liveCore"_s);
@@ -488,8 +488,8 @@ void LiveHudBar::applyTheme(const ThemePack &pack) {
             color: %1;
             border: 1px solid %4;
             border-radius: 9px;
-            padding: 3px 6px;
-            min-width: 20px;
+            padding: 2px 4px;
+            min-width: 18px;
             min-height: 20px;
         }
         QToolButton#livePrivacyButton:hover {
@@ -1107,7 +1107,7 @@ void LiveHudBar::refreshLayoutGeometry() {
     int maxW = 1120;
     if (target) {
         const QRect avail = target->availableGeometry();
-        if (avail.width() > 320) maxW = std::min(1120, avail.width() - 24);
+        if (avail.width() > 320) maxW = std::min(1120, avail.width() - 12);
     }
     const int minW = std::min(780, maxW);
     setMinimumWidth(minW);
