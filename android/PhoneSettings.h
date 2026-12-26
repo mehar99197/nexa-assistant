@@ -54,6 +54,12 @@ public:
     QString geminiVoice() const;
     void setGeminiVoice(const QString &voice);
 
+    // Always-on Android Assistant ("Hey Nexa" background foreground service & boot auto-start).
+    bool backgroundWakeEnabled() const;
+    void setBackgroundWakeEnabled(bool enabled);
+    bool autoStartOnBoot() const;
+    void setAutoStartOnBoot(bool enabled);
+
 private:
     QSettings settings_;
 };

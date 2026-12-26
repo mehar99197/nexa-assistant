@@ -21,6 +21,7 @@ class QVideoSink;
 namespace nexa {
 
 class AccountManager;
+class IPhoneDeviceController;
 class LiveAudioPlayer;
 class Recorder;
 
@@ -42,6 +43,9 @@ public:
     // Optional session factory overrides for deterministic unit testing.
     void setSessionFactory(std::function<std::unique_ptr<ILiveSession>()> factory);
     void setNexaAiSessionFactory(std::function<std::unique_ptr<ILiveSession>()> factory);
+    // Optional Android device controller: enables Android device tools inside Nexa AI Live,
+    // Android native TTS fallback, and automatic pause/resume of background NexaWakeService mic.
+    void setDeviceController(IPhoneDeviceController *device);
 
     bool isActive() const { return state_.isActive(); }
     LivePhase phase() const { return state_.phase(); }
@@ -52,6 +56,7 @@ public:
     bool isNexaAiReady() const;
 
     bool isMicMuted() const { return state_.isMicMuted(); }
+    bool isMicHeld() const { return liveMicHeld_; }
     bool isPaused() const { return state_.phase() == LivePhase::PausedByUser; }
     bool isCameraEnabled() const { return cameraEnabled_; }
     bool isCapturingSpeech() const;
@@ -95,6 +100,9 @@ private:
 
     Recorder *recorder_{nullptr};
     AccountManager *account_{nullptr};
+    IPhoneDeviceController *device_{nullptr};
+    bool liveMicHeld_{false};
+    bool liveTtsSpeaking_{false};
     std::unique_ptr<LiveAudioPlayer> audioPlayer_;
     std::function<std::unique_ptr<ILiveSession>()> sessionFactory_;
     std::function<std::unique_ptr<ILiveSession>()> nexaAiSessionFactory_;

@@ -43,6 +43,8 @@ signals:
     void stopped();                         // after recorded(), or alone when there was nothing to send
     void level(double level);               // 0 … 1 while recording
     void failed(const QString &reason);
+    // True right before opening Android mic hardware, false right after closing it (pauses NexaWakeService).
+    void micBusyChanged(bool busy);
 
 private:
     void startInternal(bool stream);

@@ -25,6 +25,7 @@ public:
 signals:
     void pairRequested(const QString &address, const QString &code, const QString &name);
     void directLiveRequested();
+    void phoneAssistantRequested();
 
 private:
     void submit();
@@ -34,6 +35,7 @@ private:
     QLineEdit *name_{nullptr};
     QPushButton *pair_{nullptr};
     QPushButton *directLive_{nullptr};
+    QPushButton *assistant_{nullptr};
     QLabel *error_{nullptr};
 };
 

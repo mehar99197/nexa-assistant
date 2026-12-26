@@ -57,8 +57,10 @@ void Recorder::startStreaming() {
 
 void Recorder::startInternal(bool stream) {
     if (source_) return;
+    emit micBusyChanged(true);
     const QAudioDevice input = QMediaDevices::defaultAudioInput();
     if (input.isNull()) {
+        emit micBusyChanged(false);
         emit failed(tr("This phone has no microphone Nexa can use."));
         return;
     }
@@ -82,6 +84,7 @@ void Recorder::startInternal(bool stream) {
         source_.reset();
         converter_.reset();
         streaming_ = false;
+        emit micBusyChanged(false);
         emit failed(tr("The microphone could not be opened."));
         return;
     }
@@ -158,6 +161,7 @@ void Recorder::finish(bool keep, bool immediate) {
     if (pcm.size() > kMaxBytes) pcm.truncate(kMaxBytes);
     const bool speech = !wasStreaming && pcm.size() >= kMinMs * AudioConverter::kOutputRate * 2 / 1000;
     emit level(0.0);
+    emit micBusyChanged(false);
     if (keep && speech) emit recorded(pcm);
     emit stopped();
 }

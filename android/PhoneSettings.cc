@@ -30,6 +30,8 @@ const QString kGeminiModel = QStringLiteral("nexa/live/geminiModel");
 const QString kGeminiVoice = QStringLiteral("nexa/live/geminiVoice");
 const QString kDefaultGeminiModel = QStringLiteral("gemini-2.5-flash-native-audio-preview-12-2025");
 const QString kDefaultGeminiVoice = QStringLiteral("Aoede");
+const QString kBackgroundWake = QStringLiteral("nexa/assistant/backgroundWake");
+const QString kAutoStartBoot = QStringLiteral("nexa/assistant/autoStartOnBoot");
 
 QString modelName() {
 #ifdef Q_OS_ANDROID
@@ -167,6 +169,24 @@ QString PhoneSettings::geminiVoice() const {
 void PhoneSettings::setGeminiVoice(const QString &voice) {
     const QString cleaned = voice.trimmed();
     settings_.setValue(kGeminiVoice, cleaned.isEmpty() ? kDefaultGeminiVoice : cleaned);
+    settings_.sync();
+}
+
+bool PhoneSettings::backgroundWakeEnabled() const {
+    return settings_.value(kBackgroundWake, false).toBool();
+}
+
+void PhoneSettings::setBackgroundWakeEnabled(bool enabled) {
+    settings_.setValue(kBackgroundWake, enabled);
+    settings_.sync();
+}
+
+bool PhoneSettings::autoStartOnBoot() const {
+    return settings_.value(kAutoStartBoot, false).toBool();
+}
+
+void PhoneSettings::setAutoStartOnBoot(bool enabled) {
+    settings_.setValue(kAutoStartBoot, enabled);
     settings_.sync();
 }
 

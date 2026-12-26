@@ -97,7 +97,15 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
 
     directLive_ = new QPushButton(tr("Nexa Live on this phone"), this);
     directLive_->setObjectName(u"directLiveButton"_s);
+    directLive_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 12px; }"_s);
     layout->addWidget(directLive_);
+
+    assistant_ = new QPushButton(tr("Use as Phone Assistant (Pro)"), this);
+    assistant_->setObjectName(u"phoneAssistantButton"_s);
+    assistant_->setStyleSheet(
+        u"QPushButton { min-width: 0px; padding: 6px 12px; border: 1px solid #46B7B0; border-radius: 10px; "
+        "font-weight: 700; }"_s);
+    layout->addWidget(assistant_);
     layout->addStretch();
 
     // A pasted link brings its code along.
@@ -107,6 +115,7 @@ PairPage::PairPage(QWidget *parent) : QWidget(parent) {
     });
     connect(pair_, &QPushButton::clicked, this, &PairPage::submit);
     connect(directLive_, &QPushButton::clicked, this, &PairPage::directLiveRequested);
+    connect(assistant_, &QPushButton::clicked, this, &PairPage::phoneAssistantRequested);
     connect(code_, &QLineEdit::returnPressed, this, &PairPage::submit);
     connect(address_, &QLineEdit::returnPressed, code_, qOverload<>(&QWidget::setFocus));
 }

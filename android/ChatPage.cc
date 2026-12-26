@@ -361,7 +361,8 @@ QWidget *ChatPage::buildMoreSheet() {
     addActionBtn(tr("Nexa Live (PC Act mode)"), [this] { emit liveRequested(); }, u"menuLiveAct"_s);
     addActionBtn(tr("Nexa Live (PC Guide mode)"), [this] { emit liveGuideRequested(); }, u"menuLiveGuide"_s);
     addActionBtn(tr("Nexa Live (Direct on phone)"), [this] { emit directLiveRequested(); }, u"menuDirectLive"_s);
-    addActionBtn(tr("Nexa Account & Live setup"), [this] { emit phoneLiveSetupRequested(); }, u"menuPhoneLiveSetup"_s);
+    addActionBtn(tr("Android Assistant & Live setup"), [this] { emit phoneLiveSetupRequested(); },
+                 u"menuPhoneLiveSetup"_s);
 
     addSection(tr("Voice"));
     handsFreeButton_ = new QPushButton(tr("Hands-free voice follow-up: Off"), body);

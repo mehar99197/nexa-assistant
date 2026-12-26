@@ -2,7 +2,11 @@
 
 #include "core/ai/ChatRequest.h"
 #include "core/ai/ILiveSession.h"
+#include "core/audit/AuditLog.h"
 #include "core/net/HttpClient.h"
+#include "core/policy/PolicyEngine.h"
+#include "core/tools/ToolExecutor.h"
+#include "core/tools/ToolRegistry.h"
 #include "voice/Wav.h"
 #include "voice/tts/SentenceChunker.h"
 
@@ -22,6 +26,7 @@ class AccountManager;
 class ChatStream;
 class CloudRecognizer;
 class CloudSynthesizer;
+class IPhoneDeviceController;
 class OpenAiProvider;
 
 // On-device Nexa Live session backed by Nexa's managed AI relay (/api/assistant/v1) using the
@@ -49,6 +54,10 @@ public:
                           const std::optional<ImageAttachment> &image = std::nullopt) override;
     void interrupt() override;
 
+    // Optional Android device controller: enables instant Android fast-path commands, agentic
+    // Android device-control tools inside Live Mode, and native Android TTS fallback when cloud TTS is 404.
+    void setDeviceController(IPhoneDeviceController *device);
+
     // Echo guard: while PhoneLiveController is playing TTS out of the phone speaker, ignore raw
     // microphone frames so Nexa does not transcribe its own voice.
     void setPlaybackActive(bool active);
@@ -74,6 +83,7 @@ private:
         QString userText;
         bool includeCameraFrame{false};
         bool retriedWithoutImage{false};
+        bool isToolContinuation{false};
         QString originalError;
     };
 
@@ -85,10 +95,19 @@ private:
     void cancelTurnWork();
     void transcribeUtterance(const QByteArray &pcm16k);
     void dispatchChat(const QString &userText, bool includeCameraFrame, bool retriedWithoutImage,
-                      bool retriedAfterAuthRefresh = false);
+                      bool retriedAfterAuthRefresh = false, bool isToolContinuation = false);
+    void runLiveToolCalls(QList<ToolCall> calls, quint64 sGen, quint64 tGen);
     void pumpTts();
 
     AccountManager *account_{nullptr};
+    IPhoneDeviceController *device_{nullptr};
+    AuditLog audit_;
+    PolicyEngine policy_{PolicyMode::Autonomous};
+    std::unique_ptr<ToolRegistry> deviceTools_;
+    std::unique_ptr<ToolExecutor> deviceExecutor_;
+    int liveToolStep_{0};
+    bool liveToolsRunning_{false};
+    QList<ImageAttachment> pendingToolImages_;
     // Heap-allocated and deferred-deleted after pending SseChatStream/QNetworkReply deleteLater()
     // events so QNetworkAccessManager never dies while a reparented QNetworkReply is still queued.
     HttpClient *http_{nullptr};

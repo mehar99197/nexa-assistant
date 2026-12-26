@@ -1,5 +1,8 @@
 #include "NexaAiLiveSession.h"
 
+#include "IPhoneDeviceController.h"
+#include "PhoneDeviceTools.h"
+#include "WakeWordParser.h"
 #include "core/Logging.h"
 #include "core/account/AccountManager.h"
 #include "core/ai/ChatStream.h"
@@ -11,6 +14,8 @@
 #include "voice/tts/LiveAudioPlayer.h"
 
 #include <QCoreApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMetaObject>
 #include <QPointer>
 #include <QtEndian>
@@ -39,6 +44,7 @@ constexpr qint64 kCameraFrameFreshMs = 15'000;
 constexpr qint64 kEchoTailCooldownMs = 300;
 constexpr int kAuthRefreshTimeoutMs = 8'000;
 constexpr qsizetype kMaxHistoryMessages = 16;
+constexpr int kMaxLiveToolSteps = 8;
 
 constexpr auto kDefaultModel = "nexa-fast";
 constexpr auto kDefaultSttModel = "nexa-transcribe";
@@ -115,6 +121,19 @@ NexaAiLiveSession::~NexaAiLiveSession() {
         } else {
             delete client;
         }
+    }
+}
+
+void NexaAiLiveSession::setDeviceController(IPhoneDeviceController *device) {
+    if (deviceExecutor_) deviceExecutor_->cancelAll();
+    liveToolsRunning_ = false;
+    device_ = device;
+    deviceExecutor_.reset();
+    deviceTools_.reset();
+    if (device_) {
+        deviceTools_ = std::make_unique<ToolRegistry>();
+        registerPhoneDeviceTools(deviceTools_.get(), device_);
+        deviceExecutor_ = std::make_unique<ToolExecutor>(deviceTools_.get(), &policy_, &audit_, this);
     }
 }
 
@@ -229,11 +248,12 @@ void NexaAiLiveSession::setPlaybackActive(bool active) {
 
 void NexaAiLiveSession::sendAudioPcm16k(const QByteArray &pcm16kMono) {
     if (status_ != LiveSessionStatus::Ready || pcm16kMono.isEmpty() || sttDisabledForSession_) return;
-    // Ignore mic input while an answer, STT call, token refresh, or TTS playback (plus short speaker
+    // Ignore mic input while an answer, tool call, STT call, token refresh, or TTS playback (plus short speaker
     // echo tail) is in flight so phone speakers cannot echo back into Nexa AI speech recognition.
     const bool inEchoTail =
         playbackStoppedClock_.isValid() && playbackStoppedClock_.elapsed() < kEchoTailCooldownMs;
-    if (chatStream_ || pendingAuthRetry_.has_value() || sttInFlight_ || ttsInFlight_ || playbackActive_ || inEchoTail) {
+    if (chatStream_ || liveToolsRunning_ || pendingAuthRetry_.has_value() || sttInFlight_ || ttsInFlight_
+        || playbackActive_ || inEchoTail) {
         resetVad();
         return;
     }
@@ -295,7 +315,7 @@ void NexaAiLiveSession::clearScreenContext() {
 
 void NexaAiLiveSession::sendUserText(const QString &text, bool endOfTurn) {
     Q_UNUSED(endOfTurn)
-    const QString trimmed = text.trimmed();
+    QString trimmed = text.trimmed();
     if (trimmed.isEmpty() || status_ != LiveSessionStatus::Ready) return;
 
     QString why;
@@ -307,6 +327,59 @@ void NexaAiLiveSession::sendUserText(const QString &text, bool endOfTurn) {
     cancelTurnWork();
     resetVad();
 
+    // Strip optional leading wake phrase ("Hey Nexa flashlight on" -> "flashlight on").
+    QString fastCandidate = trimmed;
+    if (const WakeParseResult wake = WakeWordParser::parse(trimmed); wake.matched && wake.hasCommand) {
+        fastCandidate = wake.command;
+    }
+
+    // Instant zero-AI local fast path for direct Android control commands during Live Mode.
+    if (device_ && device_->isDeviceControlAvailable() && deviceExecutor_) {
+        if (const std::optional<FastAndroidCommand> fast = matchFastAndroidCommand(fastCandidate)) {
+            liveToolsRunning_ = true;
+            const quint64 sGen = sessionGen_;
+            const quint64 tGen = turnGen_;
+            const QString toolName = fast->tool;
+            const QString ack = fast->spokenAck;
+            emit statusNotice(ack);
+            const QPointer<NexaAiLiveSession> self(this);
+            deviceExecutor_->execute(
+                toolName, fast->arguments, u"live-phone-fast"_s,
+                [self, sGen, tGen, trimmed, toolName, ack](Result<ToolResult> res) {
+                    if (!self || self->tearingDown_ || self->sessionGen_ != sGen || self->turnGen_ != tGen
+                        || self->status_ != LiveSessionStatus::Ready) {
+                        return;
+                    }
+                    self->liveToolsRunning_ = false;
+                    if (!res && toolName == u"android_open_app"_s) {
+                        // Fall back seamlessly to Pro Nexa AI agentic loop if no installed app matched.
+                        self->liveToolStep_ = 0;
+                        const bool attachFrame =
+                            !self->modelBlind_ && !self->latestFrameJpeg_.isEmpty()
+                            && (!self->latestFrameClock_.isValid()
+                                || self->latestFrameClock_.elapsed() <= kCameraFrameFreshMs);
+                        self->dispatchChat(trimmed, attachFrame, false);
+                        return;
+                    }
+                    const QString rawText = res ? res.value().text.trimmed() : res.error().message;
+                    QString reply = rawText.isEmpty() ? ack : rawText;
+                    if (res && toolName == u"android_device_info"_s) {
+                        reply = formatAndroidDeviceInfoReply(rawText);
+                    }
+                    self->history_.append(ChatMessage{Role::User, trimmed});
+                    self->history_.append(ChatMessage{Role::Assistant, reply});
+                    while (self->history_.size() > kMaxHistoryMessages) self->history_.removeFirst();
+                    emit self->outputTranscriptDelta(reply);
+                    if (self->config_.requestAudioOutput) {
+                        if (self->device_) self->device_->speak(reply);
+                    }
+                    emit self->turnComplete();
+                });
+            return;
+        }
+    }
+
+    liveToolStep_ = 0;
     const bool attachFrame = !modelBlind_ && !latestFrameJpeg_.isEmpty()
                              && (!latestFrameClock_.isValid() || latestFrameClock_.elapsed() <= kCameraFrameFreshMs);
     dispatchChat(trimmed, attachFrame, false);
@@ -352,7 +425,8 @@ void NexaAiLiveSession::onAccountRefreshSettled() {
     const PendingAuthRetry retry = std::exchange(pendingAuthRetry_, std::nullopt).value();
     authRetryTimer_.stop();
     if (account_->verifiedFeatures().nexaAi && account_->hasFreshLicenseToken()) {
-        dispatchChat(retry.userText, retry.includeCameraFrame, retry.retriedWithoutImage, true);
+        dispatchChat(retry.userText, retry.includeCameraFrame, retry.retriedWithoutImage, true,
+                     retry.isToolContinuation);
         return;
     }
     failSession(ErrorCode::Unauthorized,
@@ -372,6 +446,11 @@ void NexaAiLiveSession::cancelTurnWork() {
     authRetryTimer_.stop();
     pendingAuthRetry_.reset();
     pendingBlind_ = false;
+    liveToolStep_ = 0;
+    liveToolsRunning_ = false;
+    pendingToolImages_.clear();
+    if (deviceExecutor_) deviceExecutor_->cancelAll();
+    if (!tearingDown_ && device_) device_->stopSpeaking();
     if (chatStream_) {
         std::shared_ptr<ChatStream> old = std::move(chatStream_);
         old->disconnect(this);
@@ -479,7 +558,7 @@ void NexaAiLiveSession::transcribeUtterance(const QByteArray &pcm16k) {
 }
 
 void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCameraFrame, bool retriedWithoutImage,
-                                     bool retriedAfterAuthRefresh) {
+                                     bool retriedAfterAuthRefresh, bool isToolContinuation) {
     QString why;
     if (!isEntitled(&why)) {
         failSession(ErrorCode::Unauthorized, why);
@@ -493,11 +572,13 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
             .userText = userText,
             .includeCameraFrame = includeCameraFrame,
             .retriedWithoutImage = retriedWithoutImage,
+            .isToolContinuation = isToolContinuation,
             .originalError = tr("session token expired"),
         };
         emit statusNotice(tr("Refreshing Nexa AI session…"));
         authRetryTimer_.start();
         if (!account_->isValidating()) account_->refresh();
+        if (!account_->isValidating() && pendingAuthRetry_) onAccountRefreshSettled();
         return;
     }
 
@@ -516,14 +597,31 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
     req.messages.append(ChatMessage{Role::System, config_.systemInstruction});
     for (const ChatMessage &msg : history_) req.messages.append(msg);
 
-    const QString wireText = retriedWithoutImage
-        ? (userText + u"\n[Camera frame omitted: this model does not accept images.]"_s)
-        : userText;
-    ChatMessage userMsg{Role::User, wireText};
-    if (includeCameraFrame && !latestFrameJpeg_.isEmpty()) {
-        userMsg.images.append(ImageAttachment{latestFrameJpeg_, u"image/jpeg"_s});
+    bool sentToolImages = false;
+    if (!isToolContinuation) {
+        const QString wireText = retriedWithoutImage
+            ? (userText + u"\n[Camera frame omitted: this model does not accept images.]"_s)
+            : userText;
+        ChatMessage userMsg{Role::User, wireText};
+        if (includeCameraFrame && !latestFrameJpeg_.isEmpty()) {
+            userMsg.images.append(ImageAttachment{latestFrameJpeg_, u"image/jpeg"_s});
+        }
+        req.messages.append(userMsg);
+    } else if (!pendingToolImages_.isEmpty()) {
+        if (!modelBlind_ && !retriedWithoutImage) {
+            ChatMessage imgMsg{Role::User, u"Here is the screenshot captured by the tool."_s};
+            imgMsg.images = pendingToolImages_;
+            req.messages.append(imgMsg);
+            sentToolImages = true;
+        } else {
+            req.messages.append(ChatMessage{
+                Role::User,
+                u"[Screenshot omitted: this model does not accept images. Use android_screen_snapshot instead.]"_s});
+        }
     }
-    req.messages.append(userMsg);
+    if (device_ && device_->isDeviceControlAvailable() && deviceTools_) {
+        req.tools = deviceTools_->specs();
+    }
 
     currentReply_.clear();
     chunker_.reset();
@@ -549,11 +647,13 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
         }
     });
 
-    connect(rawStream, &ChatStream::finished, this, [self, sGen, tGen, userText](FinishReason reason) {
+    connect(rawStream, &ChatStream::finished, this,
+            [self, sGen, tGen, userText, isToolContinuation](FinishReason reason) {
         if (!self || self->tearingDown_ || self->sessionGen_ != sGen || self->turnGen_ != tGen
             || self->status_ != LiveSessionStatus::Ready) {
             return;
         }
+        const QList<ToolCall> calls = self->chatStream_ ? self->chatStream_->toolCalls() : QList<ToolCall>{};
         self->chatStream_.reset();
         if (reason == FinishReason::Cancelled) {
             self->pendingBlind_ = false;
@@ -565,11 +665,30 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
             self->modelBlind_ = true;
             self->pendingBlind_ = false;
         }
+        if (isToolContinuation) {
+            self->pendingToolImages_.clear();
+        }
 
         const QString reply = std::exchange(self->currentReply_, {}).trimmed();
-        self->history_.append(ChatMessage{Role::User, userText});
+        if (!isToolContinuation) {
+            self->history_.append(ChatMessage{Role::User, userText});
+        }
+        if (!calls.isEmpty() && self->deviceExecutor_ && self->liveToolStep_ < kMaxLiveToolSteps) {
+            ChatMessage assistantMsg{Role::Assistant, reply};
+            assistantMsg.toolCalls = calls;
+            self->history_.append(assistantMsg);
+            self->chunker_.reset();
+            self->runLiveToolCalls(calls, sGen, tGen);
+            return;
+        }
+
         if (!reply.isEmpty()) self->history_.append(ChatMessage{Role::Assistant, reply});
-        while (self->history_.size() > kMaxHistoryMessages) self->history_.removeFirst();
+        while (self->history_.size() > kMaxHistoryMessages) {
+            self->history_.removeFirst();
+        }
+        while (!self->history_.isEmpty() && self->history_.first().role != Role::User) {
+            self->history_.removeFirst();
+        }
 
         if (self->config_.requestAudioOutput && !self->ttsDisabledForSession_) {
             const QStringList tail = self->chunker_.finish();
@@ -578,13 +697,17 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
                 self->pumpTts();
             }
         } else {
+            if (self->config_.requestAudioOutput && self->ttsDisabledForSession_ && self->device_ && !reply.isEmpty()) {
+                self->device_->speak(reply);
+            }
             self->chunker_.reset();
         }
         emit self->turnComplete();
     });
 
     connect(rawStream, &ChatStream::failed, this,
-            [self, sGen, tGen, userText, includeCameraFrame, retriedWithoutImage, retriedAfterAuthRefresh](const Error &err) {
+            [self, sGen, tGen, userText, includeCameraFrame, sentToolImages, retriedWithoutImage,
+             retriedAfterAuthRefresh, isToolContinuation](const Error &err) {
                 if (!self || self->tearingDown_ || self->sessionGen_ != sGen || self->turnGen_ != tGen
                     || self->status_ != LiveSessionStatus::Ready) {
                     return;
@@ -597,10 +720,10 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
                     return;
                 }
 
-                if (includeCameraFrame && !retriedWithoutImage && looksLikeVisionRejection(err)) {
+                if ((includeCameraFrame || sentToolImages) && !retriedWithoutImage && looksLikeVisionRejection(err)) {
                     self->pendingBlind_ = true;
-                    emit self->statusNotice(tr("Model does not accept camera images — answering text only"));
-                    self->dispatchChat(userText, false, true, retriedAfterAuthRefresh);
+                    emit self->statusNotice(tr("Model does not accept images — answering text only"));
+                    self->dispatchChat(userText, false, true, retriedAfterAuthRefresh, isToolContinuation);
                     return;
                 }
                 self->pendingBlind_ = false;
@@ -614,11 +737,15 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
                             .userText = userText,
                             .includeCameraFrame = includeCameraFrame,
                             .retriedWithoutImage = retriedWithoutImage,
+                            .isToolContinuation = isToolContinuation,
                             .originalError = err.message,
                         };
                         emit self->statusNotice(tr("Refreshing Nexa AI session…"));
                         self->authRetryTimer_.start();
                         if (!self->account_->isValidating()) self->account_->refresh();
+                        if (!self->account_->isValidating() && self->pendingAuthRetry_) {
+                            self->onAccountRefreshSettled();
+                        }
                         return;
                     }
                     if (self->account_ && !self->account_->isValidating()) self->account_->refresh();
@@ -629,6 +756,41 @@ void NexaAiLiveSession::dispatchChat(const QString &userText, bool includeCamera
 
                 self->failSession(err.code, err.message);
             });
+}
+
+void NexaAiLiveSession::runLiveToolCalls(QList<ToolCall> calls, quint64 sGen, quint64 tGen) {
+    if (tearingDown_ || sessionGen_ != sGen || turnGen_ != tGen || status_ != LiveSessionStatus::Ready
+        || !deviceExecutor_) {
+        return;
+    }
+    if (calls.isEmpty()) {
+        liveToolsRunning_ = false;
+        ++liveToolStep_;
+        dispatchChat({}, false, false, false, true);
+        return;
+    }
+
+    liveToolsRunning_ = true;
+    const ToolCall call = calls.takeFirst();
+    emit statusNotice(tr("Running %1…").arg(call.name));
+    const QJsonDocument argsDoc = QJsonDocument::fromJson(call.argumentsJson.toUtf8());
+    const QJsonObject args = argsDoc.isObject() ? argsDoc.object() : QJsonObject{};
+
+    const QPointer<NexaAiLiveSession> self(this);
+    deviceExecutor_->execute(
+        call.name, args, u"live-phone"_s,
+        [self, sGen, tGen, call, remaining = std::move(calls)](Result<ToolResult> res) mutable {
+            if (!self || self->tearingDown_ || self->sessionGen_ != sGen || self->turnGen_ != tGen
+                || self->status_ != LiveSessionStatus::Ready) {
+                return;
+            }
+            ChatMessage toolMsg{Role::Tool, res ? res.value().text : (u"Error: "_s + res.error().message)};
+            toolMsg.toolCallId = call.id;
+            toolMsg.toolName = call.name;
+            self->history_.append(toolMsg);
+            if (res && res.value().image) self->pendingToolImages_.append(*res.value().image);
+            self->runLiveToolCalls(std::move(remaining), sGen, tGen);
+        });
 }
 
 void NexaAiLiveSession::pumpTts() {
@@ -661,7 +823,7 @@ void NexaAiLiveSession::pumpTts() {
     const quint64 sGen = sessionGen_;
     const quint64 tGen = turnGen_;
     const QPointer<NexaAiLiveSession> self(this);
-    synthesizer_->synthesize(sentence, [self, sGen, tGen](Result<PcmAudio> result) {
+    synthesizer_->synthesize(sentence, [self, sGen, tGen, sentence](Result<PcmAudio> result) {
         if (!self || self->tearingDown_ || self->sessionGen_ != sGen || self->turnGen_ != tGen
             || self->status_ != LiveSessionStatus::Ready) {
             return;
@@ -691,9 +853,14 @@ void NexaAiLiveSession::pumpTts() {
             }
             if (isEndpointUnsupported(result.error())) {
                 self->ttsDisabledForSession_ = true;
-                self->ttsQueue_.clear();
+                const QStringList pending = std::exchange(self->ttsQueue_, {});
+                if (self->device_) {
+                    self->device_->speak(sentence);
+                    for (const QString &rest : pending) self->device_->speak(rest);
+                }
                 return;
             }
+            if (self->device_) self->device_->speak(sentence);
         }
         self->pumpTts();
     });

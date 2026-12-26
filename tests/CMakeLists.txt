@@ -231,6 +231,6 @@ endif()
 
 # The phone app's screens against the real server: only with the phone app built for the desktop (NEXA_BUILD_PHONE).
 if(NEXA_BUILD_PHONE)
-    target_sources(nexa_tests PRIVATE PhoneWindowTest.cc AndroidNexaAiLiveTest.cc)
+    target_sources(nexa_tests PRIVATE PhoneWindowTest.cc AndroidNexaAiLiveTest.cc AndroidPhoneAssistantTest.cc)
     target_compile_definitions(nexa_tests PRIVATE NEXA_HAS_PHONE_UI=1)
 endif()

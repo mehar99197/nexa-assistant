@@ -52,16 +52,21 @@ endif()
 # The screens and what they need, as a library so the tests can drive them.
 add_library(nexa_phone_ui STATIC
     ChatPage.h ChatPage.cc
+    IPhoneDeviceController.h
     LaunchIntent.h LaunchIntent.cc
     LivePage.h LivePage.cc
     MessageDelegate.h MessageDelegate.cc
     NexaAiLiveSession.h NexaAiLiveSession.cc
     PairPage.h PairPage.cc
+    PhoneAssistantEngine.h PhoneAssistantEngine.cc
+    PhoneDeviceBridge.h PhoneDeviceBridge.cc
+    PhoneDeviceTools.h PhoneDeviceTools.cc
     PhoneLiveController.h PhoneLiveController.cc
     PhoneSettings.h PhoneSettings.cc
     PhoneWindow.h PhoneWindow.cc
     Recorder.h Recorder.cc
     SpeechPlayer.h SpeechPlayer.cc
+    WakeWordParser.h WakeWordParser.cc
 )
 target_include_directories(nexa_phone_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${NEXA_ROOT}")
 target_link_libraries(nexa_phone_ui PUBLIC
@@ -81,6 +86,9 @@ if(NEXA_PHONE_STANDALONE)
         "${NEXA_ROOT}/core/account/KeyIntegrity.h" "${NEXA_ROOT}/core/account/KeyIntegrity.cc"
         "${NEXA_ROOT}/core/account/LicenseToken.h" "${NEXA_ROOT}/core/account/LicenseToken.cc"
         "${NEXA_ROOT}/core/account/Obfuscation.h"
+        "${NEXA_ROOT}/core/agent/Agent.h" "${NEXA_ROOT}/core/agent/Agent.cc"
+        "${NEXA_ROOT}/core/agent/CompletionGuard.h" "${NEXA_ROOT}/core/agent/CompletionGuard.cc"
+        "${NEXA_ROOT}/core/agent/Conversation.h" "${NEXA_ROOT}/core/agent/Conversation.cc"
         "${NEXA_ROOT}/core/agent/Persona.h" "${NEXA_ROOT}/core/agent/Persona.cc"
         "${NEXA_ROOT}/core/ai/ChatRequest.h" "${NEXA_ROOT}/core/ai/ChatRequest.cc"
         "${NEXA_ROOT}/core/ai/ChatStream.h" "${NEXA_ROOT}/core/ai/ChatStream.cc"
@@ -91,13 +99,23 @@ if(NEXA_PHONE_STANDALONE)
         "${NEXA_ROOT}/core/ai/OpenAiProvider.h" "${NEXA_ROOT}/core/ai/OpenAiProvider.cc"
         "${NEXA_ROOT}/core/ai/SseChatStream.h" "${NEXA_ROOT}/core/ai/SseChatStream.cc"
         "${NEXA_ROOT}/core/ai/ToolCallAccumulator.h" "${NEXA_ROOT}/core/ai/ToolCallAccumulator.cc"
+        "${NEXA_ROOT}/core/audit/AuditLog.h" "${NEXA_ROOT}/core/audit/AuditLog.cc"
         "${NEXA_ROOT}/core/config/Config.h" "${NEXA_ROOT}/core/config/Config.cc"
         "${NEXA_ROOT}/core/config/Portable.h" "${NEXA_ROOT}/core/config/Portable.cc"
+        "${NEXA_ROOT}/core/live/LiveSafety.h" "${NEXA_ROOT}/core/live/LiveSafety.cc"
         "${NEXA_ROOT}/core/live/LiveSessionState.h" "${NEXA_ROOT}/core/live/LiveSessionState.cc"
         "${NEXA_ROOT}/core/live/LiveVoiceControl.h" "${NEXA_ROOT}/core/live/LiveVoiceControl.cc"
+        "${NEXA_ROOT}/core/live/SteeringQueue.h" "${NEXA_ROOT}/core/live/SteeringQueue.cc"
         "${NEXA_ROOT}/core/net/HttpClient.h" "${NEXA_ROOT}/core/net/HttpClient.cc"
         "${NEXA_ROOT}/core/net/MultipartForm.h" "${NEXA_ROOT}/core/net/MultipartForm.cc"
         "${NEXA_ROOT}/core/net/SseParser.h" "${NEXA_ROOT}/core/net/SseParser.cc"
+        "${NEXA_ROOT}/core/policy/PolicyEngine.h" "${NEXA_ROOT}/core/policy/PolicyEngine.cc"
+        "${NEXA_ROOT}/core/tools/FunctionTool.h" "${NEXA_ROOT}/core/tools/FunctionTool.cc"
+        "${NEXA_ROOT}/core/tools/ITool.h"
+        "${NEXA_ROOT}/core/tools/TextToolParser.h" "${NEXA_ROOT}/core/tools/TextToolParser.cc"
+        "${NEXA_ROOT}/core/tools/ToolArguments.h" "${NEXA_ROOT}/core/tools/ToolArguments.cc"
+        "${NEXA_ROOT}/core/tools/ToolExecutor.h" "${NEXA_ROOT}/core/tools/ToolExecutor.cc"
+        "${NEXA_ROOT}/core/tools/ToolRegistry.h" "${NEXA_ROOT}/core/tools/ToolRegistry.cc"
         "${NEXA_ROOT}/core/tools/ToolSpec.h" "${NEXA_ROOT}/core/tools/ToolSpec.cc"
         "${NEXA_ROOT}/remote/RemoteClient.h" "${NEXA_ROOT}/remote/RemoteClient.cc"
         "${NEXA_ROOT}/remote/RemoteProtocol.h" "${NEXA_ROOT}/remote/RemoteProtocol.cc"
@@ -173,11 +191,19 @@ if(ANDROID)
         QT_ANDROID_MIN_SDK_VERSION 28
         QT_ANDROID_TARGET_SDK_VERSION ${_nexa_android_target_sdk}
     )
-    # Only what it does: reach Nexa, hear the user, and optional live camera vision in Direct Phone Live.
+    # Only what it does: reach Nexa, hear the user, camera vision, always-on background wake, alarms, notifications.
     if(COMMAND qt_add_android_permission)
         qt_add_android_permission(nexa-phone NAME android.permission.INTERNET)
         qt_add_android_permission(nexa-phone NAME android.permission.RECORD_AUDIO)
         qt_add_android_permission(nexa-phone NAME android.permission.CAMERA)
+        qt_add_android_permission(nexa-phone NAME android.permission.FOREGROUND_SERVICE)
+        qt_add_android_permission(nexa-phone NAME android.permission.FOREGROUND_SERVICE_MICROPHONE)
+        qt_add_android_permission(nexa-phone NAME android.permission.POST_NOTIFICATIONS)
+        qt_add_android_permission(nexa-phone NAME android.permission.WAKE_LOCK)
+        qt_add_android_permission(nexa-phone NAME android.permission.RECEIVE_BOOT_COMPLETED)
+        qt_add_android_permission(nexa-phone NAME android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+        qt_add_android_permission(nexa-phone NAME com.android.alarm.permission.SET_ALARM)
+        qt_add_android_permission(nexa-phone NAME android.permission.CALL_PHONE)
     endif()
 
     # TLS. Qt for Android ships its OpenSSL plugin but not OpenSSL: the APK has to carry libcrypto_3.so

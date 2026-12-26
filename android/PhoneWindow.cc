@@ -1,8 +1,11 @@
 #include "PhoneWindow.h"
 
 #include "ChatPage.h"
+#include "IPhoneDeviceController.h"
 #include "LivePage.h"
 #include "PairPage.h"
+#include "PhoneAssistantEngine.h"
+#include "PhoneDeviceBridge.h"
 #include "PhoneLiveController.h"
 #include "PhoneSettings.h"
 #include "Recorder.h"
@@ -81,7 +84,12 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
       recorder_(recorder),
       player_(player),
       account_(account),
+      ownedDeviceBridge_(std::make_unique<PhoneDeviceBridge>(this)),
+      deviceController_(ownedDeviceBridge_.get()),
+      assistant_(std::make_unique<PhoneAssistantEngine>(account, deviceController_, this)),
       phoneLive_(std::make_unique<PhoneLiveController>(recorder, account, this)) {
+    phoneLive_->setDeviceController(deviceController_);
+    wireAssistantSignals();
     setWindowTitle(tr("Nexa"));
     pages_ = new QStackedWidget(this);
     pair_ = new PairPage(pages_);
@@ -98,6 +106,19 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
 
     connect(pair_, &PairPage::pairRequested, this, &PhoneWindow::onPairRequested);
     connect(pair_, &PairPage::directLiveRequested, this, [this] { openPhoneLive(true); });
+    connect(pair_, &PairPage::phoneAssistantRequested, this, [this] {
+        if (phoneLive_->hasProEntitlement()) {
+            live_->setPairedAvailable(settings_->isPaired());
+            live_->setTarget(LivePage::Target::PhoneLive);
+            pages_->setCurrentWidget(live_);
+            startPhoneLiveForEngine(DirectLiveEngine::NexaAi, true);
+            syncPhoneLiveView();
+        } else {
+            showPhoneLiveSetup(
+                tr("Sign in or activate a Pro licence below to use Nexa as your full Android Assistant — "
+                   "no third-party API key needed."));
+        }
+    });
     connect(chat_, &ChatPage::askRequested, this, &PhoneWindow::onAsk);
     connect(chat_, &ChatPage::askWithFilesRequested, this, &PhoneWindow::onAskWithFiles);
     connect(chat_, &ChatPage::cancelRequested, client_, &RemoteClient::cancel);
@@ -372,6 +393,18 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
 
     connect(recorder_, &Recorder::recorded, this, &PhoneWindow::onRecorded);
     connect(recorder_, &Recorder::stopped, this, &PhoneWindow::onRecordingStopped);
+    connect(recorder_, &Recorder::micBusyChanged, this, [this](bool busy) {
+        // When PhoneLiveController owns the live mic session, it manages foreground mic busy
+        // transitions directly so a transient Recorder error never releases the lock early.
+        if (phoneLive_ && phoneLive_->isMicHeld()) return;
+        if (deviceController_) deviceController_->setForegroundMicBusy(busy);
+    });
+    connect(ownedDeviceBridge_.get(), &PhoneDeviceBridge::voiceCommandReceived, this,
+            &PhoneWindow::handleVoiceCommand);
+    connect(ownedDeviceBridge_.get(), &PhoneDeviceBridge::assistWakeReceived, this,
+            &PhoneWindow::handleAssistantWake);
+    connect(ownedDeviceBridge_.get(), &PhoneDeviceBridge::assistantStatusChanged, this,
+            &PhoneWindow::refreshAssistantSetupUi);
     connect(recorder_, &Recorder::level, this, [this](double lvl) {
         chat_->setLevel(lvl);
         if (live_->target() == LivePage::Target::PcLive) live_->setAudioLevel(lvl);
@@ -384,8 +417,12 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         chat_->addMessage(ChatPage::Kind::Error, reason);
         if (pages_->currentWidget() == live_) live_->setStatusNote(reason);
     });
-    connect(player_, &SpeechPlayer::started, this, [this] { setLocalMode(CoreMode::Speaking); });
+    connect(player_, &SpeechPlayer::started, this, [this] {
+        setLocalMode(CoreMode::Speaking);
+        if (deviceController_) deviceController_->setTtsSpeaking(true);
+    });
     connect(player_, &SpeechPlayer::finished, this, [this] {
+        if (deviceController_) deviceController_->setTtsSpeaking(false);
         if (localMode_ == CoreMode::Speaking) setLocalMode(std::nullopt);
         const bool onPcLiveVoice = (pages_->currentWidget() == live_ && live_->target() == LivePage::Target::PcLive
                                     && pcLiveState_.active && pcLiveState_.inputMode != u"text"_s
@@ -410,10 +447,12 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
         connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
             if (state != Qt::ApplicationActive && phoneLive_ && phoneLive_->isCameraEnabled()) {
                 phoneLive_->setCameraEnabled(false);
-            } else if (state == Qt::ApplicationActive && account_
-                       && (account_->isSignedIn() || account_->hasLicenseKey())
-                       && !account_->isValidating() && !account_->hasFreshLicenseToken(120)) {
-                account_->refresh();
+            } else if (state == Qt::ApplicationActive) {
+                refreshAssistantSetupUi();
+                if (account_ && (account_->isSignedIn() || account_->hasLicenseKey())
+                    && !account_->isValidating() && !account_->hasFreshLicenseToken(120)) {
+                    account_->refresh();
+                }
             }
         });
     }
@@ -421,6 +460,83 @@ PhoneWindow::PhoneWindow(PhoneSettings *settings, RemoteClient *client, Recorder
 }
 
 PhoneWindow::~PhoneWindow() = default;
+
+void PhoneWindow::setDeviceController(IPhoneDeviceController *controller) {
+    deviceController_ = controller ? controller : ownedDeviceBridge_.get();
+    phoneLive_->setDeviceController(deviceController_);
+    assistant_ = std::make_unique<PhoneAssistantEngine>(account_, deviceController_, this);
+    wireAssistantSignals();
+    refreshAssistantSetupUi();
+}
+
+void PhoneWindow::wireAssistantSignals() {
+    if (!assistant_) return;
+    connect(assistant_.get(), &PhoneAssistantEngine::statusNotice, this, [this](const QString &msg) {
+        if (live_->target() == LivePage::Target::PhoneLive) live_->setStatusNote(msg);
+    });
+    connect(assistant_.get(), &PhoneAssistantEngine::toolStarted, this,
+            [this](const QString &tool, const QJsonObject &) {
+                if (live_->target() == LivePage::Target::PhoneLive) {
+                    live_->setStatusNote(tr("Android: %1…").arg(tool));
+                }
+            });
+    connect(assistant_.get(), &PhoneAssistantEngine::replyFinished, this, [this](const QString &reply, bool) {
+        if (!reply.isEmpty() && live_->target() == LivePage::Target::PhoneLive) {
+            live_->setStatusNote(reply);
+        }
+    });
+    connect(assistant_.get(), &PhoneAssistantEngine::failed, this, [this](const Error &err) {
+        if (live_->target() == LivePage::Target::PhoneLive) live_->setStatusNote(err.message);
+    });
+}
+
+void PhoneWindow::handleAssistantWake(const QString &mode, bool autoListen) {
+    if (mode == u"setup"_s) {
+        showPhoneLiveSetup();
+        return;
+    }
+    if (phoneLive_->hasProEntitlement() || !settings_->geminiApiKey().isEmpty()) {
+        openPhoneLive(autoListen);
+        if (autoListen && phoneLive_->isActive()) {
+            if (phoneLive_->isPaused()) phoneLive_->resume();
+            if (phoneLive_->isMicMuted()) phoneLive_->setMicMuted(false);
+        }
+        return;
+    }
+    showPhoneLiveSetup(
+        tr("Sign in or activate a Pro licence below to use Nexa as your Android System Assistant."));
+}
+
+void PhoneWindow::handleVoiceCommand(const QString &command, bool fromBackground) {
+    const QString trimmed = command.trimmed();
+    if (trimmed.isEmpty()) return;
+
+    if (assistant_) {
+        assistant_->setModel(settings_->nexaAiModel());
+        assistant_->setVoice(settings_->nexaAiVoice());
+    }
+
+    if (!assistant_ || !assistant_->hasProEntitlement()) {
+        const QString msg =
+            tr("Nexa AI Assistant requires an active Pro or Team plan. Sign in or activate a Pro licence in Setup.");
+        if (!fromBackground) showPhoneLiveSetup(msg);
+        if (assistant_) assistant_->handleCommand(trimmed, fromBackground);
+        return;
+    }
+
+    if (!fromBackground) {
+        live_->setPairedAvailable(settings_->isPaired());
+        live_->setTarget(LivePage::Target::PhoneLive);
+        pages_->setCurrentWidget(live_);
+        if (phoneLive_->isActive()) {
+            phoneLive_->submitText(trimmed);
+            return;
+        }
+        live_->setStatusNote(tr("You: %1").arg(trimmed));
+    }
+
+    assistant_->handleCommand(trimmed, fromBackground);
+}
 
 void PhoneWindow::setScheme(ThemeScheme scheme) {
     chat_->setScheme(scheme);
@@ -628,7 +744,7 @@ QWidget *PhoneWindow::buildSetupPage() {
     backBtn->setMinimumSize(42, 42);
     connect(backBtn, &QToolButton::clicked, this, returnFromSetup);
     header->addWidget(backBtn);
-    auto *title = new QLabel(tr("Direct Phone Live"), page);
+    auto *title = new QLabel(tr("Phone Assistant & Live"), page);
     QFont tf = NexaTheme::scaled(title->font(), 1.25);
     tf.setBold(true);
     title->setFont(tf);
@@ -965,6 +1081,121 @@ QWidget *PhoneWindow::buildSetupPage() {
     gemLay->addLayout(voiceRow2);
     lay->addWidget(setupGeminiSection_);
 
+    // ---- Section 3: Android System Assistant & Always-On "Hey Nexa" ----
+    setupAssistantSection_ = new QWidget(body);
+    setupAssistantSection_->setObjectName(u"setupAssistantSection"_s);
+    auto *asstLay = new QVBoxLayout(setupAssistantSection_);
+    asstLay->setContentsMargins(0, 8, 0, 6);
+    asstLay->setSpacing(8);
+
+    auto *asstTitle = new QLabel(tr("Android System Assistant & \"Hey Nexa\""), setupAssistantSection_);
+    asstTitle->setFont(secFont);
+    asstTitle->setWordWrap(true);
+    asstTitle->setMinimumWidth(40);
+    asstLay->addWidget(asstTitle);
+
+    auto *asstNote = new QLabel(
+        tr("Run Nexa in the background for hands-free \"Hey Nexa\" wake commands, set Nexa as your "
+           "Default Digital Assistant (like Gemini), and enable Accessibility for full Android control."),
+        setupAssistantSection_);
+    asstNote->setWordWrap(true);
+    asstNote->setMinimumWidth(40);
+    asstLay->addWidget(asstNote);
+
+    setupWakeToggleButton_ = new QPushButton(tr("Always-on \"Hey Nexa\": Off"), setupAssistantSection_);
+    setupWakeToggleButton_->setObjectName(u"setupWakeToggleButton"_s);
+    setupWakeToggleButton_->setCheckable(true);
+    setupWakeToggleButton_->setMinimumHeight(42);
+    setupWakeToggleButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupWakeToggleButton_, &QPushButton::clicked, this, [this](bool checked) {
+        settings_->setBackgroundWakeEnabled(checked);
+        if (deviceController_) {
+            if (checked) deviceController_->requestAssistantPermissions();
+            deviceController_->setWakeServiceEnabled(checked, settings_->autoStartOnBoot());
+        }
+        refreshAssistantSetupUi();
+    });
+    asstLay->addWidget(setupWakeToggleButton_);
+
+    setupWakeStatusLabel_ = new QLabel(setupAssistantSection_);
+    setupWakeStatusLabel_->setObjectName(u"setupWakeStatusLabel"_s);
+    setupWakeStatusLabel_->setWordWrap(true);
+    setupWakeStatusLabel_->setMinimumWidth(40);
+    asstLay->addWidget(setupWakeStatusLabel_);
+
+    setupBootToggleButton_ = new QPushButton(tr("Auto-start on device boot: Off"), setupAssistantSection_);
+    setupBootToggleButton_->setObjectName(u"setupBootToggleButton"_s);
+    setupBootToggleButton_->setCheckable(true);
+    setupBootToggleButton_->setMinimumHeight(42);
+    setupBootToggleButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupBootToggleButton_, &QPushButton::clicked, this, [this](bool checked) {
+        settings_->setAutoStartOnBoot(checked);
+        if (deviceController_) {
+            deviceController_->setWakeServiceEnabled(settings_->backgroundWakeEnabled(), checked);
+        }
+        refreshAssistantSetupUi();
+    });
+    asstLay->addWidget(setupBootToggleButton_);
+
+    setupAccessibilityStatusLabel_ = new QLabel(setupAssistantSection_);
+    setupAccessibilityStatusLabel_->setObjectName(u"setupAccessibilityStatusLabel"_s);
+    setupAccessibilityStatusLabel_->setWordWrap(true);
+    setupAccessibilityStatusLabel_->setMinimumWidth(40);
+    asstLay->addWidget(setupAccessibilityStatusLabel_);
+
+    setupAccessibilityButton_ = new QPushButton(tr("Enable Full Android Control"), setupAssistantSection_);
+    setupAccessibilityButton_->setObjectName(u"setupAccessibilityButton"_s);
+    setupAccessibilityButton_->setMinimumHeight(42);
+    setupAccessibilityButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupAccessibilityButton_, &QPushButton::clicked, this, [this] {
+        if (!deviceController_) return;
+        const Result<QString> res = deviceController_->openSettings(u"accessibility"_s);
+        if (!res && setupAccountFeedbackLabel_) {
+            setupAccountFeedbackLabel_->setText(res.error().message);
+            setupAccountFeedbackLabel_->setStyleSheet(u"color: #e5534b;"_s);
+            setupAccountFeedbackLabel_->show();
+        }
+    });
+    asstLay->addWidget(setupAccessibilityButton_);
+
+    setupDefaultAssistStatusLabel_ = new QLabel(setupAssistantSection_);
+    setupDefaultAssistStatusLabel_->setObjectName(u"setupDefaultAssistStatusLabel"_s);
+    setupDefaultAssistStatusLabel_->setWordWrap(true);
+    setupDefaultAssistStatusLabel_->setMinimumWidth(40);
+    asstLay->addWidget(setupDefaultAssistStatusLabel_);
+
+    setupDefaultAssistButton_ = new QPushButton(tr("Set as Default Digital Assistant"), setupAssistantSection_);
+    setupDefaultAssistButton_->setObjectName(u"setupDefaultAssistButton"_s);
+    setupDefaultAssistButton_->setMinimumHeight(42);
+    setupDefaultAssistButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupDefaultAssistButton_, &QPushButton::clicked, this, [this] {
+        if (!deviceController_) return;
+        const Result<QString> res = deviceController_->openSettings(u"assistant"_s);
+        if (!res && setupAccountFeedbackLabel_) {
+            setupAccountFeedbackLabel_->setText(res.error().message);
+            setupAccountFeedbackLabel_->setStyleSheet(u"color: #e5534b;"_s);
+            setupAccountFeedbackLabel_->show();
+        }
+    });
+    asstLay->addWidget(setupDefaultAssistButton_);
+
+    setupBatteryOptButton_ = new QPushButton(tr("Allow Unrestricted Background"), setupAssistantSection_);
+    setupBatteryOptButton_->setObjectName(u"setupBatteryOptButton"_s);
+    setupBatteryOptButton_->setMinimumHeight(42);
+    setupBatteryOptButton_->setStyleSheet(u"QPushButton { min-width: 0px; padding: 6px 10px; }"_s);
+    connect(setupBatteryOptButton_, &QPushButton::clicked, this, [this] {
+        if (!deviceController_) return;
+        const Result<QString> res = deviceController_->openSettings(u"battery_optimization"_s);
+        if (!res && setupAccountFeedbackLabel_) {
+            setupAccountFeedbackLabel_->setText(res.error().message);
+            setupAccountFeedbackLabel_->setStyleSheet(u"color: #e5534b;"_s);
+            setupAccountFeedbackLabel_->show();
+        }
+    });
+    asstLay->addWidget(setupBatteryOptButton_);
+
+    lay->addWidget(setupAssistantSection_);
+
     setupAccountFeedbackLabel_ = new QLabel(body);
     setupAccountFeedbackLabel_->setObjectName(u"setupAccountFeedbackLabel"_s);
     setupAccountFeedbackLabel_->setWordWrap(true);
@@ -1022,6 +1253,7 @@ QWidget *PhoneWindow::buildSetupPage() {
     lay->addStretch(1);
 
     refreshAccountSetupUi();
+    refreshAssistantSetupUi();
     return page;
 }
 
@@ -1084,8 +1316,61 @@ void PhoneWindow::showPhoneLiveSetup(const QString &notice) {
         }
     }
     refreshAccountSetupUi();
+    refreshAssistantSetupUi();
     updateSetupProviderVisibility();
     pages_->setCurrentWidget(setupPage_);
+}
+
+void PhoneWindow::refreshAssistantSetupUi() {
+    if (!setupAssistantSection_) return;
+    const PhoneAssistantStatus st = deviceController_ ? deviceController_->assistantStatus() : PhoneAssistantStatus{};
+    const bool wakeEnabled = settings_->backgroundWakeEnabled();
+    const bool bootEnabled = settings_->autoStartOnBoot();
+
+    if (setupWakeToggleButton_) {
+        const QSignalBlocker b(setupWakeToggleButton_);
+        setupWakeToggleButton_->setChecked(wakeEnabled);
+        setupWakeToggleButton_->setText(wakeEnabled ? tr("Always-on \"Hey Nexa\": On")
+                                                    : tr("Always-on \"Hey Nexa\": Off"));
+    }
+    if (setupWakeStatusLabel_) {
+        if (!st.wakeStatus.isEmpty()) {
+            setupWakeStatusLabel_->setText(st.wakeStatus);
+        } else if (st.wakeServiceRunning) {
+            setupWakeStatusLabel_->setText(st.wakeServicePaused
+                                               ? tr("Background service running (paused)")
+                                               : tr("Listening in background for \"Hey Nexa\""));
+        } else if (wakeEnabled) {
+            setupWakeStatusLabel_->setText(
+                st.androidPlatform ? tr("Starting background \"Hey Nexa\" listener…")
+                                   : tr("Saved — runs in background on Android devices"));
+        } else {
+            setupWakeStatusLabel_->setText(tr("Background \"Hey Nexa\" listening is off."));
+        }
+    }
+    if (setupBootToggleButton_) {
+        const QSignalBlocker b(setupBootToggleButton_);
+        setupBootToggleButton_->setChecked(bootEnabled);
+        setupBootToggleButton_->setText(bootEnabled ? tr("Auto-start on device boot: On")
+                                                    : tr("Auto-start on device boot: Off"));
+    }
+    if (setupAccessibilityStatusLabel_) {
+        setupAccessibilityStatusLabel_->setText(
+            st.accessibilityEnabled
+                ? tr("Full Android Control (Accessibility): Enabled")
+                : tr("Full Android Control (Accessibility): Not enabled — needed to read screens, tap & type."));
+    }
+    if (setupDefaultAssistStatusLabel_) {
+        setupDefaultAssistStatusLabel_->setText(
+            st.defaultAssistant
+                ? tr("Default Digital Assistant: Nexa (active)")
+                : tr("Default Digital Assistant: Not set — choose Nexa to summon by long-pressing power/home."));
+    }
+    if (setupBatteryOptButton_) {
+        setupBatteryOptButton_->setText(st.batteryOptimizationIgnored
+                                            ? tr("Unrestricted Background: Allowed")
+                                            : tr("Allow Unrestricted Background"));
+    }
 }
 
 void PhoneWindow::updateSetupProviderVisibility() {
@@ -1238,6 +1523,11 @@ void PhoneWindow::fetchPcLiveFrameNow() {
 }
 
 void PhoneWindow::start() {
+    if (ownedDeviceBridge_) ownedDeviceBridge_->installNativeBridge();
+    if (deviceController_ && settings_->backgroundWakeEnabled()) {
+        deviceController_->setWakeServiceEnabled(true, settings_->autoStartOnBoot());
+    }
+    refreshAssistantSetupUi();
     pair_->setDeviceName(settings_->deviceName());
     const RemoteEndpoint endpoint = settings_->endpoint();
     if (endpoint.isValid()) {

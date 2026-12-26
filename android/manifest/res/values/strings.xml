@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="nexa_accessibility_description">Allows Nexa AI Assistant (Pro) to read interactive screen elements (excluding passwords), tap, scroll, type, press navigation keys, and capture screenshots when you ask Nexa to control your Android device.</string>
+    <string name="nexa_wake_channel_name">Nexa Always-On Assistant</string>
+    <string name="nexa_wake_channel_desc">Persistent notification while Nexa listens in the background for Hey Nexa.</string>
+    <string name="nexa_tile_label">Nexa Assistant</string>
+</resources>

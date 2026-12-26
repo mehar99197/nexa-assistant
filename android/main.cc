@@ -39,7 +39,9 @@ int main(int argc, char **argv) {
     const QCommandLineOption pairOption(u"pair"_s, u"Pair with Nexa at <address> on start."_s, u"address"_s);
     const QCommandLineOption codeOption(u"code"_s, u"The six-digit pairing code Settings → Remote shows."_s, u"code"_s);
     const QCommandLineOption nameOption(u"name"_s, u"What the PC lists this phone as."_s, u"name"_s);
-    parser.addOptions({pairOption, codeOption, nameOption});
+    const QCommandLineOption assistOption(u"assist"_s, u"Open directly in Phone Assistant mode."_s);
+    const QCommandLineOption voiceCmdOption(u"voice-command"_s, u"Execute an Android assistant voice command."_s, u"text"_s);
+    parser.addOptions({pairOption, codeOption, nameOption, assistOption, voiceCmdOption});
 #ifdef Q_OS_ANDROID
     parser.parse(app.arguments());
 #else
@@ -76,10 +78,18 @@ int main(int argc, char **argv) {
     if (parser.isSet(pairOption)) intent.address = parser.value(pairOption);
     if (parser.isSet(codeOption)) intent.code = parser.value(codeOption);
     if (parser.isSet(nameOption)) intent.name = parser.value(nameOption);
+    if (parser.isSet(assistOption)) intent.assistWake = true;
+    if (parser.isSet(voiceCmdOption)) intent.voiceCommand = parser.value(voiceCmdOption);
     // Plain qWarning: the default category always reaches logcat, whatever the rules.
     if (intent.isPairing()) {
         qWarning().noquote() << "nexa launch: pairing with" << intent.address << "as" << intent.name;
         window.pairWith(intent.address, intent.code, intent.name);
+    } else if (!intent.voiceCommand.isEmpty()) {
+        qWarning().noquote() << "nexa launch: voice command" << intent.voiceCommand;
+        window.handleVoiceCommand(intent.voiceCommand, intent.fromBackground);
+    } else if (intent.assistWake || !intent.openMode.isEmpty()) {
+        qWarning().noquote() << "nexa launch: assistant wake mode=" << intent.openMode;
+        window.handleAssistantWake(intent.openMode, true);
     } else {
         qWarning().noquote() << "nexa launch: nothing handed over" << (intent.address.isEmpty() ? "(no address)" : "(no code)");
     }

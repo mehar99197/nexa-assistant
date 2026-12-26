@@ -26,8 +26,11 @@ namespace nexa {
 
 class AccountManager;
 class ChatPage;
+class IPhoneDeviceController;
 class LivePage;
 class PairPage;
+class PhoneAssistantEngine;
+class PhoneDeviceBridge;
 class Recorder;
 class SpeechPlayer;
 
@@ -51,6 +54,13 @@ public:
     // The PC handed over where it is and the code (over adb): pair as if they had been typed.
     void pairWith(const QString &address, const QString &code, const QString &name);
     PhoneLiveController *phoneLiveController() const { return phoneLive_.get(); }
+    PhoneAssistantEngine *phoneAssistantEngine() const { return assistant_.get(); }
+    PhoneDeviceBridge *deviceBridge() const { return ownedDeviceBridge_.get(); }
+    // Optional override for deterministic Catch2 unit/integration tests.
+    void setDeviceController(IPhoneDeviceController *controller);
+    // Summoned by Android Digital Assistant (long-press power/home), Quick Settings tile, or "Hey Nexa".
+    void handleAssistantWake(const QString &mode = {}, bool autoListen = true);
+    void handleVoiceCommand(const QString &command, bool fromBackground = false);
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
@@ -72,7 +82,9 @@ private:
     DirectLiveEngine resolvePhoneLiveEngine() const;
     bool startPhoneLiveForEngine(DirectLiveEngine engine, bool openSetupOnMissing);
     void refreshAccountSetupUi();
+    void refreshAssistantSetupUi();
     void updateSetupProviderVisibility();
+    void wireAssistantSignals();
     void syncPhoneLiveView();
     void fetchPcLiveFrameNow();
     void applyLiveThemeFromRemote(const remote::ThemeStyle &style);
@@ -137,6 +149,18 @@ private:
     QLineEdit *setupModelEdit_{nullptr};
     QButtonGroup *setupVoiceGroup_{nullptr};
     QString selectedVoice_;
+    QWidget *setupAssistantSection_{nullptr};
+    QPushButton *setupWakeToggleButton_{nullptr};
+    QLabel *setupWakeStatusLabel_{nullptr};
+    QPushButton *setupBootToggleButton_{nullptr};
+    QLabel *setupAccessibilityStatusLabel_{nullptr};
+    QPushButton *setupAccessibilityButton_{nullptr};
+    QLabel *setupDefaultAssistStatusLabel_{nullptr};
+    QPushButton *setupDefaultAssistButton_{nullptr};
+    QPushButton *setupBatteryOptButton_{nullptr};
+    std::unique_ptr<PhoneDeviceBridge> ownedDeviceBridge_;
+    IPhoneDeviceController *deviceController_{nullptr};
+    std::unique_ptr<PhoneAssistantEngine> assistant_;
     std::unique_ptr<PhoneLiveController> phoneLive_;
     remote::LiveState pcLiveState_;
     QString lastOverlayJson_;

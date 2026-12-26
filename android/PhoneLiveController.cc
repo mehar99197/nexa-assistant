@@ -1,5 +1,6 @@
 #include "PhoneLiveController.h"
 
+#include "IPhoneDeviceController.h"
 #include "NexaAiLiveSession.h"
 #include "Recorder.h"
 #include "core/account/AccountManager.h"
@@ -106,9 +107,17 @@ PhoneLiveController::PhoneLiveController(Recorder *recorder, AccountManager *acc
     });
     connect(audioPlayer_.get(), &LiveAudioPlayer::started, this, [this] {
         if (auto *nexa = qobject_cast<NexaAiLiveSession *>(session_.get())) nexa->setPlaybackActive(true);
+        if (device_ && !liveTtsSpeaking_) {
+            liveTtsSpeaking_ = true;
+            device_->setTtsSpeaking(true);
+        }
     });
     connect(audioPlayer_.get(), &LiveAudioPlayer::stopped, this, [this] {
         if (auto *nexa = qobject_cast<NexaAiLiveSession *>(session_.get())) nexa->setPlaybackActive(false);
+        if (device_ && liveTtsSpeaking_) {
+            liveTtsSpeaking_ = false;
+            device_->setTtsSpeaking(false);
+        }
     });
 
     if (account_) {
@@ -145,6 +154,13 @@ void PhoneLiveController::setSessionFactory(std::function<std::unique_ptr<ILiveS
 
 void PhoneLiveController::setNexaAiSessionFactory(std::function<std::unique_ptr<ILiveSession>()> factory) {
     if (factory) nexaAiSessionFactory_ = std::move(factory);
+}
+
+void PhoneLiveController::setDeviceController(IPhoneDeviceController *device) {
+    device_ = device;
+    if (auto *nexa = qobject_cast<NexaAiLiveSession *>(session_.get())) {
+        nexa->setDeviceController(device_);
+    }
 }
 
 QString PhoneLiveController::engineKey() const {
@@ -195,6 +211,10 @@ void PhoneLiveController::startNexaAi(const QString &model, const QString &voice
         setTicker(tr("Refreshing Nexa AI session…"));
         tokenWaitTimer_.start();
         if (!account_->isValidating()) account_->refresh();
+        if (!account_->isValidating() && waitingForToken_) {
+            onAccountValidationSettled();
+            return;
+        }
         emit stateChanged();
         return;
     }
@@ -216,6 +236,9 @@ void PhoneLiveController::launchNexaAiSession() {
     setTicker(tr("Connecting Nexa AI Live…"));
 
     session_ = nexaAiSessionFactory_ ? nexaAiSessionFactory_() : std::make_unique<NexaAiLiveSession>(account_);
+    if (auto *nexa = qobject_cast<NexaAiLiveSession *>(session_.get())) {
+        nexa->setDeviceController(device_);
+    }
     ILiveSession *sess = session_.get();
     wireSessionSignals(sess);
 
@@ -225,8 +248,10 @@ void PhoneLiveController::launchNexaAiSession() {
     cfg.requestAudioOutput = true;
     cfg.systemInstruction =
         u"You are Nexa Live running directly on the user's Android phone via Nexa AI. "
-        "Be concise, natural, helpful, and responsive in short spoken sentences. "
-        "When camera frames are shared, answer directly based on what you see."_s;
+        "You can answer questions, see phone camera frames, AND control the entire Android device using your "
+        "android_* tools (launch apps, read screen snapshots, tap/swipe/type, adjust volume/media/flashlight, "
+        "set alarms/timers, open settings, dial/message). "
+        "Be concise, natural, helpful, and responsive in short spoken sentences."_s;
 
     sess->connectSession(cfg);
 }
@@ -393,10 +418,17 @@ void PhoneLiveController::teardownSession(const QString &preservedErrorTicker) {
     stopMic();
     stopCamera();
     if (audioPlayer_) audioPlayer_->flush();
+    if (device_ && liveTtsSpeaking_) {
+        liveTtsSpeaking_ = false;
+        device_->setTtsSpeaking(false);
+    }
     if (session_) {
         std::unique_ptr<ILiveSession> old = std::move(session_);
         old->disconnect(this);
         old->disconnectSession();
+        if (auto *nexa = qobject_cast<NexaAiLiveSession *>(old.get())) {
+            nexa->setDeviceController(nullptr);
+        }
         if (!tearingDown_) old.release()->deleteLater();
     }
     transcript_.clear();
@@ -516,6 +548,10 @@ void PhoneLiveController::submitText(const QString &text) {
 void PhoneLiveController::startMic() {
     if (!recorder_ || !state_.isActive() || !state_.micActive()) return;
     if (recorder_->isStreaming()) return;
+    if (device_ && !liveMicHeld_) {
+        liveMicHeld_ = true;
+        device_->setForegroundMicBusy(true);
+    }
 #if QT_CONFIG(permissions)
     QMicrophonePermission mic;
     switch (qApp->checkPermission(mic)) {
@@ -523,12 +559,22 @@ void PhoneLiveController::startMic() {
         qApp->requestPermission(mic, this, [this](const QPermission &p) {
             if (p.status() == Qt::PermissionStatus::Granted && state_.isActive() && state_.micActive()) {
                 recorder_->startStreaming();
-            } else if (p.status() != Qt::PermissionStatus::Granted) {
-                emit errorOccurred(tr("Microphone permission is needed for live voice."));
+            } else {
+                if (device_ && liveMicHeld_) {
+                    liveMicHeld_ = false;
+                    device_->setForegroundMicBusy(false);
+                }
+                if (p.status() != Qt::PermissionStatus::Granted) {
+                    emit errorOccurred(tr("Microphone permission is needed for live voice."));
+                }
             }
         });
         return;
     case Qt::PermissionStatus::Denied:
+        if (device_ && liveMicHeld_) {
+            liveMicHeld_ = false;
+            device_->setForegroundMicBusy(false);
+        }
         emit errorOccurred(tr("Allow microphone permission in Android settings for live voice."));
         return;
     case Qt::PermissionStatus::Granted:
@@ -541,6 +587,10 @@ void PhoneLiveController::startMic() {
 void PhoneLiveController::stopMic() {
     if (recorder_ && recorder_->isStreaming()) {
         recorder_->discard();
+    }
+    if (device_ && liveMicHeld_) {
+        liveMicHeld_ = false;
+        device_->setForegroundMicBusy(false);
     }
 }
 
